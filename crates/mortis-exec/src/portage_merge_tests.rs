@@ -154,20 +154,27 @@ fn parse_helper_response_reads_structured_world_arrays_without_parsing_notices()
 
 #[test]
 fn scrub_portage_subprocess_env_removes_shell_sandbox_make_and_python_vars() {
-    use std::collections::BTreeSet;
+    use std::collections::BTreeMap;
 
     let mut cmd = tokio::process::Command::new("/bin/true");
+    cmd.env("PYTHONSAFEPATH", "1");
     scrub_portage_subprocess_env(cmd.as_std_mut());
-    let removed: BTreeSet<String> = cmd
+    let envs: BTreeMap<String, Option<String>> = cmd
         .as_std()
         .get_envs()
-        .filter(|&(_, v)| v.is_none())
-        .map(|(k, _)| k.to_string_lossy().into_owned())
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|s| s.to_string_lossy().into_owned()),
+            )
+        })
         .collect();
     for expected in [
         "PYTHONPATH",
         "PYTHONHOME",
         "PYTHONUSERBASE",
+        "PYTHONSAFEPATH",
+        "EPYTHON",
         "SANDBOX_ACTIVE",
         "SANDBOX_ON",
         "PORTAGE_QUIET",
@@ -182,11 +189,17 @@ fn scrub_portage_subprocess_env_removes_shell_sandbox_make_and_python_vars() {
         "GNUMAKEFLAGS",
         "MFLAGS",
     ] {
-        assert!(
-            removed.contains(expected),
+        assert_eq!(
+            envs.get(expected),
+            Some(&None),
             "scrub_portage_subprocess_env must remove {expected}"
         );
     }
+    assert_eq!(envs.get("PYTHONNOUSERSITE"), Some(&Some("1".into())));
+    assert!(
+        !envs.contains_key("PYTHONDONTWRITEBYTECODE"),
+        "scrub_portage_subprocess_env must not force PYTHONDONTWRITEBYTECODE"
+    );
 }
 
 #[test]

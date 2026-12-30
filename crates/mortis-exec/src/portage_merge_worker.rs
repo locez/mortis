@@ -35,6 +35,7 @@ pub(crate) const PYTHON_ENV_SCRUB: &[&str] = &[
     "PYTHONPROFILEIMPORTTIME",
     "PYTHONDEVMODE",
     "PYTHONBREAKPOINT",
+    "PYTHONSAFEPATH",
 ];
 
 /// Ambient shell, sandbox, Make, and Portage CLI variables scrubbed before
@@ -65,10 +66,17 @@ pub fn scrub_portage_subprocess_env(cmd: &mut std::process::Command) {
     for key in PORTAGE_SHELL_SANDBOX_SCRUB {
         cmd.env_remove(key);
     }
-    cmd.env("PYTHONNOUSERSITE", "1")
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("PYTHONSAFEPATH", "1")
-        .env_remove("EPYTHON");
+    // Never export `PYTHONSAFEPATH=1` (it is inherited into descendant
+    // `python3 <script.py>` invocations inside ebuild phases / `doebuild` and
+    // strips `sys.path[0]`, breaking sibling-module imports like glibc's
+    // `gen-as-const.py -> glibcextract` and mesa's `marshal_generated_c.py ->
+    // gl_XML`). Likewise do not force `PYTHONDONTWRITEBYTECODE=1` in the
+    // process environment, which would override `make.conf`/`package.env`
+    // (Portage profiles set `PYTHONDONTWRITEBYTECODE="1"` in `make.defaults`,
+    // and our embedded Python helpers pass `-I -B`). Keep `PYTHONNOUSERSITE=1`
+    // to block `$HOME/.local` `.pth`/`usercustomize.py` hijacking of
+    // `python-exec2` wrappers (`/usr/bin/ebuild`, `/usr/bin/emerge`).
+    cmd.env("PYTHONNOUSERSITE", "1").env_remove("EPYTHON");
     let root = crate::safe_fs::current_euid() == 0;
     for (key, _) in std::env::vars_os() {
         if key.as_bytes().starts_with(b"BASH_FUNC_") || (root && key.as_bytes().starts_with(b"LD_"))
@@ -399,7 +407,7 @@ impl MergeWorker {
 
         let mut cmd = Command::new(&python_bin);
         scrub_portage_subprocess_env(cmd.as_std_mut());
-        cmd.args(["-I", "-X", "utf8", "-c", MERGE_HELPER_PY, "daemon"])
+        cmd.args(["-I", "-B", "-X", "utf8", "-c", MERGE_HELPER_PY, "daemon"])
             .current_dir("/")
             .env("PORTAGE_CONFIGROOT", eff_config_root)
             .env("ROOT", eff_root)

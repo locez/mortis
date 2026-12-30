@@ -351,3 +351,298 @@ print("E309_ALL_OK")
         .collect();
     assert_eq!(markers, vec!["OK", "OK"]);
 }
+
+#[test]
+fn pythonsafepath_never_leaks_and_sibling_imports_work_while_hijacks_stay_blocked() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    use mortis_exec::portage_merge::scrub_portage_subprocess_env;
+    use mortis_exec::{BuildEnv, BuildRunner, BuildTask, PortageBuildRunner, PortageRunnerConfig};
+    use mortis_store::config::PortageConfig;
+
+    if !has_python_portage() {
+        return;
+    }
+
+    let env = RealPortageEnv::new("w3-sibling-import", "").with_main_repo();
+    let py_bin = if Path::new("/usr/bin/python3").is_file() {
+        "/usr/bin/python3"
+    } else {
+        "python3"
+    };
+
+    // Replicate the exact real-world glibc (`gen-as-const.py -> glibcextract`)
+    // and mesa (`marshal_generated_c.py -> gl_XML`) sibling-module layout.
+    let scripts_dir = env.dir.join("scripts");
+    fs::create_dir_all(&scripts_dir).unwrap();
+    fs::write(
+        scripts_dir.join("glibcextract.py"),
+        "TOKEN = 'GLIBC_EXTRACT_OK'\n",
+    )
+    .unwrap();
+    let glibc_driver = scripts_dir.join("gen_as_const.py");
+    fs::write(
+        &glibc_driver,
+        "import glibcextract\nprint(glibcextract.TOKEN)\n",
+    )
+    .unwrap();
+
+    fs::write(scripts_dir.join("gl_XML.py"), "TOKEN = 'MESA_GLXML_OK'\n").unwrap();
+    let mesa_driver = scripts_dir.join("marshal_generated_c.py");
+    fs::write(&mesa_driver, "import gl_XML\nprint(gl_XML.TOKEN)\n").unwrap();
+
+    // 1. Control check: confirm PYTHONSAFEPATH=1 actually reproduces the failure
+    //    on this Python interpreter (Python 3.11+).
+    let broken = Command::new(py_bin)
+        .arg(&glibc_driver)
+        .env("PYTHONSAFEPATH", "1")
+        .output()
+        .unwrap();
+    assert!(
+        !broken.status.success()
+            && String::from_utf8_lossy(&broken.stderr).contains("No module named 'glibcextract'"),
+        "control check failed: expected PYTHONSAFEPATH=1 to trigger ModuleNotFoundError:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&broken.stdout),
+        String::from_utf8_lossy(&broken.stderr),
+    );
+
+    // 2. scrub_portage_subprocess_env scrubs ambient/staged PYTHONSAFEPATH=1 so
+    //    sibling imports succeed, while still blocking PYTHONPATH and $HOME/.local
+    //    user-site `.pth` hijacking via PYTHONNOUSERSITE=1!
+    let poison_dir = env.dir.join("poison");
+    fs::create_dir_all(&poison_dir).unwrap();
+    fs::write(
+        poison_dir.join("glibcextract.py"),
+        "raise SystemExit('HIJACKED_PYTHONPATH')\n",
+    )
+    .unwrap();
+    fs::write(
+        poison_dir.join("portage.py"),
+        "raise SystemExit('HIJACKED_PORTAGE_PY')\n",
+    )
+    .unwrap();
+    fs::write(
+        poison_dir.join("json.py"),
+        "raise SystemExit('HIJACKED_JSON_PY')\n",
+    )
+    .unwrap();
+    let py_ver = String::from_utf8(
+        Command::new(py_bin)
+            .args([
+                "-c",
+                "import sys; print(f'python{sys.version_info[0]}.{sys.version_info[1]}')",
+            ])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let py_ver = py_ver.trim();
+    let fake_home = env.dir.join("fake-home");
+    let user_site = fake_home.join(format!(".local/lib/{py_ver}/site-packages"));
+    fs::create_dir_all(&user_site).unwrap();
+    fs::write(
+        user_site.join("evil.pth"),
+        "import sys; sys.exit('HIJACKED_USERSITE_PTH')\n",
+    )
+    .unwrap();
+
+    let mut scrubbed_py = Command::new(py_bin);
+    scrubbed_py
+        .arg(&glibc_driver)
+        .current_dir(&poison_dir)
+        .env("HOME", &fake_home)
+        .env("PYTHONPATH", &poison_dir)
+        .env("PYTHONSAFEPATH", "1");
+    scrub_portage_subprocess_env(&mut scrubbed_py);
+    let scrubbed_out = scrubbed_py.output().unwrap();
+    assert!(
+        scrubbed_out.status.success()
+            && String::from_utf8_lossy(&scrubbed_out.stdout).trim() == "GLIBC_EXTRACT_OK",
+        "scrub_portage_subprocess_env broke sibling import or allowed hijack:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&scrubbed_out.stdout),
+        String::from_utf8_lossy(&scrubbed_out.stderr),
+    );
+
+    // 3. Real PortageMergeProvider (`merge_helper.py` daemon via `python3 -I -B -X utf8`):
+    //    even when a wrapper injects PYTHONSAFEPATH=1 + poisoned CWD + poisoned PYTHONPATH
+    //    before `exec python3 "$@"`, `-I` blocks CWD `portage.py`/`json.py` hijacking AND
+    //    `merge_helper.py` pops `PYTHONSAFEPATH` so `doebuild` (`pkg_setup`) sibling import
+    //    (`marshal_generated_c.py -> gl_XML`) succeeds!
+    let phase_out = env.dir.join("mesa-phase.txt");
+    let wrapper = env.write_clean_python_wrapper(
+        &env.dir.join("safepath-poison-py.sh"),
+        &format!(
+            "cd \"{}\"\n\
+             export PYTHONPATH=\"{}\"\n\
+             export PYTHONSAFEPATH=1\n",
+            poison_dir.display(),
+            poison_dir.display(),
+        ),
+    );
+    let prov = PortageMergeProvider::new(PortageMergeConfig {
+        python_bin: wrapper,
+        config_root: env.cfg_root.clone(),
+        root: env.root.clone(),
+        eprefix: String::new(),
+        binrepo_verify_signature: BTreeMap::new(),
+    });
+    let vdb_dir = env.root.join("var/db/pkg/app-misc/sibtest-1.0");
+    let phase_eb = format!(
+        "EAPI=8\nDESCRIPTION=sib\nSLOT=0\n\
+         pkg_setup() {{ \"{py}\" \"{script}\" > \"{out}\" || die 'sibling import failed'; }}\n",
+        py = py_bin,
+        script = mesa_driver.display(),
+        out = phase_out.display(),
+    );
+    write_build_info(
+        &vdb_dir,
+        "app-misc",
+        "sibtest-1.0",
+        "setup",
+        Some(&phase_eb),
+    );
+    rt().block_on(async {
+        prov.run_phase(
+            serde_json::json!({
+                "phase": "setup",
+                "cpv": "app-misc/sibtest-1.0",
+                "slot": "0",
+                "ebuild_path": vdb_dir.join("sibtest-1.0.ebuild"),
+                "vdb_dir": vdb_dir,
+                "merge_type": "binary",
+                "replacing_versions": "",
+                "replaced_by_version": null,
+            }),
+            "app-misc/sibtest-1.0",
+        )
+        .await
+        .expect("merge_helper run_phase must succeed on sibling Python import");
+        prov.finalize_wave(&[], &[]).await.unwrap();
+    });
+    assert_eq!(
+        fs::read_to_string(&phase_out).unwrap().trim(),
+        "MESA_GLXML_OK"
+    );
+
+    // 4. Real PortageBuildRunner invoking live `/usr/bin/ebuild` (when available):
+    //    verifies src_compile sibling import (`gen_as_const.py -> glibcextract`),
+    //    `make.conf` `PYTHONDONTWRITEBYTECODE=""` override over profile `make.defaults`,
+    //    and resistance to poisoned HOME user-site `.pth` + PYTHONPATH!
+    let ebuild_path = Path::new("/usr/bin/ebuild");
+    if !ebuild_path.is_file() {
+        return;
+    }
+    let id_out = |flag: &str| {
+        String::from_utf8(Command::new("id").arg(flag).output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_owned()
+    };
+    let uid = id_out("-u");
+    let gid = id_out("-g");
+    let uname = id_out("-un");
+    let gname = id_out("-gn");
+    let build_env = RealPortageEnv::new(
+        "w3-ebuild-sib",
+        &format!(
+            "PYTHONDONTWRITEBYTECODE=\"\"\n\
+             PORTAGE_USERNAME=\"{uname}\"\n\
+             PORTAGE_GRPNAME=\"{gname}\"\n\
+             PORTAGE_INST_UID=\"{uid}\"\n\
+             PORTAGE_INST_GID=\"{gid}\"\n",
+        ),
+    )
+    .with_main_repo();
+    fs::write(
+        build_env
+            .cfg_root
+            .join("etc/portage/make.profile/make.defaults"),
+        "ARCH=\"amd64\"\nACCEPT_KEYWORDS=\"amd64\"\nPYTHONDONTWRITEBYTECODE=\"1\"\n",
+    )
+    .unwrap();
+
+    let eb_dir = build_env.main_repo.join("app-misc/sibbuild");
+    fs::create_dir_all(&eb_dir).unwrap();
+    let eb_file = eb_dir.join("sibbuild-1.0.ebuild");
+    let build_dump = build_env.dir.join("build-dump.txt");
+    fs::write(
+        &eb_file,
+        format!(
+            "EAPI=8\nDESCRIPTION=\"sibling import build\"\nSLOT=\"0\"\nKEYWORDS=\"amd64\"\n\
+             S=\"${{WORKDIR}}\"\n\
+             src_compile() {{\n\
+                 printf 'SAFEPATH=%s\\nBYTECODE=%s\\n' \"${{PYTHONSAFEPATH-__UNSET__}}\" \"${{PYTHONDONTWRITEBYTECODE-__UNSET__}}\" > \"{out}\"\n\
+                 \"{py}\" \"{script}\" >> \"{out}\" || die 'sibling import failed'\n\
+             }}\n",
+            out = build_dump.display(),
+            py = py_bin,
+            script = glibc_driver.display(),
+        ),
+    )
+    .unwrap();
+
+    // Wrap live /usr/bin/ebuild to scrub outer cargo/ebuild test vars and inject
+    // poisoned HOME user-site `.pth` (confirming PYTHONNOUSERSITE=1 from
+    // scrub_portage_subprocess_env blocks it before /usr/bin/ebuild imports site!)
+    // without touching PYTHONSAFEPATH or PYTHONDONTWRITEBYTECODE from mortis.
+    let ebuild_wrapper = build_env.dir.join("wrap-ebuild.sh");
+    fs::write(
+        &ebuild_wrapper,
+        format!(
+            "#!/bin/sh\n\
+             unset SANDBOX_ACTIVE SANDBOX_ON FEATURES\n\
+             export HOME=\"{}\"\n\
+             exec /usr/bin/ebuild \"$@\"\n",
+            fake_home.display(),
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ebuild_wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let runner = PortageBuildRunner::new(PortageRunnerConfig {
+        ebuild_bin: ebuild_wrapper,
+        config_root: build_env.cfg_root.clone(),
+        root: build_env.root.clone(),
+        portage_tmpdir: build_env.tmpdir.clone(),
+        log_dir: build_env.dir.join("logs"),
+        portage_config: Some(PortageConfig {
+            config_root: build_env.cfg_root.clone(),
+            root: build_env.root.clone(),
+            ..PortageConfig::default()
+        }),
+    });
+    let task = BuildTask {
+        cpv: "app-misc/sibbuild-1.0".into(),
+        slot: "0".into(),
+        ebuild_path: eb_file,
+        repo: Some("gentoo".into()),
+        defined_phases: vec!["compile".into()],
+        ..BuildTask::default()
+    };
+    let mut b_env = BuildEnv::default();
+    b_env.env_vars.push(("PORTAGE_USERNAME".into(), uname));
+    b_env.env_vars.push(("PORTAGE_GRPNAME".into(), gname));
+    b_env.env_vars.push(("PORTAGE_INST_UID".into(), uid));
+    b_env.env_vars.push(("PORTAGE_INST_GID".into(), gid));
+
+    rt().block_on(runner.build(&task, &b_env, None))
+        .expect("PortageBuildRunner with live /usr/bin/ebuild must succeed on sibling import");
+
+    let dump_txt = fs::read_to_string(&build_dump).unwrap();
+    assert!(
+        dump_txt.contains("SAFEPATH=__UNSET__\n"),
+        "PYTHONSAFEPATH leaked into ebuild src_compile:\n{dump_txt}"
+    );
+    if std::env::var_os("PYTHONDONTWRITEBYTECODE").is_none() {
+        assert!(
+            dump_txt.contains("BYTECODE=\n"),
+            "make.conf PYTHONDONTWRITEBYTECODE=\"\" was overridden:\n{dump_txt}"
+        );
+    }
+    assert!(
+        dump_txt.contains("GLIBC_EXTRACT_OK\n"),
+        "sibling-module import failed inside ebuild src_compile:\n{dump_txt}"
+    );
+}

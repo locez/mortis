@@ -526,7 +526,7 @@ mod tests {
         );
 
         // Empty eprefix + absent override removes both, sets explicit `/` roots
-        // and `SYSROOT=/`, runs `-I -X utf8`, and sets `current_dir("/")`.
+        // and `SYSROOT=/`, runs `-I -B -X utf8`, and sets `current_dir("/")`.
         let empty = PortageConfig::default();
         let cmd = build_hydrate_command(&empty);
         let env_map = envs(&empty);
@@ -538,9 +538,10 @@ mod tests {
         assert_eq!(cmd.get_current_dir(), Some(std::path::Path::new("/")));
         let args: Vec<&OsStr> = cmd.get_args().collect();
         assert_eq!(
-            &args[..4],
+            &args[..5],
             &[
                 OsStr::new("-I"),
+                OsStr::new("-B"),
                 OsStr::new("-X"),
                 OsStr::new("utf8"),
                 OsStr::new("-c")

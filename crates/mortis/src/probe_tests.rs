@@ -714,6 +714,7 @@ fn sec6_probe_scrubs_root_linker_shell_and_python_hijack_env() {
         ("BASHOPTS", "extdebug"),
         ("PYTHONPATH", "/tmp/py"),
         ("PYTHONSTARTUP", "/tmp/startup.py"),
+        ("PYTHONSAFEPATH", "1"),
         ("EPYTHON", "python3.99"),
         ("PERL5OPT", "-Mevil"),
         ("NODE_OPTIONS", "--require=/tmp/evil.js"),
@@ -726,6 +727,19 @@ fn sec6_probe_scrubs_root_linker_shell_and_python_hijack_env() {
         .push(("MORTIS_KEEP_PROBE".to_owned(), OsString::from("kept")));
 
     let root_cmd = env.build_command("plan", &[], true);
+    let args: Vec<&OsStr> = root_cmd.get_args().collect();
+    assert_eq!(
+        &args[..5],
+        &[
+            OsStr::new("-I"),
+            OsStr::new("-B"),
+            OsStr::new("-X"),
+            OsStr::new("utf8"),
+            OsStr::new("-c"),
+        ],
+        "probe must isolate python3 via -I -B -X utf8 instead of exporting PYTHONSAFEPATH=1"
+    );
+    assert_eq!(root_cmd.get_current_dir(), Some(Path::new("/")));
     let env_map: std::collections::HashMap<&OsStr, Option<&OsStr>> = root_cmd.get_envs().collect();
     for &(k, _) in &poisoned {
         assert_eq!(
@@ -741,7 +755,7 @@ fn sec6_probe_scrubs_root_linker_shell_and_python_hijack_env() {
             .flatten(),
         Some(OsStr::new("1"))
     );
-    assert_eq!(
+    assert_ne!(
         env_map
             .get(OsStr::new("PYTHONDONTWRITEBYTECODE"))
             .copied()
@@ -750,7 +764,7 @@ fn sec6_probe_scrubs_root_linker_shell_and_python_hijack_env() {
     );
     assert_eq!(
         env_map.get(OsStr::new("PYTHONSAFEPATH")).copied().flatten(),
-        Some(OsStr::new("1"))
+        None
     );
     assert_eq!(
         env_map
@@ -772,10 +786,11 @@ fn sec6_probe_scrubs_root_linker_shell_and_python_hijack_env() {
     let mut sh = Command::new("/bin/bash");
     sh.args([
         "-c",
-        "printf '%s|%s|%s|%s|%s|%s|' \
+        "printf '%s|%s|%s|%s|%s|%s|%s|' \
          \"${LD_PRELOAD:-<unset>}\" \"${LD_ORIGIN_PATH:-<unset>}\" \
          \"${BASH_ENV:-<unset>}\" \"${PYTHONPATH:-<unset>}\" \
-         \"${EPYTHON:-<unset>}\" \"${PYTHONSAFEPATH:-<unset>}\"; \
+         \"${EPYTHON:-<unset>}\" \"${PYTHONSAFEPATH:-<unset>}\" \
+         \"${PYTHONNOUSERSITE:-<unset>}\"; \
          env | grep -c '^BASH_FUNC_' || true",
     ])
     .env("LD_PRELOAD", "/tmp/evil.so")
@@ -783,6 +798,7 @@ fn sec6_probe_scrubs_root_linker_shell_and_python_hijack_env() {
     .env("BASH_ENV", &evil)
     .env("BASH_FUNC_evil%%", "() { touch /tmp/bad; }")
     .env("PYTHONPATH", "/tmp/py")
+    .env("PYTHONSAFEPATH", "1")
     .env("EPYTHON", "python3.99");
     scrub_probe_cmd_env(&mut sh, true);
     let out = sh.output().unwrap();
@@ -790,7 +806,7 @@ fn sec6_probe_scrubs_root_linker_shell_and_python_hijack_env() {
     assert!(!pwn.exists(), "BASH_ENV executed despite probe env scrub");
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "<unset>|<unset>|<unset>|<unset>|<unset>|1|0"
+        "<unset>|<unset>|<unset>|<unset>|<unset>|<unset>|1|0"
     );
     let _ = fs::remove_dir_all(&tmp);
 }

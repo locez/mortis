@@ -578,9 +578,9 @@ fn wave3_ebuild_env_scrub_roots_niceness_ionice_fail_clean_and_test_policy() {
         format!(
             "#!/bin/sh\n\
              NICE_VAL=$(cut -d' ' -f19 /proc/self/stat 2>/dev/null || echo unknown)\n\
-             printf 'ARGS=%s\\nPID=%s\\nNICE=%s\\n' \"$*\" \"$$\" \"$NICE_VAL\" > \"{out}\"\n\
+             printf 'ARGS=%s\\nPID=%s\\nNICE=%s\\nPWD=%s\\n' \"$*\" \"$$\" \"$NICE_VAL\" \"$PWD\" > \"{out}\"\n\
              for k in PYTHONPATH PYTHONHOME PYTHONUSERBASE PYTHONWARNINGS PYTHONIOENCODING \
-               PYTHONNOUSERSITE PYTHONDONTWRITEBYTECODE GNUMAKEFLAGS MFLAGS MAKEFLAGS MAKEOPTS \
+               PYTHONSAFEPATH PYTHONNOUSERSITE GNUMAKEFLAGS MFLAGS MAKEFLAGS MAKEOPTS \
                SANDBOX_ACTIVE SANDBOX_ON PORTAGE_QUIET EBUILD_DEFAULT_OPTS \
                PORTAGE_CONFIGROOT ROOT EPREFIX SYSROOT; do\n\
                eval \"v=\\${{$k-__UNSET__}}\"\n\
@@ -637,14 +637,15 @@ fn wave3_ebuild_env_scrub_roots_niceness_ionice_fail_clean_and_test_policy() {
 
     let dumped = fs::read_to_string(&env_dump).unwrap();
     assert!(dumped.contains("ARGS=--ignore-default-opts "));
+    assert!(dumped.contains("PWD=/\n"), "{dumped}");
     assert!(dumped.contains("PYTHONNOUSERSITE=1\n"), "{dumped}");
-    assert!(dumped.contains("PYTHONDONTWRITEBYTECODE=1\n"), "{dumped}");
     for scrubbed in [
         "PYTHONPATH",
         "PYTHONHOME",
         "PYTHONUSERBASE",
         "PYTHONWARNINGS",
         "PYTHONIOENCODING",
+        "PYTHONSAFEPATH",
         "GNUMAKEFLAGS",
         "MFLAGS",
         "MAKEFLAGS",

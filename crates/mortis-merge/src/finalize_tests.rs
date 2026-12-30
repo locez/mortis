@@ -336,6 +336,7 @@ fn sec6_install_info_scrubs_root_env_and_caps_runaway_pipe_output() {
         .env("SHELLOPTS", "xtrace")
         .env("BASHOPTS", "extdebug")
         .env("PYTHONPATH", "/tmp/py")
+        .env("PYTHONSAFEPATH", "1")
         .env("EPYTHON", "python3.14")
         .env("PERL5OPT", "-Mstrict")
         .env("RUBYOPT", "-rfoo");
@@ -358,6 +359,7 @@ fn sec6_install_info_scrubs_root_env_and_caps_runaway_pipe_output() {
         "SHELLOPTS",
         "BASHOPTS",
         "PYTHONPATH",
+        "PYTHONSAFEPATH",
         "EPYTHON",
         "PERL5OPT",
         "RUBYOPT",
@@ -373,7 +375,12 @@ fn sec6_install_info_scrubs_root_env_and_caps_runaway_pipe_output() {
         Some(OsStr::new("C"))
     );
     assert_eq!(
-        envs.get(OsStr::new("PYTHONSAFEPATH"))
+        envs.get(OsStr::new("PYTHONNOUSERSITE"))
+            .and_then(|v| v.as_deref()),
+        Some(OsStr::new("1"))
+    );
+    assert_ne!(
+        envs.get(OsStr::new("PYTHONDONTWRITEBYTECODE"))
             .and_then(|v| v.as_deref()),
         Some(OsStr::new("1"))
     );

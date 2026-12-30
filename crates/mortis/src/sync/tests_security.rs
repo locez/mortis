@@ -531,8 +531,9 @@ fn e1_02_03_04_05_06_07_12_sync_tool_and_privdrop_env_hardening() {
         vec!["<unset>", "<unset>", "<unset>", "<unset>", "val"]
     );
 
-    // 3. ToolEnv::Gemato & ToolEnv::Emaint scrub Python & GPG hijack vars (incl. EPYTHON)
-    //    and pin safe Python flags (`PYTHONNOUSERSITE`, `PYTHONDONTWRITEBYTECODE`, `PYTHONSAFEPATH`).
+    // 3. ToolEnv::Gemato & ToolEnv::Emaint scrub Python & GPG hijack vars (incl. EPYTHON and
+    //    PYTHONSAFEPATH) and pin PYTHONNOUSERSITE=1 without leaking PYTHONSAFEPATH=1 or forcing
+    //    PYTHONDONTWRITEBYTECODE=1 into `emaint sync` `postsync.d` hooks/plugins.
     let py_gpg_vars = [
         "PYTHONPATH",
         "PYTHONHOME",
@@ -545,6 +546,7 @@ fn e1_02_03_04_05_06_07_12_sync_tool_and_privdrop_env_hardening() {
         "PYTHONPROFILEIMPORTTIME",
         "PYTHONDEVMODE",
         "PYTHONBREAKPOINT",
+        "PYTHONSAFEPATH",
         "EPYTHON",
         "GNUPG",
         "GNUPGCONF",
@@ -553,26 +555,59 @@ fn e1_02_03_04_05_06_07_12_sync_tool_and_privdrop_env_hardening() {
         "GPG_AGENT_INFO",
         "PINENTRY_USER_DATA",
         "PYTHONNOUSERSITE",
-        "PYTHONDONTWRITEBYTECODE",
-        "PYTHONSAFEPATH",
     ];
     for tool in [ToolEnv::Gemato, ToolEnv::Emaint] {
         let mut cmd = Command::new("/bin/sh");
         for v in py_gpg_vars {
             cmd.env(v, "poisoned");
         }
+        cmd.env_remove("PYTHONDONTWRITEBYTECODE");
         apply_tool_env(&mut cmd, tool, false);
         let got = run_sh(cmd, &py_gpg_vars);
         for (var, val) in py_gpg_vars.iter().zip(got.iter()) {
-            if matches!(
-                *var,
-                "PYTHONNOUSERSITE" | "PYTHONDONTWRITEBYTECODE" | "PYTHONSAFEPATH"
-            ) {
+            if *var == "PYTHONNOUSERSITE" {
                 assert_eq!(val, "1", "{tool:?} must pin {var}=1");
             } else {
                 assert_eq!(val, "<unset>", "{tool:?} failed to scrub {var}");
             }
         }
+    }
+    // Empirically verify real `python3 <scripts>/hook.py` sibling-module import succeeds
+    // under both `ToolEnv::Emaint` (even when ambient PYTHONSAFEPATH=1 was set!) and
+    // `ToolEnv::Hook`.
+    let py_bin = if Path::new("/usr/bin/python3").is_file() {
+        "/usr/bin/python3"
+    } else {
+        "python3"
+    };
+    let tmp_sib = SyncFixture::new("sync-py-sibling");
+    let scripts_dir = tmp_sib.path("scripts");
+    fs::create_dir_all(&scripts_dir).unwrap();
+    fs::write(
+        scripts_dir.join("sibling_mod.py"),
+        "MARKER = 'SYNC_SIBLING_OK'\n",
+    )
+    .unwrap();
+    let driver = scripts_dir.join("hook_driver.py");
+    fs::write(&driver, "import sibling_mod\nprint(sibling_mod.MARKER)\n").unwrap();
+    for tool in [ToolEnv::Emaint, ToolEnv::Hook] {
+        let mut py_cmd = Command::new(py_bin);
+        py_cmd.arg(&driver).current_dir("/");
+        if tool == ToolEnv::Emaint {
+            py_cmd.env("PYTHONSAFEPATH", "1");
+        } else {
+            py_cmd.env_remove("PYTHONSAFEPATH");
+        }
+        apply_tool_env(&mut py_cmd, tool, false);
+        let out = py_cmd.output().unwrap();
+        assert!(
+            out.status.success()
+                && String::from_utf8_lossy(&out.stdout).trim() == "SYNC_SIBLING_OK",
+            "{tool:?} broke sibling Python import: status={:?} stdout={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     // 4. apply_sync_user_drop scrubs all privilege-drop hijack vars (E1-05/06/07/12).

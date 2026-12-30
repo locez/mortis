@@ -34,6 +34,7 @@ const INSTALL_INFO_SCRUB_VARS: &[&str] = &[
     "PYTHONUSERBASE",
     "PYTHONINSPECT",
     "PYTHONBREAKPOINT",
+    "PYTHONSAFEPATH",
     "EPYTHON",
     "PERL5OPT",
     "PERL5LIB",
@@ -256,9 +257,7 @@ pub(super) fn scrub_install_info_env(cmd: &mut Command, is_root: bool) {
     cmd.env("LC_ALL", "C")
         .env("LANG", "C")
         .env("LANGUAGE", "C")
-        .env("PYTHONNOUSERSITE", "1")
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("PYTHONSAFEPATH", "1");
+        .env("PYTHONNOUSERSITE", "1");
 }
 
 struct PgrpKillGuard(Option<libc::pid_t>);

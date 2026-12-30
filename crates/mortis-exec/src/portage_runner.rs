@@ -227,9 +227,11 @@ impl PortageBuildRunner {
             cmd.arg(phase);
         }
         // Scrub ambient Python, shell, Make, sandbox, quiet, and default-opts
-        // env vars (including `BASH_FUNC_*`) before applying `BuildEnv`.
+        // env vars (including `BASH_FUNC_*` and `PYTHONSAFEPATH`) before
+        // applying `BuildEnv`, and pin `cwd = /` so CWD never influences tools.
         scrub_portage_subprocess_env(cmd.as_std_mut());
-        cmd.env("PORTAGE_CONFIGROOT", eff_config_root)
+        cmd.current_dir("/")
+            .env("PORTAGE_CONFIGROOT", eff_config_root)
             .env("ROOT", eff_root)
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_file))

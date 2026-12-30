@@ -149,7 +149,7 @@ impl PortageEnv {
 
         let python = self.resolve_python(inherit_ambient);
         let mut cmd = Command::new(&python);
-        cmd.args(["-I", "-X", "utf8", "-c", SCRIPT])
+        cmd.args(["-I", "-B", "-X", "utf8", "-c", SCRIPT])
             .arg(mode)
             .args(args)
             .current_dir("/")

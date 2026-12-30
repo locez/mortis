@@ -450,6 +450,11 @@ def _apply_roots(req):
 
 
 def _import_portage():
+    # `-I` isolates merge_helper.py itself (`sys.flags.safe_path == True`), but
+    # does not strip `PYTHONSAFEPATH` from `os.environ`. Pop it before
+    # initializing Portage so `doebuild` / `EbuildPhase` child phases never
+    # inherit `PYTHONSAFEPATH=1` and break sibling-module Python imports.
+    os.environ.pop("PYTHONSAFEPATH", None)
     import portage
 
     portage._internal_caller = True

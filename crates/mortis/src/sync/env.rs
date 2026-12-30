@@ -69,6 +69,7 @@ const PYTHON_TOOL_SCRUB_VARS: &[&str] = &[
     "PYTHONPROFILEIMPORTTIME",
     "PYTHONDEVMODE",
     "PYTHONBREAKPOINT",
+    "PYTHONSAFEPATH",
     "EPYTHON",
 ];
 
@@ -218,9 +219,11 @@ pub(crate) fn apply_tool_env(cmd: &mut StdCommand, tool: ToolEnv, effective_root
             for var in PYTHON_TOOL_SCRUB_VARS {
                 cmd.env_remove(var);
             }
-            cmd.env("PYTHONNOUSERSITE", "1")
-                .env("PYTHONDONTWRITEBYTECODE", "1")
-                .env("PYTHONSAFEPATH", "1");
+            // Block `$HOME/.local` user-site hijacking of `python-exec2`
+            // wrappers (`/usr/bin/gemato`, `/usr/bin/emaint`) without setting
+            // `PYTHONSAFEPATH=1` (which would leak into `emaint sync`
+            // `postsync.d` hooks/plugins and break sibling-module imports).
+            cmd.env("PYTHONNOUSERSITE", "1");
             for var in GPG_SCRUB_VARS {
                 cmd.env_remove(var);
             }

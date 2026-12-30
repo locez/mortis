@@ -261,6 +261,9 @@ impl SyncCtx {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .process_group(0);
+        if matches!(tool_env, ToolEnv::Gemato | ToolEnv::Emaint | ToolEnv::Hook) {
+            std_cmd.current_dir("/");
+        }
 
         if let Some(path) = &self.path_override {
             std_cmd.env("PATH", path);

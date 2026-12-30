@@ -697,8 +697,8 @@ fn config_preserves_emerge_arguments_and_status_and_rejects_pretend() {
         "bin/emerge",
         r#"#!/bin/sh
 test "$PWD" = / || exit 98
-test -z "$PYTHONPATH$EPYTHON$BASH_FUNC_test" || exit 99
-test "$PYTHONNOUSERSITE:$PYTHONDONTWRITEBYTECODE:$PYTHONSAFEPATH" = 1:1:1 || exit 97
+test -z "$PYTHONPATH$EPYTHON$PYTHONSAFEPATH$BASH_FUNC_test" || exit 99
+test "$PYTHONNOUSERSITE:${PYTHONDONTWRITEBYTECODE-__UNSET__}" = "1:__UNSET__" || exit 97
 test "$ROOT:$SYSROOT" = /:/ || exit 96
 printf '%s\n' "$@"
 exit 37
@@ -709,6 +709,7 @@ exit 37
             .env_clear()
             .env("PATH", fx.dir.join("bin"))
             .env("PYTHONPATH", "/ignored")
+            .env("PYTHONSAFEPATH", "1")
             .env("BASH_FUNC_test", "ignored")
             .env("EPYTHON", "ignored")
             .env("SYSROOT", "/cross")

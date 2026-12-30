@@ -23,6 +23,7 @@ const SCRUB_PYTHON_ENV: &[&str] = &[
     "PYTHONPROFILEIMPORTTIME",
     "PYTHONDEVMODE",
     "PYTHONBREAKPOINT",
+    "PYTHONSAFEPATH",
     "EPYTHON",
 ];
 
@@ -104,9 +105,12 @@ fn scrub_python_helper_env_with<'a>(
             cmd.env_remove(var);
         }
     }
-    cmd.env("PYTHONNOUSERSITE", "1")
-        .env("PYTHONDONTWRITEBYTECODE", "1")
-        .env("PYTHONSAFEPATH", "1");
+    // `-I -B` isolates the direct `python3` helper (`safe_path=True`,
+    // `no_user_site=1`, `dont_write_bytecode=True`) without exporting
+    // `PYTHONSAFEPATH=1` or `PYTHONDONTWRITEBYTECODE=1` into child processes
+    // spawned by Portage (`portdb.aux_get` or set plugins). Keep
+    // `PYTHONNOUSERSITE=1` to shield indirect Python helpers from `$HOME/.local`.
+    cmd.env("PYTHONNOUSERSITE", "1");
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -172,7 +176,7 @@ pub(crate) fn resolve_system_python_with(
     PathBuf::from("python3")
 }
 
-/// Builds a hardened `python3 -I -X utf8` [`Command`] rooted at `/` so CWD
+/// Builds a hardened `python3 -I -B -X utf8` [`Command`] rooted at `/` so CWD
 /// modules (`portage.py`, `json.py`), active virtualenvs, `PYTHONPATH`,
 /// `PYTHONUSERBASE`, `EPYTHON`, hostile `PYTHON*`/`BASH_FUNC_*`/shell variables,
 /// and (under `euid == 0`) `LD_*`/glibc/runtime injection variables cannot
@@ -180,7 +184,7 @@ pub(crate) fn resolve_system_python_with(
 pub(crate) fn python_helper_command(eprefix: &str) -> Command {
     let bin = resolve_system_python(eprefix);
     let mut cmd = Command::new(bin);
-    cmd.args(["-I", "-X", "utf8"]).current_dir("/");
+    cmd.args(["-I", "-B", "-X", "utf8"]).current_dir("/");
     let ambient: Vec<OsString> = std::env::vars_os().map(|(k, _)| k).collect();
     scrub_python_helper_env_with(
         &mut cmd,
@@ -344,8 +348,9 @@ mod tests {
             OsStr::new("PATH"),
         ];
 
-        // Non-root scrubs shell/Python/EPYTHON/BASH_FUNC_* and pins PYTHONSAFEPATH,
-        // without stripping arbitrary LD_* (e.g. Portage sandbox LD_PRELOAD).
+        // Non-root scrubs shell/Python/EPYTHON/PYTHONSAFEPATH/BASH_FUNC_* and
+        // pins PYTHONNOUSERSITE=1 without exporting PYTHONSAFEPATH=1 or
+        // PYTHONDONTWRITEBYTECODE=1, and without stripping arbitrary LD_*.
         let mut non_root = Command::new("/usr/bin/python3");
         scrub_python_helper_env_with(&mut non_root, false, ambient);
         let non_root_envs: std::collections::BTreeMap<String, Option<String>> = non_root
@@ -361,6 +366,7 @@ mod tests {
             "PYTHONPATH",
             "EPYTHON",
             "PYTHONMALLOC",
+            "PYTHONSAFEPATH",
             "BASH_ENV",
             "ENV",
             "IFS",
@@ -375,12 +381,11 @@ mod tests {
                 "non-root scrubber must remove {key}"
             );
         }
-        assert_eq!(non_root_envs.get("PYTHONSAFEPATH"), Some(&Some("1".into())));
         assert_eq!(
             non_root_envs.get("PYTHONNOUSERSITE"),
             Some(&Some("1".into()))
         );
-        assert_eq!(
+        assert_ne!(
             non_root_envs.get("PYTHONDONTWRITEBYTECODE"),
             Some(&Some("1".into()))
         );
