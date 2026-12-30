@@ -256,6 +256,10 @@ pub(crate) fn parse_solver_tokens(
             Long("resume") if started_as_weave => resume = true,
             Long("skipfirst") if started_as_weave => skipfirst = true,
             Long("sync") if is_weave && started_as_upgrade => sync = true,
+            Long("autounmask") => {
+                req.autounmask.enabled = Some(opt_yes_no(&mut parser, "autounmask")?);
+                explicit.autounmask = true;
+            }
             Long("autounmask-write") if started_as_weave => {
                 autounmask.write = opt_yes_no(&mut parser, "autounmask-write")?;
                 explicit.autounmask_write = true;
@@ -264,9 +268,56 @@ pub(crate) fn parse_solver_tokens(
                 autounmask.continue_mode = opt_autounmask_continue(&mut parser)?;
                 explicit.autounmask_continue = true;
             }
-            Long("autounmask-license") if started_as_weave => {
-                autounmask.license = opt_yes_no(&mut parser, "autounmask-license")?;
+            Long("autounmask-license") => {
+                let on = opt_yes_no(&mut parser, "autounmask-license")?;
+                autounmask.license = on;
+                req.autounmask.allow_license = Some(on);
+                req.autounmask_license = Some(on);
                 explicit.autounmask_license = true;
+            }
+            Long("autounmask-keep-masks") => {
+                req.autounmask.keep_masks = Some(opt_yes_no(&mut parser, "autounmask-keep-masks")?);
+                explicit.autounmask_keep_masks = true;
+            }
+            Long("autounmask-keep-keywords") => {
+                req.autounmask.keep_keywords =
+                    Some(opt_yes_no(&mut parser, "autounmask-keep-keywords")?);
+                explicit.autounmask_keep_keywords = true;
+            }
+            Long("autounmask-use") => {
+                req.autounmask.allow_use = Some(opt_yes_no(&mut parser, "autounmask-use")?);
+                explicit.autounmask_use = true;
+            }
+            Long("autounmask-backtrack") => {
+                req.autounmask.backtrack = Some(opt_yes_no(&mut parser, "autounmask-backtrack")?);
+                explicit.autounmask_backtrack = true;
+            }
+            Long("autounmask-unrestricted-atoms") => {
+                req.autounmask.unrestricted_atoms =
+                    Some(opt_yes_no(&mut parser, "autounmask-unrestricted-atoms")?);
+                explicit.autounmask_unrestricted_atoms = true;
+            }
+            Long("autounmask-only") if started_as_weave => {
+                autounmask.only = opt_yes_no(&mut parser, "autounmask-only")?;
+                explicit.autounmask_only = true;
+            }
+            Long("accept-properties") => {
+                let val = parser
+                    .value()?
+                    .into_string()
+                    .map_err(|_| lexopt::Error::from("--accept-properties must be valid UTF-8"))?;
+                paths
+                    .env_overrides
+                    .insert("ACCEPT_PROPERTIES".to_owned(), val);
+            }
+            Long("accept-restrict") => {
+                let val = parser
+                    .value()?
+                    .into_string()
+                    .map_err(|_| lexopt::Error::from("--accept-restrict must be valid UTF-8"))?;
+                paths
+                    .env_overrides
+                    .insert("ACCEPT_RESTRICT".to_owned(), val);
             }
             Long("config-root") => {
                 paths.config_root = Some(crate::startup::parse_cli_root_path(parser.value()?))

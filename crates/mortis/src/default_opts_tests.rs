@@ -882,3 +882,65 @@ fn newrepo_default_is_a_switch_and_ignores_invalid_assignments() {
         assert_eq!(w.request.newrepo, expected, "{opts}");
     }
 }
+
+#[test]
+fn round2_autounmask_safety_guards_and_accept_opts_in_emerge_default_opts() {
+    // 1. Gentoo recommended EMERGE_DEFAULT_OPTS safety guard bundle is preserved
+    //    faithfully across both `weave` and `resolve` (never silently dropped!).
+    let guards = cfg_with(
+        "--autounmask-write=y --autounmask-keep-masks=y --autounmask-keep-keywords=y \
+         --autounmask-use=n --autounmask-license=n --autounmask-backtrack=y \
+         --autounmask-unrestricted-atoms=y --autounmask-only=y",
+    );
+    let w = replay_weave_defaults(&base_weave(), &guards, false);
+    assert!(w.autounmask.write);
+    assert!(w.autounmask.only);
+    assert!(!w.autounmask.license);
+    assert_eq!(w.request.autounmask.keep_masks, Some(true));
+    assert_eq!(w.request.autounmask.keep_keywords, Some(true));
+    assert_eq!(w.request.autounmask.allow_use, Some(false));
+    assert_eq!(w.request.autounmask.allow_license, Some(false));
+    assert_eq!(w.request.autounmask_license, Some(false));
+    assert_eq!(w.request.autounmask.backtrack, Some(true));
+    assert_eq!(w.request.autounmask.unrestricted_atoms, Some(true));
+
+    let r = replay_resolve_defaults(&base_resolve(), &guards);
+    assert_eq!(r.request.autounmask.keep_masks, Some(true));
+    assert_eq!(r.request.autounmask.keep_keywords, Some(true));
+    assert_eq!(r.request.autounmask.allow_use, Some(false));
+    assert_eq!(r.request.autounmask.allow_license, Some(false));
+    assert_eq!(r.request.autounmask.backtrack, Some(true));
+    assert_eq!(r.request.autounmask.unrestricted_atoms, Some(true));
+
+    // 2. Explicit CLI overrides always win over EMERGE_DEFAULT_OPTS guards.
+    let mut cli = base_weave();
+    cli.request.autounmask.keep_masks = Some(false);
+    cli.request.autounmask.keep_keywords = Some(false);
+    cli.request.autounmask.allow_use = Some(true);
+    cli.request.autounmask.unrestricted_atoms = Some(false);
+    cli.autounmask.only = false;
+    cli.explicit.autounmask_keep_masks = true;
+    cli.explicit.autounmask_keep_keywords = true;
+    cli.explicit.autounmask_use = true;
+    cli.explicit.autounmask_unrestricted_atoms = true;
+    cli.explicit.autounmask_only = true;
+    let w_ov = replay_weave_defaults(&cli, &guards, false);
+    assert_eq!(w_ov.request.autounmask.keep_masks, Some(false));
+    assert_eq!(w_ov.request.autounmask.keep_keywords, Some(false));
+    assert_eq!(w_ov.request.autounmask.allow_use, Some(true));
+    assert_eq!(w_ov.request.autounmask.unrestricted_atoms, Some(false));
+    assert!(!w_ov.autounmask.only);
+
+    // 3. `--accept-properties -interactive` / `--accept-restrict -fetch` in
+    //    `EMERGE_DEFAULT_OPTS` have no effect (matching Portage) and MUST NOT
+    //    misparse `-interactive` as `-n`/`-t`/`-a`/`-v` short flags.
+    let acc = replay_weave_defaults(
+        &base_weave(),
+        &cfg_with("--accept-properties -interactive --accept-restrict -fetch"),
+        false,
+    );
+    assert!(
+        !acc.request.noreplace && !acc.tree && !acc.ask && acc.verbosity == Verbosity::Normal,
+        "accept-* value leaked into short flags: {acc:?}"
+    );
+}

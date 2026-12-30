@@ -13,6 +13,8 @@ use crate::args::{DeselectArgs, Output, PruneArgs, ResolveArgs, Verbosity, Weave
 use crate::hook_exec::{AutounmaskContinue, AutounmaskOptions};
 use crate::output::{ColorChoice, is_portage_nocolor_true};
 
+#[path = "default_opts_autounmask.rs"]
+mod autounmask_opts;
 #[path = "default_opts_tokens.rs"]
 mod tokens;
 
@@ -416,6 +418,20 @@ fn apply_tokens(
     }
 }
 
+fn next_opt_bool(inline: Option<&str>, tokens: &[String], idx: &mut usize) -> Option<bool> {
+    if let Some(raw) = inline {
+        return parse_bool(raw);
+    }
+    if let Some(next) = tokens.get(*idx)
+        && !next.starts_with('-')
+        && let Some(b) = parse_bool(next)
+    {
+        *idx += 1;
+        return Some(b);
+    }
+    Some(true)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_long(
     name: &str,
@@ -428,19 +444,9 @@ fn apply_long(
     explicit: &ExplicitFlags,
     locks: BinpkgLocks,
 ) {
-    let next_opt_bool = |v: Option<&str>, tokens: &[String], idx: &mut usize| -> Option<bool> {
-        if let Some(raw) = v {
-            return parse_bool(raw);
-        }
-        if let Some(next) = tokens.get(*idx)
-            && !next.starts_with('-')
-            && let Some(b) = parse_bool(next)
-        {
-            *idx += 1;
-            return Some(b);
-        }
-        Some(true)
-    };
+    if autounmask_opts::apply_autounmask_long(name, inline, tokens, idx, dst, explicit) {
+        return;
+    }
     let set_opt = |slot: &mut bool,
                    locked: bool,
                    inline: Option<&str>,
@@ -712,50 +718,12 @@ fn apply_long(
                 *pretend_ref = on;
             }
         }
-        "autounmask" => {
-            if let Some(on) = next_opt_bool(inline, tokens, idx) {
-                dst.autounmask_disabled = !on;
-                if !on
-                    && !explicit.autounmask_write
-                    && let Some(au) = dst.autounmask.as_deref_mut()
-                {
-                    au.write = false;
-                }
-            }
-        }
-        "autounmask-write" => {
-            if let Some(on) = next_opt_bool(inline, tokens, idx)
-                && let Some(au) = dst.autounmask.as_deref_mut()
-                && !explicit.autounmask_write
-            {
-                au.write = on;
-            }
-        }
-        "autounmask-continue" => {
-            let parsed = if let Some(raw) = inline {
-                parse_autounmask_continue(raw)
-            } else if let Some(next) = tokens.get(*idx)
-                && !next.starts_with('-')
-                && let Some(mode) = parse_autounmask_continue(next)
-            {
-                *idx += 1;
-                Some(mode)
-            } else {
-                Some(AutounmaskContinue::Yes)
-            };
-            if let (Some(au), Some(mode)) = (dst.autounmask.as_deref_mut(), parsed)
-                && !explicit.autounmask_continue
-            {
-                au.continue_mode = mode;
-            }
-        }
-        "autounmask-license" => {
-            if let Some(on) = next_opt_bool(inline, tokens, idx)
-                && let Some(au) = dst.autounmask.as_deref_mut()
-                && !explicit.autounmask_license
-            {
-                au.license = on;
-            }
+        // Portage parses `--accept-properties` / `--accept-restrict` before
+        // `EMERGE_DEFAULT_OPTS` (`_emerge/main.py:1282-1285`), so they have no
+        // effect here; consume any separate value (which may start with `-`,
+        // e.g. `-interactive`) so it is never misinterpreted as short flags.
+        "accept-properties" | "accept-restrict" if inline.is_none() && *idx < tokens.len() => {
+            *idx += 1;
         }
         _ => {}
     }

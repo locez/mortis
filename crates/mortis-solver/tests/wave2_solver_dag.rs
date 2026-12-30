@@ -180,7 +180,7 @@ fn d01_depclean_fails_closed_on_unparseable_or_wildcard_root_atoms() {
     let plug_engine = Engine::new(SolverConfig {
         config_root: plug_root.clone(),
         root: plug_root,
-        repo_overrides: Vec::new(),
+        ..Default::default()
     })
     .with_host_env(false)
     .with_set_expander(wild_expander);
@@ -229,7 +229,7 @@ fn d03_cross_root_broot_separation_and_depclean_excludes_bdepend() {
     let engine = Engine::new(SolverConfig {
         config_root: cfg_root,
         root: target_root.clone(),
-        repo_overrides: Vec::new(),
+        ..Default::default()
     })
     .with_host_env(false);
     let mut cfg = engine.load_config().unwrap();
@@ -320,7 +320,7 @@ fn d03_cross_root_broot_separation_and_depclean_excludes_bdepend() {
     let same_engine = Engine::new(SolverConfig {
         config_root: same_root.clone(),
         root: same_root.clone(),
-        repo_overrides: Vec::new(),
+        ..Default::default()
     })
     .with_host_env(false);
     let mut same_cfg = same_engine.load_config().unwrap();

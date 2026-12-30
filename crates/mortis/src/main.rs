@@ -324,6 +324,7 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
                 config_root: probe_cr.or_else(|| args.config_root.clone()),
                 root: probe_root.or_else(|| args.root.clone()),
                 repo_overrides: Vec::new(),
+                env_overrides: Default::default(),
             });
             let targets = probe_targets(emerge_args);
             let loaded_cfg = wiring::load_portage_config(&cfg).ok();

@@ -22,7 +22,8 @@ use serde_json::{Value, json};
 
 use crate::args::{Output, Verbosity, WeaveArgs};
 use crate::cmd_weave::{
-    ResumedContext, WeaveResumeContext, execute_resolved_weave, resolve_weave_plan,
+    ResumedContext, WeaveResumeContext, execute_resolved_weave, finish_autounmask_only_resolved,
+    resolve_weave_plan, sync_autounmask_request,
 };
 use crate::completions::{split_atom_op, split_pf};
 use crate::hook_exec::AutounmaskOutcome;
@@ -357,7 +358,7 @@ pub(crate) fn run_resume_weave(args: WeaveArgs, cfg: SolverConfig) -> Result<u8,
     // Restore saved myopts strictly where `!args.explicit.*` (ignoring
     // ephemeral UI flags); current CLI always takes precedence.
     opts::restore_myopts(&mut args, &saved.myopts);
-    args.request.autounmask_license = Some(args.autounmask.license);
+    sync_autounmask_request(&mut args);
 
     let mut spin = Spinner::start(
         "Loading repositories...",
@@ -442,6 +443,10 @@ pub(crate) fn run_resume_weave(args: WeaveArgs, cfg: SolverConfig) -> Result<u8,
         AutounmaskOutcome::Resolved(plan) => *plan,
         AutounmaskOutcome::Stop { exit_code } => return Ok(exit_code),
     };
+
+    if args.autounmask.only {
+        return finish_autounmask_only_resolved(&plan, &args);
+    }
 
     execute_resolved_weave(
         data,

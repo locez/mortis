@@ -24,7 +24,7 @@ use serde_json::Value;
 
 use crate::args::{CommandKind, Output, Verbosity, WeaveArgs};
 use crate::completions::{split_atom_op, split_pf};
-use crate::hook_exec::{AutounmaskOutcome, HookContext, PostWeavePayload};
+use crate::hook_exec::{AutounmaskContinue, AutounmaskOutcome, HookContext, PostWeavePayload};
 use crate::output::ColorChoice;
 use crate::resume::{ResumeTracker, clear_active_resume_locked, warn_mtimedb};
 use crate::spinner::Spinner;
@@ -68,7 +68,7 @@ impl WritableStartupArgs for WeaveArgs {
         self.no_hooks
     }
     fn is_read_only(&self) -> bool {
-        self.pretend || self.exec.dry_run
+        self.pretend || self.exec.dry_run || (self.autounmask.only && !self.autounmask.write)
     }
     fn preflight_fields(&mut self) -> (&mut bool, &mut bool, Output, bool, ColorChoice) {
         (
@@ -129,7 +129,7 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
 
     let read_only = args.pretend || args.exec.dry_run;
     output::emit_backtrack_notice(args.backtrack, args.verbosity, args.color);
-    args.request.autounmask_license = Some(args.autounmask.license);
+    sync_autounmask_request(&mut args);
 
     let spin = Spinner::start(
         "Loading repositories...",
@@ -155,6 +155,10 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
         AutounmaskOutcome::Stop { exit_code } => return Ok(exit_code),
     };
 
+    if args.autounmask.only {
+        return finish_autounmask_only_resolved(&plan, &args);
+    }
+
     execute_resolved_weave(
         data,
         plan,
@@ -163,6 +167,42 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
         hook_ctx,
         WeaveResumeContext::Fresh,
     )
+}
+
+/// Synchronizes CLI/default-opts autounmask policy onto `args.request` and
+/// emits Portage's `_emerge/actions.py:4044-4052` warning when `--autounmask=n`
+/// disables an explicit `--autounmask-continue=y`.
+pub(crate) fn sync_autounmask_request(args: &mut WeaveArgs) {
+    args.request.autounmask_license = Some(args.autounmask.license);
+    args.request.autounmask.allow_license = Some(args.autounmask.license);
+    if args.request.autounmask.enabled == Some(false)
+        && args.autounmask.continue_mode == AutounmaskContinue::Yes
+        && args.verbosity != Verbosity::Quiet
+    {
+        let warn = output::Style::for_stderr(args.color).paint("33;1", "warning:");
+        eprintln!("mortis: {warn} --autounmask-continue has been disabled by --autounmask=n");
+    }
+}
+
+/// Completes a resolved `--autounmask-only` run without merging packages,
+/// writing `@world`, or mutating `mtimedb` (matching Portage
+/// `_emerge/actions.py:337-340`).
+pub(crate) fn finish_autounmask_only_resolved(
+    plan: &ResolvePlan,
+    args: &WeaveArgs,
+) -> Result<u8, String> {
+    match args.output {
+        Output::Human => Ok(0),
+        Output::Json => {
+            resolve_out::render(plan, true, args.verbosity, args.tree, args.color)?;
+            Ok(0)
+        }
+        Output::Ndjson => {
+            let line = serde_json::json!({"event": "autounmask_only", "plan": plan});
+            let _ = writeln!(io::stdout().lock(), "{line}");
+            Ok(0)
+        }
+    }
 }
 
 /// Shared resolve + optional bounded `--autounmask-write` orchestration used by
@@ -212,7 +252,9 @@ pub(crate) fn resolve_weave_plan(
             }
             Output::Ndjson => weave_out::unsat_ndjson(&plan),
         }
-        return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
+        return Ok(AutounmaskOutcome::Stop {
+            exit_code: u8::from(!args.autounmask.only),
+        });
     }
     Ok(AutounmaskOutcome::Resolved(Box::new(plan)))
 }

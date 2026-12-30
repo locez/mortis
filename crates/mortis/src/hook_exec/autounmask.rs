@@ -64,6 +64,9 @@ pub(crate) struct AutounmaskOptions {
     pub(crate) continue_mode: AutounmaskContinue,
     /// `--autounmask-license[=y|n]` (default `true`).
     pub(crate) license: bool,
+    /// `--autounmask-only[=y|n]` (default `false`): perform autounmask only
+    /// without building or merging packages (`_emerge/actions.py:337-340`).
+    pub(crate) only: bool,
 }
 
 impl Default for AutounmaskOptions {
@@ -72,6 +75,7 @@ impl Default for AutounmaskOptions {
             write: false,
             continue_mode: AutounmaskContinue::Auto,
             license: true,
+            only: false,
         }
     }
 }
@@ -211,6 +215,8 @@ pub(crate) fn resolve_with_autounmask_io(
 ) -> Result<AutounmaskOutcome, String> {
     let mut effective_req = request.clone();
     effective_req.autounmask_license = Some(options.license);
+    effective_req.autounmask.allow_license = Some(options.license);
+    let stop_exit = u8::from(!options.only);
 
     let mut total_load_ms = load_ms;
     let mut plan = solver.resolve_with_hydration(data, &effective_req, total_load_ms);
@@ -224,7 +230,9 @@ pub(crate) fn resolve_with_autounmask_io(
             resolve_out::append_autounmask_hint(&mut plan);
         }
         emit_unsat(&plan, output, verbosity, io_ctx)?;
-        return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
+        return Ok(AutounmaskOutcome::Stop {
+            exit_code: stop_exit,
+        });
     }
 
     let effective_continue = options.continue_mode.effective(ask_active);
@@ -236,13 +244,17 @@ pub(crate) fn resolve_with_autounmask_io(
         let Some(conflict) = plan.conflict.as_ref() else {
             attach_applied(&mut plan, &cumulative_changes);
             emit_unsat(&plan, output, verbosity, io_ctx)?;
-            return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
+            return Ok(AutounmaskOutcome::Stop {
+                exit_code: stop_exit,
+            });
         };
 
         if !conflict.is_purely_fixable() {
             attach_applied(&mut plan, &cumulative_changes);
             emit_unsat(&plan, output, verbosity, io_ctx)?;
-            return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
+            return Ok(AutounmaskOutcome::Stop {
+                exit_code: stop_exit,
+            });
         }
 
         let normalized = match normalize_config_changes(conflict.config_changes.clone()) {
@@ -258,7 +270,9 @@ pub(crate) fn resolve_with_autounmask_io(
                 }
                 attach_applied(&mut plan, &cumulative_changes);
                 emit_unsat(&plan, output, verbosity, io_ctx)?;
-                return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
+                return Ok(AutounmaskOutcome::Stop {
+                    exit_code: stop_exit,
+                });
             }
             Err(contradiction) => {
                 let _ = writeln!(
@@ -268,7 +282,9 @@ pub(crate) fn resolve_with_autounmask_io(
                 );
                 attach_applied(&mut plan, &cumulative_changes);
                 emit_unsat(&plan, output, verbosity, io_ctx)?;
-                return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
+                return Ok(AutounmaskOutcome::Stop {
+                    exit_code: stop_exit,
+                });
             }
         };
 
@@ -286,7 +302,9 @@ pub(crate) fn resolve_with_autounmask_io(
             );
             attach_applied(&mut plan, &cumulative_changes);
             emit_unsat(&plan, output, verbosity, io_ctx)?;
-            return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
+            return Ok(AutounmaskOutcome::Stop {
+                exit_code: stop_exit,
+            });
         }
 
         // Interactive `--ask` TTY check MUST fail before writing anything (§4.2).
@@ -348,7 +366,9 @@ pub(crate) fn resolve_with_autounmask_io(
                         output,
                         io_ctx,
                     )?;
-                    return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
+                    return Ok(AutounmaskOutcome::Stop {
+                        exit_code: stop_exit,
+                    });
                 }
 
                 // Continuing to re-solve with warm index reuse.
@@ -400,7 +420,9 @@ pub(crate) fn resolve_with_autounmask_io(
                 // retrying or falling back to `zz-mortis`.
                 attach_applied(&mut plan, &cumulative_changes);
                 emit_unsat(&plan, output, verbosity, io_ctx)?;
-                return Ok(AutounmaskOutcome::Stop { exit_code: 1 });
+                return Ok(AutounmaskOutcome::Stop {
+                    exit_code: stop_exit,
+                });
             }
             ConfigWriteOutcome::Cancelled(sig) => {
                 return Ok(AutounmaskOutcome::Stop {
@@ -418,7 +440,9 @@ pub(crate) fn resolve_with_autounmask_io(
     );
     attach_applied(&mut plan, &cumulative_changes);
     emit_unsat(&plan, output, verbosity, io_ctx)?;
-    Ok(AutounmaskOutcome::Stop { exit_code: 1 })
+    Ok(AutounmaskOutcome::Stop {
+        exit_code: stop_exit,
+    })
 }
 
 fn reload_autounmask_config(

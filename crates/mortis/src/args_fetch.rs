@@ -345,6 +345,7 @@ pub(crate) fn parse_fetch(mut parser: lexopt::Parser) -> Result<Command, lexopt:
                 config_root: args.config_root.clone(),
                 root: args.root.clone(),
                 repo_overrides,
+                env_overrides: Default::default(),
             };
             let parser = lexopt::Parser::from_args(emerge_args);
             match parse_solver_tokens(parser, base, SolverMode::NativeFetch)? {

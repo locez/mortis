@@ -119,6 +119,7 @@ pub(crate) fn solver_config_with_cwd(
         config_root,
         root,
         repo_overrides: paths.repo_overrides.clone(),
+        env_overrides: paths.env_overrides.clone(),
     }
 }
 

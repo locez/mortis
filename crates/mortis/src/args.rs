@@ -44,6 +44,7 @@ pub(crate) use query::{
 };
 pub(crate) use sync::{SyncArgs, has_standalone_sync_str};
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
@@ -89,7 +90,7 @@ impl CommandKind {
     }
 }
 
-/// Explicit CLI path and repository overrides for the native solver.
+/// Explicit CLI path, repository, and config-env overrides for the native solver.
 /// Unset roots fall back to `PORTAGE_CONFIGROOT` / `ROOT` env vars, then `/`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct NativePaths {
@@ -99,6 +100,9 @@ pub(crate) struct NativePaths {
     pub(crate) root: Option<PathBuf>,
     /// `--repo-override <name>=<path>` overrides.
     pub(crate) repo_overrides: Vec<(String, PathBuf)>,
+    /// CLI env-layer overrides (`--accept-properties` -> `ACCEPT_PROPERTIES`,
+    /// `--accept-restrict` -> `ACCEPT_RESTRICT`).
+    pub(crate) env_overrides: BTreeMap<String, String>,
 }
 
 /// Which merge backend installs/unmerges packages for `mortis weave`.

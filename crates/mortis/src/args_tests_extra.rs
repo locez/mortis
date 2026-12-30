@@ -714,3 +714,113 @@ fn par12_negating_binpkg_flags_clears_implied_usepkg_unless_explicitly_set() {
     };
     assert!(!w.request.usepkg && !w.request.getbinpkg && !w.request.usepkgonly);
 }
+
+#[test]
+fn round2_all_autounmask_and_accept_properties_restrict_cli_flags_parse() {
+    use crate::hook_exec::AutounmaskContinue;
+
+    let Command::Weave(w) = parse_line(
+        "weave --autounmask=n --autounmask-write=y --autounmask-continue=y \
+         --autounmask-license=n --autounmask-keep-masks=y --autounmask-keep-keywords=y \
+         --autounmask-use=n --autounmask-backtrack=y --autounmask-unrestricted-atoms=y \
+         --autounmask-only=y --accept-properties=-interactive --accept-restrict=-fetch app-misc/foo",
+    )
+    .unwrap() else {
+        panic!("expected Weave");
+    };
+    assert_eq!(w.request.autounmask.enabled, Some(false));
+    assert!(w.autounmask.write && w.autounmask.only && !w.autounmask.license);
+    assert_eq!(w.autounmask.continue_mode, AutounmaskContinue::Yes);
+    assert_eq!(w.request.autounmask.allow_license, Some(false));
+    assert_eq!(w.request.autounmask_license, Some(false));
+    assert_eq!(w.request.autounmask.keep_masks, Some(true));
+    assert_eq!(w.request.autounmask.keep_keywords, Some(true));
+    assert_eq!(w.request.autounmask.allow_use, Some(false));
+    assert_eq!(w.request.autounmask.backtrack, Some(true));
+    assert_eq!(w.request.autounmask.unrestricted_atoms, Some(true));
+    assert!(
+        w.explicit.autounmask
+            && w.explicit.autounmask_write
+            && w.explicit.autounmask_continue
+            && w.explicit.autounmask_license
+            && w.explicit.autounmask_keep_masks
+            && w.explicit.autounmask_keep_keywords
+            && w.explicit.autounmask_use
+            && w.explicit.autounmask_backtrack
+            && w.explicit.autounmask_unrestricted_atoms
+            && w.explicit.autounmask_only
+    );
+    assert_eq!(
+        w.paths
+            .env_overrides
+            .get("ACCEPT_PROPERTIES")
+            .map(String::as_str),
+        Some("-interactive")
+    );
+    assert_eq!(
+        w.paths
+            .env_overrides
+            .get("ACCEPT_RESTRICT")
+            .map(String::as_str),
+        Some("-fetch")
+    );
+
+    // Space-separated values starting with `-` (containing `c`/`f`!) must NOT
+    // trigger top-level `-c` (prune) or `-f` (fetch) dispatch.
+    let Command::Weave(top) = parse_tokens(&[
+        "-p",
+        "--accept-properties",
+        "-interactive",
+        "--accept-restrict",
+        "-fetch",
+        "app-misc/foo",
+    ])
+    .unwrap() else {
+        panic!("expected top-level Weave, not Prune/Fetch");
+    };
+    assert!(top.pretend);
+    assert_eq!(
+        top.paths
+            .env_overrides
+            .get("ACCEPT_PROPERTIES")
+            .map(String::as_str),
+        Some("-interactive")
+    );
+    assert_eq!(
+        top.paths
+            .env_overrides
+            .get("ACCEPT_RESTRICT")
+            .map(String::as_str),
+        Some("-fetch")
+    );
+
+    // All 7 solver autounmask policy flags + accept-* work on `mortis resolve`.
+    let Command::Resolve(r) = parse_line(
+        "resolve --autounmask --autounmask-keep-masks --autounmask-keep-keywords \
+         --autounmask-use=n --autounmask-license=n --autounmask-backtrack=n \
+         --autounmask-unrestricted-atoms --accept-properties=* --accept-restrict=* app-misc/foo",
+    )
+    .unwrap() else {
+        panic!("expected Resolve");
+    };
+    assert_eq!(r.request.autounmask.enabled, Some(true));
+    assert_eq!(r.request.autounmask.keep_masks, Some(true));
+    assert_eq!(r.request.autounmask.keep_keywords, Some(true));
+    assert_eq!(r.request.autounmask.allow_use, Some(false));
+    assert_eq!(r.request.autounmask.allow_license, Some(false));
+    assert_eq!(r.request.autounmask.backtrack, Some(false));
+    assert_eq!(r.request.autounmask.unrestricted_atoms, Some(true));
+
+    // Invalid boolean values are rejected with a CLI parse error.
+    for bad in [
+        "weave --autounmask=maybe app-misc/foo",
+        "weave --autounmask-keep-masks=maybe app-misc/foo",
+        "weave --autounmask-keep-keywords=maybe app-misc/foo",
+        "weave --autounmask-use=maybe app-misc/foo",
+        "weave --autounmask-backtrack=maybe app-misc/foo",
+        "weave --autounmask-unrestricted-atoms=maybe app-misc/foo",
+        "weave --autounmask-only=maybe app-misc/foo",
+    ] {
+        assert!(parse_line(bad).is_err(), "expected error for {bad}");
+    }
+}

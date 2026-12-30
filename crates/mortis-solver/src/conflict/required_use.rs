@@ -65,7 +65,7 @@ pub(crate) fn build_required_use_conflict_report(
         }
     }
 
-    let allow_license = provider.request.autounmask_license != Some(false);
+    let policy = provider.request.effective_autounmask_policy();
     let mut acc = ConflictAcc {
         saw_use: true,
         ..ConflictAcc::default()
@@ -119,13 +119,7 @@ pub(crate) fn build_required_use_conflict_report(
 
         let extra_use = incoming_use.get(&sid).map(Vec::as_slice).unwrap_or(&[]);
         results.push(inspect_repo_pkg_gaps(
-            provider,
-            repo_idx,
-            extra_use,
-            None,
-            None,
-            None,
-            allow_license,
+            provider, repo_idx, extra_use, None, None, None, policy,
         ));
     }
 

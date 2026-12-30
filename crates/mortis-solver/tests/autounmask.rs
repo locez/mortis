@@ -838,7 +838,7 @@ fn warm_reload_config_reuses_indexes_and_resolves_cleanly_in_round_two() {
     let engine = Engine::new(SolverConfig {
         config_root: root.clone(),
         root: root.clone(),
-        repo_overrides: Vec::new(),
+        ..Default::default()
     })
     .with_host_env(false);
 

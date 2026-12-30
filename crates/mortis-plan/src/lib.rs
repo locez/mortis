@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+mod autounmask;
 mod depclean;
 mod exec;
 mod hooks;
@@ -11,6 +12,7 @@ mod report;
 mod resolve;
 mod sync;
 
+pub use autounmask::{AutounmaskPolicy, EffectiveAutounmaskPolicy};
 pub use depclean::{DepcleanEntry, DepcleanPlan, DepcleanRequest, ProtectedTarget, ReverseDep};
 pub use exec::{
     ElogEntry, ExecItemOutcome, ExecItemReport, ExecOptions, ExecReport, ExecSummary, PreservedLib,

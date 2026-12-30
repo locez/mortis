@@ -77,6 +77,10 @@ pub struct SolverConfig {
     pub root: PathBuf,
     /// Explicit repository location overrides (`name -> path`).
     pub repo_overrides: Vec<(String, PathBuf)>,
+    /// Explicit environment-layer variable overrides (e.g. CLI
+    /// `--accept-properties` -> `ACCEPT_PROPERTIES`, `--accept-restrict` ->
+    /// `ACCEPT_RESTRICT`), applied on top of host environment variables.
+    pub env_overrides: BTreeMap<String, String>,
 }
 
 impl Default for SolverConfig {
@@ -85,6 +89,7 @@ impl Default for SolverConfig {
             config_root: PathBuf::from("/"),
             root: PathBuf::from("/"),
             repo_overrides: Vec::new(),
+            env_overrides: BTreeMap::new(),
         }
     }
 }
@@ -148,6 +153,14 @@ impl Engine {
         };
         if self.inherit_host_env {
             opts = opts.with_host_env();
+        }
+        if !self.config.env_overrides.is_empty() {
+            opts.env_overrides.extend(
+                self.config
+                    .env_overrides
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone())),
+            );
         }
         if self.config.root.as_os_str().is_empty() {
             opts = opts.with_unset_root();

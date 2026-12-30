@@ -74,12 +74,26 @@ pub(crate) struct ExplicitFlags {
     pub(crate) verbosity: bool,
     /// `--color`
     pub(crate) color: bool,
+    /// `--autounmask[=y|n]`
+    pub(crate) autounmask: bool,
     /// `--autounmask-write[=y|n]`
     pub(crate) autounmask_write: bool,
     /// `--autounmask-continue[=y|n|auto]`
     pub(crate) autounmask_continue: bool,
     /// `--autounmask-license[=y|n]`
     pub(crate) autounmask_license: bool,
+    /// `--autounmask-keep-masks[=y|n]`
+    pub(crate) autounmask_keep_masks: bool,
+    /// `--autounmask-keep-keywords[=y|n]`
+    pub(crate) autounmask_keep_keywords: bool,
+    /// `--autounmask-use[=y|n]`
+    pub(crate) autounmask_use: bool,
+    /// `--autounmask-backtrack[=y|n]`
+    pub(crate) autounmask_backtrack: bool,
+    /// `--autounmask-unrestricted-atoms[=y|n]`
+    pub(crate) autounmask_unrestricted_atoms: bool,
+    /// `--autounmask-only[=y|n]`
+    pub(crate) autounmask_only: bool,
     /// `-t` / `--tree[=y|n]`
     pub(crate) tree: bool,
     /// `--verbose-conflicts`

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use mortis_plan::{ConfigChange, ConfigFixHint, UseContradiction};
+use mortis_plan::{ConfigChange, ConfigFixHint, EffectiveAutounmaskPolicy, UseContradiction};
 use mortis_pms::{Cpn, Cpv, PackagePattern, Slot, SlotDep};
 use mortis_store::use_eval::PkgMeta;
 use resolvo::NameId;
@@ -52,6 +52,110 @@ pub(super) fn use_fix_target_spec_for_cpv(atom: &GroundedAtom, cpv: &Cpv) -> Str
         return format!("{}:{slot}", atom.cpn);
     }
     atom.cpn.to_string()
+}
+
+/// Computes the base atom for a proposed autounmask entry on `(cpv, slot)`:
+/// - `unrestricted == false` (default): exact `"={cpv}"`.
+/// - `unrestricted == true` (`--autounmask-unrestricted-atoms=y`): mirrors
+///   Portage `_emerge/depgraph.py:10805-10990` (`check_if_latest`):
+///   `">={cpv}"` if latest overall, `">={cpv}:{slot}"` if latest in slot,
+///   else `"={cpv}"` (checking visibility iff `check_visibility == true`).
+pub(super) fn autounmask_base_atom(
+    provider: &PortageProvider<'_>,
+    cpv: &Cpv,
+    slot: &Slot,
+    unrestricted: bool,
+    check_visibility: bool,
+) -> String {
+    if !unrestricted {
+        return format!("={cpv}");
+    }
+    let cpn = cpv.cpn();
+    let mut is_latest = true;
+    let mut is_latest_in_slot = true;
+    let data = provider.data();
+
+    let mut check_other =
+        |other_ver: &mortis_pms::Version, other_slot: &str, visible: bool| -> bool {
+            if check_visibility && !visible {
+                return true;
+            }
+            if other_ver > &cpv.version {
+                is_latest = false;
+                if other_slot == slot.slot {
+                    is_latest_in_slot = false;
+                    return false;
+                }
+            }
+            true
+        };
+
+    let mut still_latest_in_slot = true;
+    for &vi in provider.vdb_indices_for_cpn(&cpn) {
+        let m = provider.cached_vdb_meta(vi);
+        if !check_other(&m.cpv.version, &m.slot.slot, m.excluded.is_none()) {
+            still_latest_in_slot = false;
+            break;
+        }
+    }
+    if still_latest_in_slot
+        && !provider.request.usepkgonly
+        && let Some(idxs) = data.repos.by_cpn.get(&cpn)
+    {
+        for &ri in idxs {
+            let p = &data.repos.packages[ri];
+            let visible = if check_visibility {
+                provider.cached_repo_meta(ri).excluded.is_none()
+            } else {
+                true
+            };
+            if !check_other(&p.cpv.version, &p.slot.slot, visible) {
+                still_latest_in_slot = false;
+                break;
+            }
+        }
+    }
+    if still_latest_in_slot && provider.binpkgs_enabled() {
+        for &bi in provider.binpkg_indices_for_cpn(&cpn) {
+            let p = &data.binpkgs.packages[bi];
+            if p.is_remote && !provider.remote_binpkgs_enabled() {
+                continue;
+            }
+            let m = provider.cached_binpkg_meta(bi);
+            if !check_other(&m.cpv.version, &m.slot.slot, m.excluded.is_none()) {
+                break;
+            }
+        }
+    }
+
+    if is_latest {
+        format!(">={cpv}")
+    } else if is_latest_in_slot {
+        format!(">={cpv}:{}", slot.slot)
+    } else {
+        format!("={cpv}")
+    }
+}
+
+/// Formats an explanatory hint when a safety policy flag blocks an autounmask
+/// category (matching Portage's `--autounmask*` guard behavior).
+pub(super) fn policy_withheld_hint(
+    kind: &str,
+    atom_cpv: &str,
+    detail: Option<&str>,
+    flag: &str,
+    target_file: &str,
+) -> String {
+    match detail {
+        Some(d) => format!(
+            "{kind} for {atom_cpv} ({d}) was withheld by {flag}; configure {target_file} manually"
+        ),
+        None => {
+            format!(
+                "{kind} for {atom_cpv} was withheld by {flag}; configure {target_file} manually"
+            )
+        }
+    }
 }
 
 pub(super) fn keyword_fix_note(
@@ -243,7 +347,7 @@ pub(super) fn verify_merged_use_changes(
     provider: &PortageProvider<'_>,
     fixes: &[PlannedFix],
     normalized: &[ConfigChange],
-    allow_license: bool,
+    policy: EffectiveAutounmaskPolicy,
 ) -> Option<MergedUseViolation> {
     let use_entries: Vec<(PackagePattern, &Vec<String>)> = normalized
         .iter()
@@ -405,7 +509,7 @@ pub(super) fn verify_merged_use_changes(
         {
             let joined = missing_lics.join(" ");
             let atom = format!("={}", pkg.cpv);
-            let hint = if !allow_license {
+            let hint = if policy.license_disabled_by_flag {
                 format!(
                     "Merged USE changes for {atom} activate unaccepted license(s) ({joined}) withheld by --autounmask-license=n; configure {FILE_LICENSE} or ACCEPT_LICENSE manually"
                 )
@@ -416,10 +520,12 @@ pub(super) fn verify_merged_use_changes(
             };
             return Some(MergedUseViolation {
                 is_license: true,
-                withheld_license: !allow_license,
+                withheld_license: policy.license_disabled_by_flag,
                 is_masked_attr: false,
                 hint,
-                withheld_atom: (!allow_license).then_some((atom, missing_lics)),
+                withheld_atom: policy
+                    .license_disabled_by_flag
+                    .then_some((atom, missing_lics)),
             });
         }
 

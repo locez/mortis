@@ -124,7 +124,7 @@ fn p0_depclean_plugin_world_sets_protection_and_fail_closed() {
     let solver_cfg = SolverConfig {
         config_root: tmp.0.clone(),
         root: tmp.0.clone(),
-        repo_overrides: Vec::new(),
+        ..Default::default()
     };
 
     // Working plugin expander protects plugin-set members in depclean and why.

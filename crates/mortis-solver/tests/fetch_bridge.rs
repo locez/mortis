@@ -228,7 +228,7 @@ fn native_plan_source_fetch_manifest_parity() {
         SolverConfig {
             config_root: tmp.join("fs"),
             root: tmp.join("fs"),
-            repo_overrides: Vec::new(),
+            ..Default::default()
         },
         req(&["app-misc/diskpkg"]),
     )

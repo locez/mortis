@@ -5,6 +5,7 @@
 //! multi-gap visibility extraction, `|| ( LicA LicB )` license choices, and
 //! conjunctive/disjunctive Mixed UNSAT fixability guards.
 
+mod algebra;
 mod checks;
 mod fixability;
 mod format;
@@ -585,7 +586,7 @@ fn finalize_conflict_report(
     raw_explanation: &str,
     verbose_extra: &str,
 ) -> ConflictReport {
-    let allow_license = provider.request.autounmask_license != Some(false);
+    let policy = provider.request.effective_autounmask_policy();
     let mut extra_withheld_licenses = Vec::new();
 
     for hint in plan.extra_hints {
@@ -597,7 +598,11 @@ fn finalize_conflict_report(
         }
     }
 
-    let raw_changes: Vec<ConfigChange> = plan.fixes.iter().map(|f| f.change.clone()).collect();
+    let raw_changes: Vec<ConfigChange> = if policy.enabled {
+        plan.fixes.iter().map(|f| f.change.clone()).collect()
+    } else {
+        Vec::new()
+    };
 
     let config_changes = match normalize_config_changes(raw_changes) {
         Ok(normalized) => {
@@ -613,7 +618,7 @@ fn finalize_conflict_report(
                 *has_unfixable_conjunctive = true;
                 Vec::new()
             } else if let Some(viol) =
-                verify_merged_use_changes(provider, &plan.fixes, &normalized, allow_license)
+                verify_merged_use_changes(provider, &plan.fixes, &normalized, policy)
             {
                 acc.hints.insert(viol.hint);
                 if viol.is_license {

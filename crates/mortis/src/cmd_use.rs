@@ -9,6 +9,7 @@ use std::time::Instant;
 use mortis_solver::SolverConfig;
 use mortis_store::config::{DEFAULT_USE_ORDER, INCREMENTALS, PortageConfig};
 use mortis_store::use_desc::UseDescIndex;
+use mortis_store::use_eval::expand_colon_syntax;
 use serde_json::{Value, json};
 
 use crate::args::{UseArgs, Verbosity};
@@ -159,6 +160,16 @@ fn eval_global_use_status(
         .filter(|s| !s.is_empty())
         .collect();
 
+    // Per Portage `UseManager.extract_global_USE_changes` (`config.py:831-835`):
+    // exact `*/*` entries in `/etc/portage/package.use` belong to the global
+    // `"conf"` layer (after `make.conf` `USE` and before `make.conf` `USE_EXPAND`).
+    let conf_global_pkg_use: Vec<&[String]> = config
+        .user_package_use
+        .iter()
+        .filter(|(raw, _)| raw.trim() == "*/*")
+        .map(|(_, vals)| vals.as_slice())
+        .collect();
+
     let mut state: Option<(bool, &'static str)> = None;
 
     for &layer in use_order.iter().rev() {
@@ -184,6 +195,7 @@ fn eval_global_use_status(
                     &mut state,
                     &config.make_conf,
                     "make.conf",
+                    &conf_global_pkg_use,
                     flag,
                     &use_expand,
                     &use_expand_unprefixed,
@@ -194,6 +206,7 @@ fn eval_global_use_status(
                     &mut state,
                     &config.env_overrides,
                     "environment",
+                    &[],
                     flag,
                     &use_expand,
                     &use_expand_unprefixed,
@@ -203,12 +216,11 @@ fn eval_global_use_status(
         }
     }
 
+    // Per Portage `UseManager.getUseMask(pkg=None)` / `getUseForce(pkg=None)`
+    // (`UseManager.py:446,504`): global masks/forces come strictly from active
+    // profiles (never unrelated overlay/repo `profiles/use.{mask,force}`).
     let mut forced = BTreeSet::new();
     let mut masked = BTreeSet::new();
-    for rr in &config.repo_rules {
-        apply_simple_modifier(&mut forced, &rr.use_force);
-        apply_simple_modifier(&mut masked, &rr.use_mask);
-    }
     for node in &config.profiles {
         apply_simple_modifier(&mut forced, &node.use_force);
         apply_simple_modifier(&mut masked, &node.use_mask);
@@ -265,6 +277,13 @@ fn apply_simple_modifier(set: &mut BTreeSet<String>, tokens: &[String]) {
     }
 }
 
+/// Matches Portage `portage/package/ebuild/config.py:2909, 2918`: USE wildcard
+/// expansion applies ONLY to `_*`-suffixed tokens (`foo_*` -> prefix `"foo_"`),
+/// never arbitrary `foo*` or bare `*`.
+fn wildcard_underscore_prefix(tok: &str) -> Option<&str> {
+    tok.ends_with("_*").then(|| &tok[..tok.len() - 1])
+}
+
 fn apply_use_token(
     state: &mut Option<(bool, &'static str)>,
     raw: &str,
@@ -280,14 +299,14 @@ fn apply_use_token(
             *state = Some((false, source));
         }
     } else if let Some(neg) = tok.strip_prefix('-') {
-        if let Some(pfx) = neg.strip_suffix('*') {
+        if let Some(pfx) = wildcard_underscore_prefix(neg) {
             if flag.starts_with(pfx) && state.is_some_and(|(on, _)| on) {
                 *state = Some((false, source));
             }
         } else if neg == flag {
             *state = Some((false, source));
         }
-    } else if let Some(pfx) = tok.strip_suffix('*') {
+    } else if let Some(pfx) = wildcard_underscore_prefix(tok) {
         if flag.starts_with(pfx) {
             *state = Some((true, source));
         }
@@ -340,6 +359,7 @@ fn apply_var_layer(
     state: &mut Option<(bool, &'static str)>,
     map: &BTreeMap<String, String>,
     source: &'static str,
+    extra_pkg_use: &[&[String]],
     flag: &str,
     use_expand: &[String],
     use_expand_unprefixed: &[String],
@@ -354,6 +374,11 @@ fn apply_var_layer(
     if let Some(u) = map.get("USE") {
         for tok in u.split_whitespace() {
             apply_use_token(state, tok, source, flag);
+        }
+    }
+    for tokens in extra_pkg_use {
+        for tok in expand_colon_syntax(tokens) {
+            apply_use_token(state, &tok, "package.use", flag);
         }
     }
     for var in use_expand {
@@ -650,37 +675,107 @@ mod tests {
             }
         );
 
-        // O-17: repository-level profiles/use.mask and profiles/use.force apply
-        // before profile nodes and can be overridden by profile negations.
+        // CLI-USE-1 (Portage UseManager.getUseMask(pkg=None) / getUseForce(pkg=None)):
+        // repository/overlay-level `profiles/use.{mask,force}` are repo-scoped and
+        // MUST NOT leak into global `mortis use <flag>` status; only active profile
+        // `use.{mask,force}` nodes apply globally (and child profiles can negate parent masks).
         config
             .repo_rules
             .push(mortis_store::config::RepoProfileRules {
-                use_mask: vec!["repo_masked".into(), "unmasked_by_profile".into()],
-                use_force: vec!["repo_forced".into()],
+                repo: "otherov".into(),
+                use_mask: vec!["ov_masked".into()],
+                use_force: vec!["ov_forced".into()],
                 ..Default::default()
             });
-        config.profiles[0]
-            .use_mask
-            .push("-unmasked_by_profile".into());
         assert_eq!(
-            eval_global_use_status(&config, "repo_masked", None),
-            GlobalUseStatus {
-                state: GlobalUseState::Masked,
-                source: Some("profile use.mask"),
-            }
-        );
-        assert_eq!(
-            eval_global_use_status(&config, "repo_forced", None),
-            GlobalUseStatus {
-                state: GlobalUseState::Forced,
-                source: Some("profile use.force"),
-            }
-        );
-        assert_eq!(
-            eval_global_use_status(&config, "unmasked_by_profile", None),
+            eval_global_use_status(&config, "ov_masked", None),
             GlobalUseStatus {
                 state: GlobalUseState::NotSet,
                 source: None,
+            }
+        );
+        assert_eq!(
+            eval_global_use_status(&config, "ov_forced", None),
+            GlobalUseStatus {
+                state: GlobalUseState::NotSet,
+                source: None,
+            }
+        );
+
+        let mut child_profile = ProfileNode::default();
+        child_profile.use_mask.push("-masked_flag".into());
+        config.profiles.push(child_profile);
+        assert_eq!(
+            eval_global_use_status(&config, "masked_flag", None),
+            GlobalUseStatus {
+                state: GlobalUseState::NotSet,
+                source: None,
+            }
+        );
+
+        // CLI-USE-1: `*/*` entries in `/etc/portage/package.use` belong to global `conf`
+        // (including `USE_EXPAND:` colon syntax), while per-package entries do not.
+        config.user_package_use.push((
+            "*/*".into(),
+            vec!["starflag".into(), "ABI_X86:".into(), "32".into()],
+        ));
+        config
+            .user_package_use
+            .push(("app-misc/only".into(), vec!["pkg_only_flag".into()]));
+        assert_eq!(
+            eval_global_use_status(&config, "starflag", None),
+            GlobalUseStatus {
+                state: GlobalUseState::Enabled,
+                source: Some("package.use"),
+            }
+        );
+        assert_eq!(
+            eval_global_use_status(&config, "abi_x86_32", Some("ABI_X86")),
+            GlobalUseStatus {
+                state: GlobalUseState::Enabled,
+                source: Some("package.use"),
+            }
+        );
+        assert_eq!(
+            eval_global_use_status(&config, "pkg_only_flag", None),
+            GlobalUseStatus {
+                state: GlobalUseState::NotSet,
+                source: None,
+            }
+        );
+
+        // CLI-USE-1: USE wildcards apply strictly to `_*`-suffixed tokens (`foo_*`),
+        // NEVER arbitrary `foo*` (Portage `config.py:2909, 2918`).
+        config.make_conf.insert(
+            "USE".into(),
+            "foo* bar_* baz_one -baz* qux_one -qux_*".into(),
+        );
+        assert_eq!(
+            eval_global_use_status(&config, "foobar", None),
+            GlobalUseStatus {
+                state: GlobalUseState::NotSet,
+                source: None,
+            }
+        );
+        assert_eq!(
+            eval_global_use_status(&config, "bar_two", None),
+            GlobalUseStatus {
+                state: GlobalUseState::Enabled,
+                source: Some("make.conf"),
+            }
+        );
+        assert_eq!(
+            eval_global_use_status(&config, "baz_one", None),
+            GlobalUseStatus {
+                state: GlobalUseState::Enabled,
+                source: Some("make.conf"),
+            }
+        );
+        assert_eq!(
+            eval_global_use_status(&config, "qux_one", None),
+            GlobalUseStatus {
+                state: GlobalUseState::Disabled,
+                source: Some("make.conf"),
             }
         );
     }

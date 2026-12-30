@@ -271,7 +271,7 @@ fn engine_why_loads_only_config_and_vdb_without_repos() {
     let engine = Engine::new(SolverConfig {
         config_root: root.clone(),
         root: root.clone(),
-        repo_overrides: Vec::new(),
+        ..Default::default()
     })
     .with_host_env(false);
     let report = engine.why("lib").unwrap();

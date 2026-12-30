@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{PlanError, SCHEMA_VERSION};
+use crate::{AutounmaskPolicy, EffectiveAutounmaskPolicy, PlanError, SCHEMA_VERSION};
 
 const fn default_true() -> bool {
     true
@@ -97,6 +97,12 @@ pub struct ResolveRequest {
     /// required candidate needs a license change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autounmask_license: Option<bool>,
+    /// Full `--autounmask*` solver policy flags (`--autounmask`,
+    /// `--autounmask-keep-masks`, `--autounmask-keep-keywords`,
+    /// `--autounmask-use`, `--autounmask-license`,
+    /// `--autounmask-unrestricted-atoms`, `--autounmask-backtrack`).
+    #[serde(default, skip_serializing_if = "AutounmaskPolicy::is_default")]
+    pub autounmask: AutounmaskPolicy,
     /// `--exclude <ATOM>` package atoms excluded from being merged/rebuilt.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
@@ -151,6 +157,7 @@ impl Default for ResolveRequest {
             empty_tree: false,
             dynamic_deps: true,
             autounmask_license: None,
+            autounmask: AutounmaskPolicy::default(),
             exclude: Vec::new(),
             usepkg_exclude: Vec::new(),
             usepkg_include: Vec::new(),
@@ -159,6 +166,14 @@ impl Default for ResolveRequest {
             usepkg_exclude_live: None,
             verbose_conflicts: false,
         }
+    }
+}
+
+impl ResolveRequest {
+    /// Computes effective autounmask permissions for this request.
+    pub fn effective_autounmask_policy(&self) -> EffectiveAutounmaskPolicy {
+        self.autounmask
+            .effective(self.autounmask_license, self.binpkg_respect_use)
     }
 }
 

@@ -1,275 +1,23 @@
-//! Single-pass multi-gap visibility extraction and deterministic AND/OR
-//! candidate/branch fixability algebra.
+//! Single-pass multi-gap visibility extraction and blocker/candidate probing.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use mortis_plan::{ConfigChange, LicenseAlternative, UseContradiction};
-use mortis_pms::{Blocker, Cpv};
+use mortis_plan::{ConfigChange, EffectiveAutounmaskPolicy, UseContradiction};
+use mortis_pms::Blocker;
 use mortis_store::use_eval::PkgMeta;
 use resolvo::{NameId, SolvableId};
 
-use super::checks::{FILE_LICENSE, FILE_USE, keyword_fix_note, use_fix_target_spec_for_cpv};
+pub(super) use super::algebra::{
+    CandidateSortKey, FixPlan, FixResult, PlannedFix, WithheldLicenseFix, and_results, or_results,
+};
+use super::checks::{
+    FILE_ACCEPT_KEYWORDS, FILE_LICENSE, FILE_UNMASK, FILE_USE, autounmask_base_atom,
+    keyword_fix_note, policy_withheld_hint, use_fix_target_spec_for_cpv,
+};
 use super::license::{analyze_license_gaps, format_license_alt_hint, suggest_required_use_fix};
 use crate::intern::SolvableEntry;
 use crate::model::{ExclusionTag, GroundedAtom, GroundedUseDep};
 use crate::provider::PortageProvider;
-
-/// Tie-breaker ranking concrete candidates in the same slot (higher version,
-/// higher repo priority, then lexically later repository name matching
-/// Portage `portage/repository/config.py:1210-1212`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct CandidateSortKey {
-    pub(super) version: mortis_pms::Version,
-    pub(super) repo_priority: i32,
-    pub(super) repo: String,
-}
-
-impl CandidateSortKey {
-    /// Returns `Ordering::Less` when `self` is preferred over `other`.
-    pub(super) fn cmp_preferred(&self, other: &Self) -> Ordering {
-        other
-            .version
-            .cmp(&self.version)
-            .then_with(|| other.repo_priority.cmp(&self.repo_priority))
-            .then_with(|| other.repo.cmp(&self.repo))
-    }
-}
-
-/// One structured [`ConfigChange`] paired with candidate context for ranking,
-/// cross-atom contradiction checks, and human diagnostics.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct PlannedFix {
-    pub(super) change: ConfigChange,
-    pub(super) target_cpv: Option<Cpv>,
-    pub(super) is_wildcard_keyword: bool,
-    pub(super) summary_subject: Option<String>,
-}
-
-/// A license change withheld by `--autounmask-license=n`, preserved solely for
-/// human-readable `config_fixes` / `hints` (never added to `config_changes`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct WithheldLicenseFix {
-    pub(super) atom: String,
-    pub(super) licenses: Vec<String>,
-}
-
-/// Accumulated structured changes, withheld license diagnostics, and license
-/// disjunction alternatives along a candidate/branch evaluation path.
-#[derive(Debug, Clone, Default)]
-pub(super) struct FixPlan {
-    pub(super) fixes: Vec<PlannedFix>,
-    pub(super) withheld_licenses: Vec<WithheldLicenseFix>,
-    pub(super) license_alternatives: Vec<LicenseAlternative>,
-    pub(super) extra_hints: Vec<String>,
-    /// Required USE flag polarities `(cpv, flag, enabled)` locked by incoming
-    /// USE-dep constraints on selected candidates (including flags already in
-    /// the desired state, so contradictory conjuncts like `[ssl]` + `[-ssl]`
-    /// are caught even on excluded candidates).
-    pub(super) locked_use_constraints: Vec<(Cpv, String, bool)>,
-    /// Positive conjunctive atoms active on the chosen path (used to detect
-    /// guaranteed same-slot `SlotConflict` across sibling conjuncts even when
-    /// CDCL stopped on an earlier fixable UNSAT core).
-    pub(super) conj_positive_atoms: Vec<GroundedAtom>,
-    pub(super) selected_candidate_rank: Option<CandidateSortKey>,
-}
-
-impl FixPlan {
-    pub(super) fn extend(&mut self, other: Self) {
-        self.fixes.extend(other.fixes);
-        self.withheld_licenses.extend(other.withheld_licenses);
-        self.license_alternatives.extend(other.license_alternatives);
-        self.extra_hints.extend(other.extra_hints);
-        self.locked_use_constraints
-            .extend(other.locked_use_constraints);
-        self.conj_positive_atoms.extend(other.conj_positive_atoms);
-        if self.selected_candidate_rank.is_none() {
-            self.selected_candidate_rank = other.selected_candidate_rank;
-        }
-    }
-
-    pub(super) fn is_empty(&self) -> bool {
-        self.fixes.is_empty() && self.withheld_licenses.is_empty()
-    }
-
-    fn needs_changes(&self) -> bool {
-        !self.fixes.is_empty()
-    }
-
-    fn unmask_count(&self) -> usize {
-        self.fixes
-            .iter()
-            .filter(|f| matches!(f.change, ConfigChange::Unmask { .. }))
-            .count()
-    }
-
-    fn wildcard_keyword_count(&self) -> usize {
-        self.fixes.iter().filter(|f| f.is_wildcard_keyword).count()
-    }
-
-    fn license_count(&self) -> usize {
-        self.fixes
-            .iter()
-            .filter(|f| matches!(f.change, ConfigChange::License { .. }))
-            .count()
-    }
-
-    fn cmp_preferred(
-        &self,
-        other: &Self,
-        idx_a: usize,
-        idx_b: usize,
-        compare_candidates: bool,
-    ) -> Ordering {
-        self.needs_changes()
-            .cmp(&other.needs_changes())
-            .then_with(|| self.unmask_count().cmp(&other.unmask_count()))
-            .then_with(|| {
-                self.wildcard_keyword_count()
-                    .cmp(&other.wildcard_keyword_count())
-            })
-            .then_with(|| self.license_count().cmp(&other.license_count()))
-            .then_with(|| self.fixes.len().cmp(&other.fixes.len()))
-            .then_with(|| {
-                if compare_candidates {
-                    match (
-                        &self.selected_candidate_rank,
-                        &other.selected_candidate_rank,
-                    ) {
-                        (Some(a), Some(b)) => a.cmp_preferred(b),
-                        (Some(_), None) => Ordering::Less,
-                        (None, Some(_)) => Ordering::Greater,
-                        (None, None) => Ordering::Equal,
-                    }
-                } else {
-                    Ordering::Equal
-                }
-            })
-            .then_with(|| idx_a.cmp(&idx_b))
-    }
-}
-
-/// Outcome of evaluating fixability for one node, requirement, or branch.
-#[derive(Debug, Clone)]
-pub(super) enum FixResult {
-    /// Satisfiable (empty `FixPlan`) or fixable via the collected `FixPlan`.
-    Fixable(FixPlan),
-    /// Cannot be fixed automatically via `/etc/portage/package.*`.
-    Unfixable {
-        /// True when a non-license unfixable conflict (`Missing`, `Blocker`,
-        /// `SlotConflict`, unfixable `REQUIRED_USE`, etc.) blocks recovery.
-        has_conjunctive_unfixable: bool,
-        /// True when `--autounmask-license=n` withheld a required license fix.
-        withheld_license: bool,
-        /// Best-effort diagnostic plan for human hints / `config_fixes`.
-        diag_plan: FixPlan,
-    },
-}
-
-impl FixResult {
-    pub(super) fn unfixable_conj() -> Self {
-        Self::Unfixable {
-            has_conjunctive_unfixable: true,
-            withheld_license: false,
-            diag_plan: FixPlan::default(),
-        }
-    }
-}
-
-/// Combines conjunctive (`AND`) requirements: ALL must be fixable.
-pub(super) fn and_results(results: impl IntoIterator<Item = FixResult>) -> FixResult {
-    let mut all_fixable = true;
-    let mut has_conj = false;
-    let mut withheld_lic = false;
-    let mut merged = FixPlan::default();
-
-    for res in results {
-        match res {
-            FixResult::Fixable(plan) => merged.extend(plan),
-            FixResult::Unfixable {
-                has_conjunctive_unfixable,
-                withheld_license,
-                diag_plan,
-            } => {
-                all_fixable = false;
-                has_conj |= has_conjunctive_unfixable;
-                withheld_lic |= withheld_license;
-                merged.extend(diag_plan);
-            }
-        }
-    }
-
-    if all_fixable {
-        FixResult::Fixable(merged)
-    } else {
-        FixResult::Unfixable {
-            has_conjunctive_unfixable: has_conj,
-            withheld_license: withheld_lic,
-            diag_plan: merged,
-        }
-    }
-}
-
-/// Combines disjunctive (`OR`) alternatives (slot candidates, `AnyOf` branches,
-/// or multi-slot `Union` version sets): ANY single fixable branch wins.
-pub(super) fn or_results(results: Vec<(usize, FixResult)>, compare_candidates: bool) -> FixResult {
-    if results.is_empty() {
-        return FixResult::unfixable_conj();
-    }
-
-    let mut best_fixable: Option<(usize, FixPlan)> = None;
-    let mut unfixables: Vec<(usize, bool, bool, FixPlan)> = Vec::new();
-
-    for (idx, res) in results {
-        match res {
-            FixResult::Fixable(plan) => {
-                let take = best_fixable.as_ref().is_none_or(|(b_idx, b_plan)| {
-                    plan.cmp_preferred(b_plan, idx, *b_idx, compare_candidates) == Ordering::Less
-                });
-                if take {
-                    best_fixable = Some((idx, plan));
-                }
-            }
-            FixResult::Unfixable {
-                has_conjunctive_unfixable,
-                withheld_license,
-                diag_plan,
-            } => unfixables.push((idx, has_conjunctive_unfixable, withheld_license, diag_plan)),
-        }
-    }
-
-    if let Some((_, plan)) = best_fixable {
-        return FixResult::Fixable(plan);
-    }
-
-    let all_have_conj = unfixables.iter().all(|(_, conj, _, _)| *conj);
-    let any_withheld = unfixables.iter().any(|(_, _, lic, _)| *lic);
-
-    let best_diag = unfixables
-        .into_iter()
-        .min_by(|(ia, ca, la, pa), (ib, cb, lb, pb)| {
-            let tier = |c: bool, l: bool, p: &FixPlan| -> u8 {
-                if !c && l {
-                    0
-                } else if !p.is_empty() {
-                    1
-                } else {
-                    2
-                }
-            };
-            tier(*ca, *la, pa)
-                .cmp(&tier(*cb, *lb, pb))
-                .then_with(|| pa.cmp_preferred(pb, *ia, *ib, compare_candidates))
-        })
-        .map(|(_, _, _, p)| p)
-        .unwrap_or_default();
-
-    FixResult::Unfixable {
-        has_conjunctive_unfixable: all_have_conj,
-        withheld_license: any_withheld,
-        diag_plan: best_diag,
-    }
-}
 
 /// Inspects ALL visibility and USE-dep gaps on a `SolvableId` in one pass.
 pub(super) fn inspect_solvable_gaps(
@@ -279,7 +27,7 @@ pub(super) fn inspect_solvable_gaps(
     use_atom_override: Option<String>,
     use_reason: Option<String>,
     graph_excl: Option<&ExclusionTag>,
-    allow_license: bool,
+    policy: EffectiveAutounmaskPolicy,
 ) -> FixResult {
     match provider.solvable_entry(sid) {
         SolvableEntry::Ebuild { repo_idx, .. } => inspect_repo_pkg_gaps(
@@ -289,15 +37,11 @@ pub(super) fn inspect_solvable_gaps(
             use_atom_override,
             use_reason,
             graph_excl,
-            allow_license,
+            policy,
         ),
-        SolvableEntry::Binpkg { binpkg_idx, .. } => inspect_binpkg_gaps(
-            provider,
-            binpkg_idx,
-            extra_use_deps,
-            graph_excl,
-            allow_license,
-        ),
+        SolvableEntry::Binpkg { binpkg_idx, .. } => {
+            inspect_binpkg_gaps(provider, binpkg_idx, extra_use_deps, graph_excl, policy)
+        }
         SolvableEntry::Vdb { .. } | SolvableEntry::AnyOfBranch { .. } => {
             FixResult::unfixable_conj()
         }
@@ -305,32 +49,56 @@ pub(super) fn inspect_solvable_gaps(
 }
 
 /// Extracts `package.mask` and `ACCEPT_KEYWORDS` gaps for `pkg_meta` into `plan`,
-/// returning `(has_visibility_gap, unfixable_arch_mask)`.
+/// returning `(has_visibility_gap, unfixable)`.
 fn collect_mask_and_keyword_gaps(
     provider: &PortageProvider<'_>,
     pkg_meta: &PkgMeta<'_>,
     atom_cpv: &str,
+    policy: EffectiveAutounmaskPolicy,
     plan: &mut FixPlan,
 ) -> (bool, bool) {
     let mut found = false;
-    let mut unfixable_arch = false;
+    let mut unfixable = false;
+    let base_atom = autounmask_base_atom(
+        provider,
+        pkg_meta.cpv,
+        pkg_meta.slot,
+        policy.unrestricted_atoms,
+        false,
+    );
     if let Some(mask) = provider.evaluator().check_mask(pkg_meta) {
         found = true;
-        plan.fixes.push(PlannedFix {
-            change: ConfigChange::Unmask {
-                atom: atom_cpv.to_owned(),
-                reason: Some(format!("masked by {}", mask.atom)),
-            },
-            target_cpv: Some(pkg_meta.cpv.clone()),
-            is_wildcard_keyword: false,
-            summary_subject: Some(atom_cpv.to_owned()),
-        });
+        if policy.allow_unmasks {
+            plan.fixes.push(PlannedFix {
+                change: ConfigChange::Unmask {
+                    atom: base_atom.clone(),
+                    reason: Some(format!("masked by {}", mask.atom)),
+                },
+                target_cpv: Some(pkg_meta.cpv.clone()),
+                is_wildcard_keyword: false,
+                summary_subject: Some(atom_cpv.to_owned()),
+            });
+        } else {
+            unfixable = true;
+            let flag = if !policy.enabled {
+                "--autounmask=n"
+            } else {
+                "--autounmask-keep-masks=y"
+            };
+            plan.extra_hints.push(policy_withheld_hint(
+                "Unmask",
+                atom_cpv,
+                None,
+                flag,
+                FILE_UNMASK,
+            ));
+        }
     }
     if let Err(kw) = provider.evaluator().check_keywords(pkg_meta) {
         found = true;
         let host_arch = provider.host_arch();
         if ExclusionTag::is_explicitly_broken_for_arch(&kw.missing_keywords, host_arch) {
-            unfixable_arch = true;
+            unfixable = true;
             if let Some(arch) = host_arch {
                 plan.extra_hints.push(format!(
                     "{atom_cpv} explicitly masks host architecture (-{arch}) in KEYWORDS and cannot be auto-unmasked"
@@ -339,33 +107,57 @@ fn collect_mask_and_keyword_gaps(
         } else {
             let (tok, is_wildcard) =
                 ExclusionTag::host_keyword_for(&kw.missing_keywords, host_arch);
-            let note = keyword_fix_note(&kw.missing_keywords, host_arch, is_wildcard);
-            let kw_atom = provider
-                .evaluator()
-                .non_shadowed_keyword_atom(pkg_meta, atom_cpv.to_owned());
-            plan.fixes.push(PlannedFix {
-                change: ConfigChange::Keyword {
-                    atom: kw_atom,
-                    keyword: tok.clone(),
-                    reason: Some(note),
-                },
-                target_cpv: Some(pkg_meta.cpv.clone()),
-                is_wildcard_keyword: is_wildcard,
-                summary_subject: Some(format!("{atom_cpv} ({tok})")),
-            });
+            let allowed = if is_wildcard {
+                policy.allow_missing_keywords
+            } else {
+                policy.allow_unstable_keywords
+            };
+            if allowed {
+                let note = keyword_fix_note(&kw.missing_keywords, host_arch, is_wildcard);
+                let kw_atom = provider
+                    .evaluator()
+                    .non_shadowed_keyword_atom(pkg_meta, base_atom);
+                plan.fixes.push(PlannedFix {
+                    change: ConfigChange::Keyword {
+                        atom: kw_atom,
+                        keyword: tok.clone(),
+                        reason: Some(note),
+                    },
+                    target_cpv: Some(pkg_meta.cpv.clone()),
+                    is_wildcard_keyword: is_wildcard,
+                    summary_subject: Some(format!("{atom_cpv} ({tok})")),
+                });
+            } else {
+                unfixable = true;
+                let flag = if !policy.enabled {
+                    "--autounmask=n"
+                } else if policy.keep_keywords {
+                    "--autounmask-keep-keywords=y"
+                } else {
+                    "--autounmask-keep-masks=y"
+                };
+                plan.extra_hints.push(policy_withheld_hint(
+                    "Keyword acceptance",
+                    atom_cpv,
+                    Some(&tok),
+                    flag,
+                    FILE_ACCEPT_KEYWORDS,
+                ));
+            }
         }
     }
-    (found, unfixable_arch)
+    (found, unfixable)
 }
 
 /// Extracts `LICENSE` gaps (including `|| ( LicA LicB )` alternatives and
-/// `--autounmask-license=n` withholding), returning `(has_license_gap, withheld, unfixable)`.
+/// `--autounmask-license=n` / `--autounmask=n` withholding), returning
+/// `(has_license_gap, withheld, unfixable)`.
 fn collect_license_gap(
     provider: &PortageProvider<'_>,
     pkg_meta: &PkgMeta<'_>,
     atom_cpv: &str,
     enabled_use: &BTreeSet<String>,
-    allow_license: bool,
+    policy: EffectiveAutounmaskPolicy,
     plan: &mut FixPlan,
 ) -> (bool, bool, bool) {
     let Some(lic_gap) = analyze_license_gaps(provider.evaluator(), pkg_meta, enabled_use) else {
@@ -385,11 +177,18 @@ fn collect_license_gap(
         plan.extra_hints.push(format_license_alt_hint(alt));
     }
     plan.license_alternatives.extend(lic_gap.alternatives);
-    if allow_license {
+    if policy.allow_license {
         let subject = format!("{atom_cpv} ({})", lic_gap.licenses.join(", "));
+        let base_atom = autounmask_base_atom(
+            provider,
+            pkg_meta.cpv,
+            pkg_meta.slot,
+            policy.unrestricted_atoms,
+            false,
+        );
         let lic_atom = provider
             .evaluator()
-            .non_shadowed_license_atom(pkg_meta, atom_cpv.to_owned());
+            .non_shadowed_license_atom(pkg_meta, base_atom);
         plan.fixes.push(PlannedFix {
             change: ConfigChange::License {
                 atom: lic_atom,
@@ -401,7 +200,7 @@ fn collect_license_gap(
             summary_subject: Some(subject),
         });
         (true, false, false)
-    } else {
+    } else if policy.license_disabled_by_flag {
         plan.extra_hints.push(format!(
             "License acceptance for {atom_cpv} ({}) was withheld by --autounmask-license=n; configure {FILE_LICENSE} or ACCEPT_LICENSE manually",
             lic_gap.licenses.join(" ")
@@ -411,6 +210,15 @@ fn collect_license_gap(
             licenses: lic_gap.licenses,
         });
         (true, true, false)
+    } else {
+        plan.extra_hints.push(policy_withheld_hint(
+            "License acceptance",
+            atom_cpv,
+            Some(&lic_gap.licenses.join(" ")),
+            "--autounmask=n",
+            FILE_LICENSE,
+        ));
+        (true, false, true)
     }
 }
 
@@ -423,7 +231,7 @@ pub(super) fn inspect_repo_pkg_gaps(
     use_atom_override: Option<String>,
     use_reason: Option<String>,
     graph_excl: Option<&ExclusionTag>,
-    allow_license: bool,
+    policy: EffectiveAutounmaskPolicy,
 ) -> FixResult {
     let pkg = &provider.data().repos.packages[repo_idx];
     let cm = provider.cached_repo_meta(repo_idx);
@@ -510,9 +318,9 @@ pub(super) fn inspect_repo_pkg_gaps(
     }
 
     // 2. Check package.mask and ACCEPT_KEYWORDS.
-    let (mut has_visibility_gap, unfixable_arch) =
-        collect_mask_and_keyword_gaps(provider, &pkg_meta, &atom_cpv, &mut plan);
-    unfixable_conj |= unfixable_arch;
+    let (mut has_visibility_gap, unfixable_mk) =
+        collect_mask_and_keyword_gaps(provider, &pkg_meta, &atom_cpv, policy, &mut plan);
+    unfixable_conj |= unfixable_mk;
 
     // 3. Check REQUIRED_USE under post_enabled (keeping locked USE-dep flags fixed).
     let mut ru_flips: Vec<String> = Vec::new();
@@ -560,7 +368,7 @@ pub(super) fn inspect_repo_pkg_gaps(
         &pkg_meta,
         &atom_cpv,
         &post_enabled,
-        allow_license,
+        policy,
         &mut plan,
     );
     has_visibility_gap |= has_lic;
@@ -586,7 +394,7 @@ pub(super) fn inspect_repo_pkg_gaps(
         ));
     }
 
-    // 5. Emit merged USE-dep + REQUIRED_USE flags on the candidate.
+    // 5. Emit merged USE-dep + REQUIRED_USE flags on the candidate (respecting `--autounmask-use`).
     if !use_dep_flips.is_empty() || !ru_flips.is_empty() {
         let mut flags_set = BTreeSet::new();
         for (flag, on) in &use_dep_flips {
@@ -599,32 +407,51 @@ pub(super) fn inspect_repo_pkg_gaps(
         for tok in ru_flips {
             flags_set.insert(tok);
         }
-        let base_use_atom = if !has_visibility_gap && !use_dep_flips.is_empty() {
-            use_atom_override.unwrap_or_else(|| atom_cpv.clone())
+        let flags: Vec<String> = flags_set.into_iter().collect();
+        if policy.allow_use {
+            let base_use_atom = if policy.unrestricted_atoms {
+                autounmask_base_atom(provider, pkg_meta.cpv, pkg_meta.slot, true, true)
+            } else if !has_visibility_gap && !use_dep_flips.is_empty() {
+                use_atom_override.unwrap_or_else(|| atom_cpv.clone())
+            } else {
+                atom_cpv.clone()
+            };
+            let target_use_atom = provider
+                .evaluator()
+                .non_shadowed_use_atom(&pkg_meta, base_use_atom);
+            let reason = match (
+                (!use_dep_flips.is_empty()).then_some(use_reason).flatten(),
+                ru_reason,
+            ) {
+                (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            plan.fixes.push(PlannedFix {
+                change: ConfigChange::Use {
+                    atom: target_use_atom,
+                    flags,
+                    reason,
+                },
+                target_cpv: Some(pkg.cpv.clone()),
+                is_wildcard_keyword: false,
+                summary_subject: Some(atom_cpv),
+            });
         } else {
-            atom_cpv.clone()
-        };
-        let target_use_atom = provider
-            .evaluator()
-            .non_shadowed_use_atom(&pkg_meta, base_use_atom);
-        let reason = match (
-            (!use_dep_flips.is_empty()).then_some(use_reason).flatten(),
-            ru_reason,
-        ) {
-            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
-            (Some(a), None) | (None, Some(a)) => Some(a),
-            (None, None) => None,
-        };
-        plan.fixes.push(PlannedFix {
-            change: ConfigChange::Use {
-                atom: target_use_atom,
-                flags: flags_set.into_iter().collect(),
-                reason,
-            },
-            target_cpv: Some(pkg.cpv.clone()),
-            is_wildcard_keyword: false,
-            summary_subject: Some(atom_cpv),
-        });
+            unfixable_conj = true;
+            let flag = if !policy.enabled {
+                "--autounmask=n"
+            } else {
+                "--autounmask-use=n"
+            };
+            plan.extra_hints.push(policy_withheld_hint(
+                "USE change",
+                &atom_cpv,
+                Some(&flags.join(" ")),
+                flag,
+                FILE_USE,
+            ));
+        }
     }
 
     if unfixable_conj || withheld_license {
@@ -644,7 +471,7 @@ pub(super) fn inspect_binpkg_gaps(
     binpkg_idx: usize,
     extra_use_deps: &[GroundedUseDep],
     graph_excl: Option<&ExclusionTag>,
-    allow_license: bool,
+    policy: EffectiveAutounmaskPolicy,
 ) -> FixResult {
     let data = provider.data();
     let pkg = &data.binpkgs.packages[binpkg_idx];
@@ -703,20 +530,20 @@ pub(super) fn inspect_binpkg_gaps(
         ..Default::default()
     };
 
-    let (_, unfixable_arch) =
-        collect_mask_and_keyword_gaps(provider, &pkg_meta, &atom_cpv, &mut plan);
+    let (_, unfixable_mk) =
+        collect_mask_and_keyword_gaps(provider, &pkg_meta, &atom_cpv, policy, &mut plan);
     let (_, withheld_license, unfixable_lic) = collect_license_gap(
         provider,
         &pkg_meta,
         &atom_cpv,
         &cm.eff_use.enabled,
-        allow_license,
+        policy,
         &mut plan,
     );
 
-    if unfixable_arch || unfixable_lic || withheld_license {
+    if unfixable_mk || unfixable_lic || withheld_license {
         FixResult::Unfixable {
-            has_conjunctive_unfixable: unfixable_arch || unfixable_lic,
+            has_conjunctive_unfixable: unfixable_mk || unfixable_lic,
             withheld_license,
             diag_plan: plan,
         }
@@ -731,7 +558,7 @@ pub(super) fn inspect_atom_unresolved(
     provider: &PortageProvider<'_>,
     name: NameId,
     atom: &GroundedAtom,
-    allow_license: bool,
+    policy: EffectiveAutounmaskPolicy,
 ) -> FixResult {
     let sids = provider.slot_candidate_sids(name);
     let mut branch_results = Vec::new();
@@ -752,7 +579,7 @@ pub(super) fn inspect_atom_unresolved(
             Some(target_spec),
             use_reason.clone(),
             meta.excluded.as_ref(),
-            allow_license,
+            policy,
         );
         branch_results.push((idx, res));
     }
@@ -764,13 +591,13 @@ pub(super) fn inspect_atom_unresolved(
 pub(super) fn inspect_atom_candidates(
     provider: &PortageProvider<'_>,
     atom: &GroundedAtom,
-    allow_license: bool,
+    policy: EffectiveAutounmaskPolicy,
     active_use_atoms: &mut Vec<GroundedAtom>,
 ) -> FixResult {
     let data = provider.data();
 
     if atom.blocker.is_blocker() {
-        return probe_blocker_atom(provider, atom, allow_license);
+        return probe_blocker_atom(provider, atom, policy);
     }
     if provider.is_grounded_provided(atom) {
         return FixResult::Fixable(FixPlan::default());
@@ -817,7 +644,7 @@ pub(super) fn inspect_atom_candidates(
                 Some(target_spec),
                 use_reason.clone(),
                 m.excluded.as_ref(),
-                allow_license,
+                policy,
             );
             results.push((order, res));
             order += 1;
@@ -835,13 +662,8 @@ pub(super) fn inspect_atom_candidates(
             {
                 continue;
             }
-            let res = inspect_binpkg_gaps(
-                provider,
-                bi,
-                &atom.use_deps,
-                m.excluded.as_ref(),
-                allow_license,
-            );
+            let res =
+                inspect_binpkg_gaps(provider, bi, &atom.use_deps, m.excluded.as_ref(), policy);
             results.push((order, res));
             order += 1;
         }
@@ -862,7 +684,7 @@ pub(super) fn inspect_atom_candidates(
 fn probe_blocker_atom(
     provider: &PortageProvider<'_>,
     atom: &GroundedAtom,
-    allow_license: bool,
+    policy: EffectiveAutounmaskPolicy,
 ) -> FixResult {
     let data = provider.data();
     let vdb_idxs = provider.vdb_indices_for_cpn(&atom.cpn);
@@ -899,7 +721,7 @@ fn probe_blocker_atom(
                                 None,
                                 None,
                                 cm.excluded.as_ref(),
-                                allow_license,
+                                policy,
                             ),
                             FixResult::Fixable(_)
                         )
@@ -920,13 +742,7 @@ fn probe_blocker_atom(
                     }
                     (cm.excluded.is_none() && cm.required_use_failure.is_none())
                         || matches!(
-                            inspect_binpkg_gaps(
-                                provider,
-                                bi,
-                                &[],
-                                cm.excluded.as_ref(),
-                                allow_license,
-                            ),
+                            inspect_binpkg_gaps(provider, bi, &[], cm.excluded.as_ref(), policy,),
                             FixResult::Fixable(_)
                         )
                 });

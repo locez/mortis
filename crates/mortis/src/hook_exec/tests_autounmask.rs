@@ -92,6 +92,7 @@ fn autounmask_multi_round_warm_index_solve_converges_and_populates_applied_chang
         write: true,
         continue_mode: AutounmaskContinue::Yes,
         license: true,
+        only: false,
     };
 
     let (res, out_s, err_s) = run_case(
@@ -147,6 +148,7 @@ fn autounmask_stagnation_detection_and_cumulative_json_ndjson_state() {
         write: true,
         continue_mode: AutounmaskContinue::Yes,
         license: true,
+        only: false,
     };
 
     let (res_json, out_json, err_json) = run_case(
@@ -242,6 +244,7 @@ fn autounmask_eight_round_cap_stops_cleanly_with_cumulative_state() {
         write: true,
         continue_mode: AutounmaskContinue::Yes,
         license: true,
+        only: false,
     };
 
     let (res, out_s, err_s) = run_case(
@@ -329,6 +332,7 @@ fn autounmask_ask_tty_non_tty_continue_n_and_license_alternatives() {
             write: true,
             continue_mode: AutounmaskContinue::Auto,
             license: true,
+            only: false,
         },
         &empty,
         false,
@@ -353,6 +357,7 @@ fn autounmask_ask_tty_non_tty_continue_n_and_license_alternatives() {
             write: true,
             continue_mode: AutounmaskContinue::Auto,
             license: true,
+            only: false,
         },
         &empty,
         false,
@@ -390,6 +395,7 @@ fn autounmask_ask_tty_non_tty_continue_n_and_license_alternatives() {
             write: true,
             continue_mode: AutounmaskContinue::Auto,
             license: true,
+            only: false,
         },
         &empty,
         false,
@@ -423,6 +429,7 @@ fn autounmask_ask_tty_non_tty_continue_n_and_license_alternatives() {
             write: true,
             continue_mode: AutounmaskContinue::Auto,
             license: true,
+            only: false,
         },
         &empty,
         false,
@@ -451,6 +458,7 @@ fn autounmask_ask_tty_non_tty_continue_n_and_license_alternatives() {
             write: true,
             continue_mode: AutounmaskContinue::No,
             license: true,
+            only: false,
         },
         &empty,
         false,
@@ -487,6 +495,7 @@ fn autounmask_guards_readonly_withheld_license_mixed_unsat_and_hook_warn_abort()
             write: true,
             continue_mode: AutounmaskContinue::Yes,
             license: true,
+            only: false,
         },
         &empty,
         true,
@@ -517,6 +526,7 @@ fn autounmask_guards_readonly_withheld_license_mixed_unsat_and_hook_warn_abort()
             write: true,
             continue_mode: AutounmaskContinue::Yes,
             license: false,
+            only: false,
         },
         &empty,
         false,
@@ -548,6 +558,7 @@ fn autounmask_guards_readonly_withheld_license_mixed_unsat_and_hook_warn_abort()
             write: true,
             continue_mode: AutounmaskContinue::Yes,
             license: true,
+            only: false,
         },
         &empty,
         false,
@@ -594,6 +605,7 @@ fn autounmask_guards_readonly_withheld_license_mixed_unsat_and_hook_warn_abort()
                 write: true,
                 continue_mode: AutounmaskContinue::Yes,
                 license: true,
+                only: false,
             },
             &discovery,
             false,
@@ -727,6 +739,7 @@ fn autounmask_ask_prompt_wait_excluded_from_load_ms() {
         write: true,
         continue_mode: AutounmaskContinue::Yes,
         license: true,
+        only: false,
     };
     let mut stdin = DelayedCursor {
         inner: Cursor::new(b"y\n".to_vec()),

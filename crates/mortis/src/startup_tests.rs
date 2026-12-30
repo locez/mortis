@@ -24,6 +24,7 @@ fn solver_config_honors_cli_then_non_empty_env_then_root() {
         config_root: Some(PathBuf::from("/cli-cr")),
         root: None,
         repo_overrides: vec![("r".into(), PathBuf::from("/repo"))],
+        ..Default::default()
     };
     let merged = solver_config_with(&cli, |k| match k {
         "PORTAGE_CONFIGROOT" => Some(OsString::from("/env-cr")),
@@ -87,6 +88,7 @@ fn canonicalize_hook_targets_normalizes_bare_sets_and_atoms() {
         config_root: tmp.0.clone(),
         root: tmp.0.clone(),
         repo_overrides: vec![("test".into(), tmp.0.join("repo"))],
+        ..Default::default()
     };
     let (data, _) = SolverEngine::new(cfg)
         .with_host_env(false)
@@ -224,7 +226,7 @@ fn e2_07_root_normalization_collapses_empty_whitespace_relative_and_slashes() {
     let cli_empty = NativePaths {
         config_root: Some(PathBuf::from("   ")),
         root: Some(PathBuf::from("")),
-        repo_overrides: Vec::new(),
+        ..Default::default()
     };
     let resolved = solver_config_with_cwd(&cli_empty, cwd, |k| match k {
         "PORTAGE_CONFIGROOT" => Some(OsString::from("/env-cr")),
@@ -256,7 +258,7 @@ fn e2_07_root_normalization_collapses_empty_whitespace_relative_and_slashes() {
         &NativePaths {
             config_root: Some(PathBuf::from("/mnt///cr/.//")),
             root: Some(PathBuf::from("/mnt///target/..//alt///")),
-            repo_overrides: Vec::new(),
+            ..Default::default()
         },
         cwd,
         |_| None,
@@ -300,6 +302,7 @@ fn e2_07_root_normalization_collapses_empty_whitespace_relative_and_slashes() {
             config_root: Some(tmp.clone()),
             root: None,
             repo_overrides: vec![("gentoo".into(), repo.clone())],
+            ..Default::default()
         },
         cwd,
         |_| None,
@@ -316,6 +319,7 @@ fn e2_07_root_normalization_collapses_empty_whitespace_relative_and_slashes() {
             config_root: Some(tmp.clone()),
             root: Some(PathBuf::from("")),
             repo_overrides: vec![("gentoo".into(), repo)],
+            ..Default::default()
         },
         cwd,
         |_| None,
@@ -334,7 +338,7 @@ fn par9_run_pre_resolve_phase_uses_initial_config_root_when_loaded() {
     let cfg = SolverConfig {
         config_root: PathBuf::from("/nonexistent-mortis-par9-cfg"),
         root: PathBuf::new(),
-        repo_overrides: Vec::new(),
+        ..Default::default()
     };
     let loaded = PortageConfig {
         config_root: cfg.config_root.clone(),

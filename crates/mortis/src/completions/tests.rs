@@ -127,8 +127,17 @@ fn completes_subcommands_flags_option_values_and_shells() {
         values(&res_bcd),
         ["--binpkg-changed-deps=y", "--binpkg-changed-deps=n"]
     );
-    let res_f = complete_words(&vec_s(&["mortis", "resolve", "--a"]), None, None);
-    assert!(res_f.is_empty(), "{res_f:?}");
+    let res_ask = complete_words(&vec_s(&["mortis", "resolve", "--ask"]), None, None);
+    assert!(res_ask.is_empty(), "{res_ask:?}");
+    let res_a = complete_words(&vec_s(&["mortis", "resolve", "--a"]), None, None);
+    assert!(
+        values(&res_a).contains(&"--accept-properties")
+            && values(&res_a).contains(&"--accept-restrict")
+            && values(&res_a).contains(&"--autounmask-keep-masks")
+            && !values(&res_a).contains(&"--ask")
+            && !values(&res_a).contains(&"--autounmask-write"),
+        "{res_a:?}"
+    );
     let res_m = complete_words(&vec_s(&["mortis", "resolve", "--m"]), None, None);
     assert!(res_m.is_empty(), "{res_m:?}");
     let fetch_m = complete_words(&vec_s(&["mortis", "fetch", "--m"]), None, None);
@@ -763,8 +772,15 @@ fn completes_sync_repos_and_v04_flags() {
     assert_eq!(
         values(&au_flags),
         [
+            "--autounmask",
+            "--autounmask-backtrack",
             "--autounmask-continue",
+            "--autounmask-keep-keywords",
+            "--autounmask-keep-masks",
             "--autounmask-license",
+            "--autounmask-only",
+            "--autounmask-unrestricted-atoms",
+            "--autounmask-use",
             "--autounmask-write"
         ]
     );

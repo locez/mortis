@@ -564,7 +564,8 @@ fn complete_inline_value(
         | ValueKind::RepoOverride
         | ValueKind::RepoName
         | ValueKind::UseFlag
-        | ValueKind::Atom => return Vec::new(),
+        | ValueKind::Atom
+        | ValueKind::Text => return Vec::new(),
     };
     choices
         .iter()
@@ -596,7 +597,8 @@ fn complete_prev_value(
         | ValueKind::File
         | ValueKind::Num
         | ValueKind::Float
-        | ValueKind::RepoOverride => Some(Vec::new()),
+        | ValueKind::RepoOverride
+        | ValueKind::Text => Some(Vec::new()),
         // Optional values fall through so positional targets still complete.
         ValueKind::None | ValueKind::OptBoolYn | ValueKind::OptChoices(_) | ValueKind::OptNum => {
             None

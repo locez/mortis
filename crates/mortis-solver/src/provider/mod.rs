@@ -761,16 +761,27 @@ impl<'a> PortageProvider<'a> {
     }
 }
 
-/// Derives the host `ARCH` (e.g. `"amd64"`, `"arm64"`) from `PortageConfig`
-/// (`ARCH` first, falling back to the primary non-wildcard `ACCEPT_KEYWORDS` token).
+/// Derives the host keyword architecture (e.g. `"amd64"`, `"amd64-linux"`)
+/// from `PortageConfig`, matching Portage `getmaskingstatus.py:94-101`:
+/// returns `ARCH` when it appears in `ACCEPT_KEYWORDS` (or when
+/// `ACCEPT_KEYWORDS` has no concrete arch tokens), and otherwise falls back
+/// to the first non-negated, non-wildcard `ACCEPT_KEYWORDS` token stripped of
+/// leading `~` (e.g. Gentoo Prefix `ARCH="amd64"` +
+/// `ACCEPT_KEYWORDS="amd64-linux"` -> `"amd64-linux"`).
 pub(crate) fn host_arch_from_config(config: &PortageConfig) -> Option<&str> {
-    if let Some(arch) = config.var("ARCH").map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(arch);
-    }
-    config.var("ACCEPT_KEYWORDS").and_then(|raw| {
+    let arch = config.var("ARCH").map(str::trim).filter(|s| !s.is_empty());
+    let mut accept_tokens = config.var("ACCEPT_KEYWORDS").into_iter().flat_map(|raw| {
         raw.split_whitespace()
             .filter(|t| !t.starts_with('-') && !matches!(*t, "*" | "~*" | "**"))
-            .map(|t| t.trim_start_matches('~'))
-            .find(|t| !t.is_empty())
-    })
+    });
+    let first = accept_tokens.next();
+    if let Some(a) = arch
+        && (first.is_none() || first == Some(a) || accept_tokens.any(|t| t == a))
+    {
+        return Some(a);
+    }
+    first
+        .map(|t| t.trim_start_matches('~'))
+        .filter(|t| !t.is_empty())
+        .or(arch)
 }

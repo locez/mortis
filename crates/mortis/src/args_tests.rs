@@ -889,6 +889,7 @@ fn help_and_version() {
             ValueKind::RepoName => Some("gentoo"),
             ValueKind::UseFlag => Some("ssl"),
             ValueKind::Atom => Some("app-misc/hello"),
+            ValueKind::Text => Some("-interactive"),
         }
     };
     for &(scope, subcmd, needs_target) in &[

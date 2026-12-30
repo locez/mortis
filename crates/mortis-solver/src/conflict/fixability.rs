@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use mortis_plan::ConfigChange;
+use mortis_plan::{ConfigChange, EffectiveAutounmaskPolicy};
 use mortis_pms::{PackagePattern, parse_dep_expr};
 use resolvo::conflict::{ConflictCause, ConflictEdge, ConflictGraph, ConflictNode};
 use resolvo::{ConditionalRequirement, Interner, Requirement, SolvableId};
@@ -60,12 +60,12 @@ pub(super) fn evaluate_fixability(
         }
     }
 
-    let allow_license = provider.request.autounmask_license != Some(false);
+    let policy = provider.request.effective_autounmask_policy();
     let mut eval = GraphEval {
         nodes: &nodes,
         out_edges: &out_edges,
         provider,
-        allow_license,
+        policy,
         visiting: HashSet::new(),
         memo: HashMap::new(),
         active_use_atoms: Vec::new(),
@@ -129,7 +129,7 @@ struct GraphEval<'a> {
     nodes: &'a [ConflictNode<SolvableId>],
     out_edges: &'a [Vec<(usize, ConflictEdge<SolvableId>)>],
     provider: &'a PortageProvider<'a>,
-    allow_license: bool,
+    policy: EffectiveAutounmaskPolicy,
     visiting: HashSet<usize>,
     memo: HashMap<usize, FixResult>,
     active_use_atoms: Vec<GroundedAtom>,
@@ -194,7 +194,7 @@ impl GraphEval<'_> {
                             None,
                             None,
                             excluded_tag.as_ref(),
-                            self.allow_license,
+                            self.policy,
                         )
                     } else {
                         FixResult::unfixable_conj()
@@ -287,7 +287,7 @@ impl GraphEval<'_> {
                                 None,
                                 None,
                                 None,
-                                self.allow_license,
+                                self.policy,
                             ));
                         }
                         self.probe_solvable_sibling_deps(
@@ -319,7 +319,7 @@ impl GraphEval<'_> {
         for (idx, vs_id) in vs_ids.into_iter().enumerate() {
             let res = match self.provider.version_set_key(vs_id) {
                 Some(VersionSetKey::Atom { name, atom }) => {
-                    inspect_atom_unresolved(self.provider, name, &atom, self.allow_license)
+                    inspect_atom_unresolved(self.provider, name, &atom, self.policy)
                 }
                 _ => FixResult::unfixable_conj(),
             };
@@ -404,12 +404,8 @@ impl GraphEval<'_> {
     }
 
     fn probe_atom(&mut self, atom: &GroundedAtom) -> FixResult {
-        let res = inspect_atom_candidates(
-            self.provider,
-            atom,
-            self.allow_license,
-            &mut self.active_use_atoms,
-        );
+        let res =
+            inspect_atom_candidates(self.provider, atom, self.policy, &mut self.active_use_atoms);
         if matches!(
             res,
             FixResult::Unfixable {

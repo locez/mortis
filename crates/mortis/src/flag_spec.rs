@@ -147,6 +147,8 @@ pub(crate) enum ValueKind {
     UseFlag,
     /// Package atom or bare package name (`--exclude <ATOM>`).
     Atom,
+    /// Arbitrary string value (`--accept-properties`, `--accept-restrict`).
+    Text,
 }
 
 /// Subcommand specification.
@@ -264,6 +266,22 @@ const fn dir_flag(long: &'static str, scopes: u32, help: &'static str) -> FlagSp
         long,
         Some(" <DIR>"),
         ValueKind::Dir,
+        scopes,
+        FlagTier::Advanced,
+        help,
+    )
+}
+
+const fn opt_yn_adv(long: &'static str, scopes: u32, help: &'static str) -> FlagSpec {
+    opt_yn(None, long, scopes, FlagTier::Advanced, help)
+}
+
+const fn text_flag(long: &'static str, scopes: u32, help: &'static str) -> FlagSpec {
+    flag(
+        None,
+        long,
+        Some(" <VAL>"),
+        ValueKind::Text,
         scopes,
         FlagTier::Advanced,
         help,
@@ -749,12 +767,55 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         Com,
         "Report planned sync actions without modifying repositories",
     ),
-    opt_yn(
-        None,
+    opt_yn_adv(
+        "autounmask",
+        SOLVER,
+        "Allow autounmask proposals (pass =n to disable all autounmasking)",
+    ),
+    opt_yn_adv(
         "autounmask-license",
+        SOLVER,
+        "Allow license changes during autounmask [default: y]",
+    ),
+    opt_yn_adv(
+        "autounmask-keep-masks",
+        SOLVER,
+        "Prevent package.unmask and ** missing-keyword autounmask changes",
+    ),
+    opt_yn_adv(
+        "autounmask-keep-keywords",
+        SOLVER,
+        "Prevent package.accept_keywords autounmask changes",
+    ),
+    opt_yn_adv(
+        "autounmask-use",
+        SOLVER,
+        "Allow package.use changes during autounmask [default: y]",
+    ),
+    opt_yn_adv(
+        "autounmask-backtrack",
+        SOLVER,
+        "Accepted for emerge compatibility (CDCL SAT needs no backtrack cutoff)",
+    ),
+    opt_yn_adv(
+        "autounmask-unrestricted-atoms",
+        SOLVER,
+        "Emit >= atoms instead of = atoms when possible for autounmask",
+    ),
+    opt_yn_adv(
+        "autounmask-only",
         EXEC,
-        Adv,
-        "Allow license changes during --autounmask-write [default: y]",
+        "Perform autounmask resolution/writing only without merging packages",
+    ),
+    text_flag(
+        "accept-properties",
+        SOLVER,
+        "Temporarily override ACCEPT_PROPERTIES",
+    ),
+    text_flag(
+        "accept-restrict",
+        SOLVER,
+        "Temporarily override ACCEPT_RESTRICT",
     ),
     bare(
         None,
