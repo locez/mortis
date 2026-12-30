@@ -878,7 +878,11 @@ fn merge8_has_bashrc_for_cross_repo_profile_parent_recursive_and_repo_scoped_ato
     fs::create_dir_all(gentoo_repo.join("profiles/default")).unwrap();
     fs::create_dir_all(gentoo_repo.join("metadata")).unwrap();
     fs::write(gentoo_repo.join("profiles/repo_name"), "gentoo\n").unwrap();
-    fs::write(gentoo_repo.join("metadata/layout.conf"), "masters =\n").unwrap();
+    fs::write(
+        gentoo_repo.join("metadata/layout.conf"),
+        "masters =\nprofile-formats = portage-2\n",
+    )
+    .unwrap();
 
     fs::create_dir_all(my_repo.join("profiles/base/package.bashrc/nested")).unwrap();
     fs::create_dir_all(my_repo.join("metadata")).unwrap();

@@ -907,7 +907,7 @@ fn sync_diff_uses_eprefix_eroot_for_vdb_loading() {
     .unwrap();
     fs::write(
         fx.path("etc/portage/make.conf"),
-        format!("ACCEPT_KEYWORDS=\"amd64\"\nEPREFIX=\"{eprefix}\"\n"),
+        "ACCEPT_KEYWORDS=\"amd64\"\n",
     )
     .unwrap();
 
@@ -948,7 +948,7 @@ fn sync_diff_uses_eprefix_eroot_for_vdb_loading() {
         config_root: fx.root.clone(),
         root: fx.root.clone(),
         repo_overrides: Vec::new(),
-        env_overrides: BTreeMap::new(),
+        env_overrides: BTreeMap::from([("EPREFIX".into(), eprefix.to_owned())]),
     };
     let before = load_repos_summary(&PortageConfig::load(&load_opts).unwrap()).unwrap();
 

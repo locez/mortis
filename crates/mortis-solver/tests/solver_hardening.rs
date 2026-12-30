@@ -630,7 +630,7 @@ fn p1_eprefix_variable_set_use_anyof_self_block_and_profiles_updates() {
     let tmp = TempFsRoot::new("eprefix");
     tmp.write("usr/share/portage/config/repos.conf", "");
     tmp.write("usr/share/portage/config/sets/portage.conf", "");
-    tmp.write("etc/portage/make.conf", "EPREFIX=\"/opt/gentoo\"\n");
+    tmp.write("etc/portage/make.conf", "");
     tmp.write("opt/gentoo/var/lib/portage/world", "app-misc/prefixed\n");
     write_vdb_pkg(&tmp, "opt/gentoo", "app-misc/prefixed-1.0", "0", "");
     write_vdb_pkg(&tmp, "opt/gentoo", "sys-fs/zfs-2.4.0", "0", "");
@@ -639,9 +639,12 @@ fn p1_eprefix_variable_set_use_anyof_self_block_and_profiles_updates() {
         "obj /opt/gentoo/lib/modules/6.12/zfs.ko deadbeef 1700000000\n",
     );
 
+    let mut env_overrides = BTreeMap::new();
+    env_overrides.insert("EPREFIX".into(), "/opt/gentoo".into());
     let cfg = PortageConfig::load(&LoadOptions {
         config_root: tmp.0.clone(),
         root: tmp.0.clone(),
+        env_overrides,
         ..Default::default()
     })
     .unwrap();

@@ -27,8 +27,7 @@ pub use paths::load_sync_repos;
 use paths::{
     add_portdir_to_expand_map, build_builtin_expand_map, eval_single_env_files, join_eroot,
     load_arch_list, load_env_file_sources, load_make_conf, load_make_globals, load_token_map,
-    normalize_root_path, resolve_eprefix, resolve_eprefix_layered, resolve_global_config,
-    resolve_gpg_dir,
+    normalize_root_path, resolve_eprefix, resolve_global_config, resolve_gpg_dir,
 };
 pub(crate) use pkg_env::eval_env_file_sequence;
 pub use pkg_env::{
@@ -36,14 +35,17 @@ pub use pkg_env::{
     parse_fetch_resume_min_size,
 };
 use pkg_env::{promote_global_package_env, promote_global_package_rules};
+pub use profile::pattern_allowed_in_profile_eapi;
 use profile::{
     collect_package_provided, collect_profile_only_vars, grab_mask_atoms, load_profiles,
     load_repo_profile_rules, merge_effective_vars, parse_pair_rules,
 };
 use repos::{apply_portage_rsync_extra_opts, load_binrepos_conf, load_repos_conf};
-pub use set_plugin::{PortageSetExpander, SetPluginExpander};
-pub use sets::discover_set_names;
+pub use set_plugin::{PortageSetExpander, SetExpandContext, SetPluginExpander};
 use sets::load_sets;
+pub use sets::{
+    ConfiguredSet, PackageSets, StaticSetMeta, discover_set_names, substitute_repo_vars,
+};
 pub use updates::{RepoUpdates, UpdateEntry};
 
 /// Portage incremental variables (`portage/const.py` `INCREMENTALS`).
@@ -123,6 +125,17 @@ impl LoadOptions {
             let Some(key) = key_os.to_str() else {
                 continue;
             };
+            // Honor process-environment `ROOT` when `LoadOptions::with_unset_root()`
+            // was used (matches Portage `env["ROOT"] > make.conf ROOT > "/"`).
+            // `PortageConfig::load` resolves `ROOT` and strips it from `env_overrides`
+            // via `ENV_BLACKLIST` afterwards.
+            if key == "ROOT" && self.root.as_os_str().is_empty() {
+                let val_os = raw_val.into();
+                if let Some(val) = val_os.to_str().filter(|v| !v.trim().is_empty()) {
+                    self.env_overrides.insert("ROOT".to_owned(), val.to_owned());
+                }
+                continue;
+            }
             if !is_host_portage_var(key) {
                 continue;
             }
@@ -308,11 +321,22 @@ pub struct ProfileNode {
     pub use_stable_force: Vec<String>,
 }
 
+impl ProfileNode {
+    /// Returns this profile node's effective EAPI (`None` when `/etc/portage/profile`
+    /// has no valid explicit `eapi` file, permitting extended/unrestricted syntax).
+    pub fn effective_eapi(&self) -> Option<&str> {
+        (!self.eapi.is_empty()).then_some(self.eapi.as_str())
+    }
+}
+
 /// Repository-wide `profiles/` mask and USE rules for one repository.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoProfileRules {
     /// Repository name.
     pub repo: String,
+    /// Effective EAPI for `<repo>/profiles` (from `<repo>/profiles/eapi`,
+    /// `profile_eapi_when_unspecified`, or `"0"`).
+    pub eapi: String,
     /// Whether `::repo` qualifiers are permitted in `<repo>/profiles/package.*`.
     pub allow_repo_deps: bool,
     /// Whether build-ID atoms are permitted in `<repo>/profiles/package.*`.
@@ -347,69 +371,10 @@ pub struct RepoProfileRules {
     pub package_use_stable_force: Vec<(String, Vec<String>)>,
 }
 
-/// One parsed package set definition from `/usr/share/portage/config/sets/*.conf`,
-/// `<repo>/sets.conf`, or `/etc/portage/sets.conf`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConfiguredSet {
-    /// Portage set class path (e.g. `portage.sets.dbapi.OwnerSet`,
-    /// `portage.sets.dbapi.VariableSet`, `smartliverebuild.sets.SmartLiveRebuildSet`).
-    pub class: String,
-    /// Lowercased INI option fields for this set (e.g. `variable`, `includes`,
-    /// `excludes`, `excludes_output`, `files`, `exclude-files`, `world-candidate`).
-    pub fields: BTreeMap<String, String>,
-}
-
-/// Resolved Portage sets (`@system`, `@profile`, `@selected`, `@world`,
-/// `@preserved-rebuild`, `/etc/portage/sets/`, `/usr/share/portage/config/sets/`,
-/// and `/etc/portage/sets.conf`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PackageSets {
-    /// `@system`: `*atom` entries from cascading `packages` (minus `-*atom`).
-    pub system: Vec<String>,
-    /// `@profile`: EAPI 7+ bare `atom` entries from cascading `packages` (minus `-atom`).
-    pub profile: Vec<String>,
-    /// `@selected`: atoms from `/var/lib/portage/world` plus expanded custom `world_sets`.
-    pub selected: Vec<String>,
-    /// `@selected-packages`: strictly atoms from `/var/lib/portage/world`.
-    pub selected_packages: Vec<String>,
-    /// Set names (without `@`) listed in `/var/lib/portage/world_sets`.
-    pub world_sets: Vec<String>,
-    /// Atoms expanded from custom sets listed in `/var/lib/portage/world_sets`.
-    pub world_sets_atoms: Vec<String>,
-    /// Entries from `/var/lib/portage/preserved_libs_registry`.
-    pub preserved_rebuild: Vec<PreservedLib>,
-    /// Non-fatal read error (such as `PermissionDenied`) encountered while
-    /// reading `/var/lib/portage/preserved_libs_registry`, recorded here for
-    /// lazy reporting only when `@preserved-rebuild` is explicitly queried.
-    pub preserved_rebuild_error: Option<String>,
-    /// Static file sets from `/etc/portage/sets/<name>`.
-    pub custom: BTreeMap<String, Vec<String>>,
-    /// Parsed `/etc/portage/sets.conf` sections.
-    pub sets_conf: BTreeMap<String, BTreeMap<String, String>>,
-    /// Merged configured sets from global `sets/*.conf`, repo `sets.conf`,
-    /// and `/etc/portage/sets.conf` (excluding `multiset = true` sections such
-    /// as `[usersets]`).
-    pub configured_sets: BTreeMap<String, ConfiguredSet>,
-}
-
-impl PackageSets {
-    /// `@world` = `@system ∪ @profile ∪ @selected` in deterministic order.
-    pub fn world_atoms(&self) -> Vec<String> {
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for atom in self
-            .system
-            .iter()
-            .chain(&self.profile)
-            .chain(&self.selected_packages)
-            .chain(&self.world_sets_atoms)
-            .chain(&self.selected)
-        {
-            if seen.insert(atom.as_str()) {
-                out.push(atom.clone());
-            }
-        }
-        out
+impl RepoProfileRules {
+    /// Returns this repository profile directory's effective EAPI, if set.
+    pub fn effective_eapi(&self) -> Option<&str> {
+        (!self.eapi.is_empty()).then_some(self.eapi.as_str())
     }
 }
 
@@ -535,20 +500,20 @@ impl PortageConfig {
             (false, PathBuf::from("/"))
         };
 
-        let env_eprefix = resolve_eprefix(&opts.env_overrides, &BTreeMap::new());
-        let prelim_expand = build_builtin_expand_map(
-            &config_root,
-            &initial_root,
-            &env_eprefix,
-            &opts.env_overrides,
-        );
+        let eprefix = resolve_eprefix(&opts.env_overrides);
+        let override_eprefix = opts
+            .env_overrides
+            .get("PORTAGE_OVERRIDE_EPREFIX")
+            .map(String::as_str);
+        let prelim_expand =
+            build_builtin_expand_map(&config_root, &initial_root, &eprefix, &opts.env_overrides);
         let (mut make_globals, used_local_make_globals) = load_make_globals(
             &config_root,
             Path::new("/usr/share/portage/config/make.globals"),
+            override_eprefix,
             &prelim_expand,
         )?;
 
-        let prelim_eprefix = resolve_eprefix(&opts.env_overrides, &make_globals);
         let effective_root = if root_explicit {
             initial_root.clone()
         } else {
@@ -565,16 +530,13 @@ impl PortageConfig {
             }
         };
 
-        let mut base_expand = build_builtin_expand_map(
-            &config_root,
-            &effective_root,
-            &prelim_eprefix,
-            &opts.env_overrides,
-        );
-        if effective_root != initial_root || prelim_eprefix != env_eprefix {
+        let mut base_expand =
+            build_builtin_expand_map(&config_root, &effective_root, &eprefix, &opts.env_overrides);
+        if effective_root != initial_root {
             let (reloaded, _) = load_make_globals(
                 &config_root,
                 Path::new("/usr/share/portage/config/make.globals"),
+                override_eprefix,
                 &base_expand,
             )?;
             make_globals = reloaded;
@@ -586,13 +548,13 @@ impl PortageConfig {
             repo_overrides: opts.repo_overrides.clone(),
             env_overrides: opts.env_overrides.clone(),
         };
-        let prelim_eroot = join_eroot(&effective_root, &prelim_eprefix);
+        let eroot = join_eroot(&effective_root, &eprefix);
         let loaded_repos = load_repos_conf(
             &effective_opts,
             &etc_portage,
             Path::new("/usr/share/portage/config/repos.conf"),
-            &prelim_eprefix,
-            &prelim_eroot,
+            &eprefix,
+            &eroot,
             None,
             false,
             &mut warnings,
@@ -617,10 +579,14 @@ impl PortageConfig {
         let profile_only_vars = collect_profile_only_vars(&make_globals, &profiles);
 
         let mut make_conf = load_make_conf(&config_root, &etc_portage, &mut expand_map)?;
-        // Per Portage `config.py:722-754`, strip `__*` local vars, blacklisted
-        // vars, and `PROFILE_ONLY_VARIABLES` from user `make.conf` and `env`.
+        // Per Portage `config.py:722-770` & `special_env_vars.py:36`, strip `__*`
+        // local vars, `EPREFIX`, blacklisted vars, and `PROFILE_ONLY_VARIABLES`
+        // from user `make.conf`.
         make_conf.retain(|k, _| {
-            !k.starts_with("__") && !profile_only_vars.contains(k) && !is_env_blacklisted(k)
+            k != "EPREFIX"
+                && !k.starts_with("__")
+                && !profile_only_vars.contains(k)
+                && !is_env_blacklisted(k)
         });
 
         let mut user_package_use = parse_pair_rules(&etc_portage.join("package.use"), true)?;
@@ -629,12 +595,14 @@ impl PortageConfig {
             &etc_portage.join("package.mask"),
             true,
             user_mask_opts,
+            None,
             &mut warnings,
         )?;
         let user_package_unmask = grab_mask_atoms(
             &etc_portage.join("package.unmask"),
             true,
             user_mask_opts,
+            None,
             &mut warnings,
         )?;
         // Per Portage `KeywordsManager.py:72-99`, load legacy `/etc/portage/package.keywords`
@@ -682,8 +650,6 @@ impl PortageConfig {
             make_conf.insert("PORTAGE_ARCHLIST".to_owned(), arch_list.join(" "));
         }
 
-        let eprefix =
-            resolve_eprefix_layered(&opts.env_overrides, &make_conf, &profiles, &make_globals);
         let mut env_overrides = opts.env_overrides.clone();
         env_overrides.retain(|k, _| !profile_only_vars.contains(k) && !is_env_blacklisted(k));
 
@@ -697,7 +663,6 @@ impl PortageConfig {
             vars.get("PORTAGE_RSYNC_EXTRA_OPTS").map(String::as_str),
             &mut warnings,
         );
-        let eroot = join_eroot(&effective_root, &eprefix);
         let binrepos = load_binrepos_conf(
             &effective_opts,
             &etc_portage,
@@ -808,6 +773,7 @@ impl PortageConfig {
             &effective_root,
             &eprefix,
             &eroot,
+            override_eprefix,
             &etc_portage,
             &repos,
             &profiles,
@@ -918,5 +884,7 @@ impl PortageConfig {
     }
 }
 
+#[cfg(test)]
+mod parity_tests;
 #[cfg(test)]
 mod tests;

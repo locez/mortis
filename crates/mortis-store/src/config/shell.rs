@@ -85,6 +85,13 @@ fn parse_shell_file_inner(path: &Path, ctx: &mut ShellCtx<'_>) -> Result<(), Sto
                 ErrorKind::NotFound | ErrorKind::NotADirectory
             ) =>
         {
+            if ctx.depth > 0 {
+                return Err(StoreError::Parse {
+                    what,
+                    line: None,
+                    reason: format!("sourced file not found: {}", path.display()),
+                });
+            }
             return Ok(());
         }
         Err(e) => return Err(e),
@@ -371,6 +378,12 @@ fn read_shell_value(
                             }
                         }
                         b'$' => expand_var(text, i, what, ctx, &mut val)?,
+                        b'\n' => {
+                            // Match Portage `varexpand` (`portage/util/__init__.py:936-939`):
+                            // fold unescaped multiline newlines inside double quotes to spaces.
+                            push_shell_char(&mut val, ' ', what, ctx.total_bytes)?;
+                            *i += 1;
+                        }
                         b'\r' => *i += 1,
                         _ => {
                             let ch = text[*i..].chars().next().unwrap();

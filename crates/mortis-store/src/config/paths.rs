@@ -67,13 +67,12 @@ pub(super) fn normalize_eprefix(raw: &str) -> String {
     }
 }
 
-/// Resolves `EPREFIX` with Portage precedence: explicit env `EPREFIX`
-/// (preserving `Some("")` -> `""`), then non-empty env `PORTAGE_OVERRIDE_EPREFIX`,
-/// then `vars.get("EPREFIX")`.
-pub(super) fn resolve_eprefix(
-    env_overrides: &BTreeMap<String, String>,
-    vars: &BTreeMap<String, String>,
-) -> String {
+/// Resolves `EPREFIX` with Portage precedence (`special_env_vars.py:36`,
+/// `config.py:767`, `LocationsManager.py:70-75`): explicit env `EPREFIX`
+/// (preserving `Some("")` -> `""`), then non-empty env `PORTAGE_OVERRIDE_EPREFIX`.
+/// `EPREFIX` in `make.conf` / `make.defaults` / `make.globals` is blacklisted
+/// by Portage and intentionally ignored.
+pub(super) fn resolve_eprefix(env_overrides: &BTreeMap<String, String>) -> String {
     if let Some(ep) = env_overrides.get("EPREFIX") {
         return normalize_eprefix(ep);
     }
@@ -84,41 +83,7 @@ pub(super) fn resolve_eprefix(
     {
         return ov;
     }
-    vars.get("EPREFIX")
-        .map(|s| normalize_eprefix(s))
-        .unwrap_or_default()
-}
-
-pub(super) fn resolve_eprefix_layered(
-    env_overrides: &BTreeMap<String, String>,
-    make_conf: &BTreeMap<String, String>,
-    profiles: &[ProfileNode],
-    make_globals: &BTreeMap<String, String>,
-) -> String {
-    if let Some(ep) = env_overrides.get("EPREFIX") {
-        return normalize_eprefix(ep);
-    }
-    if let Some(ov) = env_overrides
-        .get("PORTAGE_OVERRIDE_EPREFIX")
-        .map(|s| normalize_eprefix(s))
-        .filter(|s| !s.is_empty())
-    {
-        return ov;
-    }
-    if let Some(ep) = make_conf.get("EPREFIX") {
-        return normalize_eprefix(ep);
-    }
-    if let Some(ep) = profiles
-        .iter()
-        .rev()
-        .find_map(|p| p.make_defaults.get("EPREFIX"))
-    {
-        return normalize_eprefix(ep);
-    }
-    make_globals
-        .get("EPREFIX")
-        .map(|s| normalize_eprefix(s))
-        .unwrap_or_default()
+    String::new()
 }
 
 pub(super) fn join_eroot(root: &Path, eprefix: &str) -> PathBuf {
@@ -247,37 +212,69 @@ pub(super) fn resolve_gpg_dir(
     }
 }
 
-/// Resolves a global Portage config entry under `<config_root>/<rel>`, falling
-/// back to `host_fallback` (`/usr/share/portage/config/...`) when absent —
-/// matching Portage's `LocationsManager.global_config_path`.
+/// Resolves a global Portage config entry under `<config_root>/<rel>`,
+/// falling back to `host_fallback` (`/usr/share/portage/config/...`) when absent.
 pub(super) fn resolve_global_config(
     config_root: &Path,
     rel: &str,
     host_fallback: &Path,
 ) -> Option<PathBuf> {
+    resolve_global_config_with_prefix(config_root, rel, host_fallback, None)
+}
+
+/// Resolves a global Portage config entry in Portage precedence order:
+/// `<config_root>/<rel>` -> `<PORTAGE_OVERRIDE_EPREFIX>/<rel>` -> `host_fallback`
+/// (`LocationsManager.py:413-417`, `_sets/__init__.py:345-349`).
+pub(super) fn resolve_global_config_with_prefix(
+    config_root: &Path,
+    rel: &str,
+    host_fallback: &Path,
+    override_eprefix: Option<&str>,
+) -> Option<PathBuf> {
     let local = join_under(config_root, rel);
     if local.exists() {
-        Some(local)
-    } else if host_fallback.exists() {
-        Some(host_fallback.to_path_buf())
-    } else {
-        None
+        return Some(local);
     }
+    if let Some(prefix) = override_eprefix
+        .map(normalize_eprefix)
+        .filter(|s| !s.is_empty())
+    {
+        let prefixed = join_under(Path::new(&prefix), rel);
+        if prefixed.exists() {
+            return Some(prefixed);
+        }
+    }
+    host_fallback.exists().then(|| host_fallback.to_path_buf())
 }
 
 pub(super) fn load_make_globals(
     config_root: &Path,
     host_fallback: &Path,
+    override_eprefix: Option<&str>,
     expand_base: &BTreeMap<String, String>,
 ) -> Result<(BTreeMap<String, String>, bool), StoreError> {
     let mut total_bytes = 0usize;
-    let local = join_under(config_root, "usr/share/portage/config/make.globals");
+    let rel = "usr/share/portage/config/make.globals";
+    let local = join_under(config_root, rel);
     if local.is_file() {
-        Ok((
+        return Ok((
             parse_shell_file(&local, expand_base, &mut total_bytes)?,
             true,
-        ))
-    } else if host_fallback.is_file() {
+        ));
+    }
+    if let Some(prefix) = override_eprefix
+        .map(normalize_eprefix)
+        .filter(|s| !s.is_empty())
+    {
+        let prefixed = join_under(Path::new(&prefix), rel);
+        if prefixed.is_file() {
+            return Ok((
+                parse_shell_file(&prefixed, expand_base, &mut total_bytes)?,
+                true,
+            ));
+        }
+    }
+    if host_fallback.is_file() {
         Ok((
             parse_shell_file(host_fallback, expand_base, &mut total_bytes)?,
             false,
@@ -352,7 +349,10 @@ pub(super) fn eval_single_env_files(
     for (key, (path, text)) in sources {
         let mut vars = parse_shell_str_with_dir(text, path, expand_map, &mut total_bytes)?;
         vars.retain(|k, _| {
-            !profile_only_vars.contains(k) && !is_env_blacklisted(k) && !is_global_only_var(k)
+            k != "EPREFIX"
+                && !profile_only_vars.contains(k)
+                && !is_env_blacklisted(k)
+                && !is_global_only_var(k)
         });
         out.insert(key.clone(), vars);
     }
@@ -418,16 +418,17 @@ pub fn load_sync_repos(
     } else {
         PathBuf::from("/")
     };
-    let env_eprefix = resolve_eprefix(&opts.env_overrides, &BTreeMap::new());
-    let prelim_expand = build_builtin_expand_map(
-        &config_root,
-        &initial_root,
-        &env_eprefix,
-        &opts.env_overrides,
-    );
+    let eprefix = resolve_eprefix(&opts.env_overrides);
+    let override_eprefix = opts
+        .env_overrides
+        .get("PORTAGE_OVERRIDE_EPREFIX")
+        .map(String::as_str);
+    let prelim_expand =
+        build_builtin_expand_map(&config_root, &initial_root, &eprefix, &opts.env_overrides);
     let (make_globals, _) = load_make_globals(
         &config_root,
         Path::new("/usr/share/portage/config/make.globals"),
+        override_eprefix,
         &prelim_expand,
     )
     .unwrap_or_default();
@@ -446,7 +447,6 @@ pub fn load_sync_repos(
             None => initial_root,
         }
     };
-    let eprefix = resolve_eprefix_layered(&opts.env_overrides, &make_conf, &[], &make_globals);
     let eroot = join_eroot(&effective_root, &eprefix);
     let effective_opts = LoadOptions {
         config_root,

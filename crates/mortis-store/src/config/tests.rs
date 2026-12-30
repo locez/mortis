@@ -52,7 +52,7 @@ fn parses_shell_quotes_continuations_and_var_expansion() {
     );
     let vars = parse::parse_shell_vars(text, &base);
     assert_eq!(vars["CFLAGS"], "-O2 -pipe -march=native");
-    assert_eq!(vars["FEATURES"], "a b\n  c foo");
+    assert_eq!(vars["FEATURES"], "a b   c foo");
     assert_eq!(vars["SINGLE"], "${COMMON}");
     assert_eq!(vars["ESC"], "${LITERAL}");
     assert_eq!(vars["CONT"], "onetwo");
@@ -295,15 +295,14 @@ fn host_env_forwards_merge_vars_and_make_globals_falls_back() {
         "FEATURES=\"binpkg-docompress binpkg-dostrip\"\n",
     );
     let cfg_root = tmp.0.join("isolated");
-    let (inherited, is_local) = load_make_globals(&cfg_root, &fallback, &BTreeMap::new()).unwrap();
+    let empty = BTreeMap::new();
+    let (inherited, is_local) = load_make_globals(&cfg_root, &fallback, None, &empty).unwrap();
     assert!(!is_local);
     assert_eq!(inherited["FEATURES"], "binpkg-docompress binpkg-dostrip");
 
-    tmp.write(
-        "isolated/usr/share/portage/config/make.globals",
-        "FEATURES=\"custom-only\"\n",
-    );
-    let (local, is_local) = load_make_globals(&cfg_root, &fallback, &BTreeMap::new()).unwrap();
+    let globals_rel = "isolated/usr/share/portage/config/make.globals";
+    tmp.write(globals_rel, "FEATURES=\"custom-only\"\n");
+    let (local, is_local) = load_make_globals(&cfg_root, &fallback, None, &empty).unwrap();
     assert!(is_local);
     assert_eq!(local["FEATURES"], "custom-only");
 }

@@ -799,7 +799,10 @@ fn cfg12_repos_conf_eprefix_rsync_extra_opts_repo_name_and_aliases() {
         "opt/pfx/repos/prefixed/profiles/base/make.defaults",
         "ARCH=\"amd64\"\n",
     );
-    fx.write("repos/ov/metadata/layout.conf", "masters = gentoo-alias\n");
+    fx.write(
+        "repos/ov/metadata/layout.conf",
+        "masters = gentoo-alias\nprofile-formats = portage-2\n",
+    );
     fx.write("repos/ov/profiles/child/parent", "gentoo-alias:base\n");
     fx.set_profile("repos/ov/profiles/child");
     fx.write(

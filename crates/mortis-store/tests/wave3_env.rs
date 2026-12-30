@@ -446,9 +446,13 @@ fn e2_05_eprefix_precedence_matches_portage() {
     fx.env.insert("EPREFIX".into(), "/var".into());
     assert_eq!(fx.load().eprefix, "/var");
 
-    // 4. Empty PORTAGE_OVERRIDE_EPREFIX="" with unset EPREFIX falls through to make.conf.
+    // 4. Empty PORTAGE_OVERRIDE_EPREFIX="" with unset EPREFIX ignores make.conf
+    //    EPREFIX (Portage `special_env_vars.py:36` + `config.py:767` blacklist).
     fx.env.remove("EPREFIX");
-    assert_eq!(fx.load().eprefix, "/from-conf");
+    let cfg_blacklisted = fx.load();
+    assert_eq!(cfg_blacklisted.eprefix, "");
+    assert_eq!(cfg_blacklisted.eroot(), fx.tmp.0);
+    assert!(!cfg_blacklisted.make_conf.contains_key("EPREFIX"));
 }
 
 #[test]

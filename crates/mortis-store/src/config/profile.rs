@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use mortis_pms::{PackagePattern, PatternOptions, valid_use_flag};
+use mortis_pms::{Blocker, PackagePattern, PatternOptions, SlotDep, valid_use_flag};
 
 use crate::StoreError;
 
@@ -142,11 +142,14 @@ fn visit_profile(
                 let owning_repo = (!is_user_profile)
                     .then(|| find_owning_repo(&canon, repos))
                     .flatten();
+                // Per Portage `repository/config.py:1660-1665` &
+                // `LocationsManager.py:47, 207, 259-261`: when a profile lies
+                // inside a known repo, omitting `profile-formats` defaults to
+                // `portage-1` / `portage-1-compat`, so `repo:path` parent
+                // syntax requires explicit `portage-2`.
                 let allow_parent_colon = is_user_profile
-                    || owning_repo.is_none_or(|r| {
-                        r.profile_formats.is_empty()
-                            || r.profile_formats.iter().any(|f| f == "portage-2")
-                    });
+                    || owning_repo
+                        .is_none_or(|r| r.profile_formats.iter().any(|f| f == "portage-2"));
                 let parent_file = canon.join("parent");
                 let mut resolved_parents = Vec::new();
                 if parent_file.is_file() {
@@ -237,10 +240,33 @@ fn read_profile_node(
         .flatten();
     let eapi_file = dir.join("eapi");
     let has_eapi_file = eapi_file.is_file();
-    // Per Portage `LocationsManager.py:178-188`: `/etc/portage/profile` leaves
-    // `eapi = None` when no explicit `eapi` file exists, and honors an explicit
-    // `eapi` file when present (controlling `use.stable*` and `extended_syntax`).
-    let (eapi, eapi_num) = if has_eapi_file {
+    // Per Portage `LocationsManager.py:178-188` & `util/__init__.py:456-493`:
+    // `/etc/portage/profile` leaves `eapi = None` when no explicit `eapi` file
+    // exists, and warns + falls back to `None` when `/etc/portage/profile/eapi`
+    // is empty, multi-line, or unsupported (never aborting config load).
+    let (eapi, eapi_num) = if has_eapi_file && is_user_profile {
+        let raw_text = read_lossy(&eapi_file)?;
+        let lines: Vec<&str> = raw_text.lines().collect();
+        if lines.len() != 1 {
+            warnings.push(format!(
+                "{}: invalid 'eapi' file (doesn't contain exactly one line); ignoring",
+                eapi_file.display()
+            ));
+            (String::new(), None)
+        } else {
+            let raw = lines[0].trim().to_owned();
+            if !is_supported_profile_eapi(&raw) {
+                warnings.push(format!(
+                    "{}: unsupported profile EAPI {raw:?}; ignoring",
+                    eapi_file.display()
+                ));
+                (String::new(), None)
+            } else {
+                let num = raw.parse::<u32>().ok();
+                (raw, num)
+            }
+        }
+    } else if has_eapi_file {
         let raw = read_lossy(&eapi_file)?
             .lines()
             .next()
@@ -326,6 +352,27 @@ fn read_profile_node(
         allow_versioned_wildcard: false,
     };
 
+    let eapi_opt = (!eapi.is_empty()).then_some(eapi.as_str());
+    let packages = grab_profile_packages(&dir.join("packages"), mask_opts, eapi_opt, warnings)?;
+    let package_mask = grab_mask_atoms(
+        &dir.join("package.mask"),
+        portage1_dirs,
+        mask_opts,
+        eapi_opt,
+        warnings,
+    )?;
+    let package_unmask = if portage1_dirs {
+        grab_mask_atoms(
+            &dir.join("package.unmask"),
+            portage1_dirs,
+            mask_opts,
+            eapi_opt,
+            warnings,
+        )?
+    } else {
+        Vec::new()
+    };
+
     Ok(ProfileNode {
         path: dir.to_path_buf(),
         eapi,
@@ -335,28 +382,14 @@ fn read_profile_node(
         allow_build_id,
         user_config: extended_syntax,
         make_defaults,
-        packages: grab_file(&dir.join("packages"), false)?,
+        packages,
         package_provided: if allow_provided {
             grab_file(&dir.join("package.provided"), portage1_dirs)?
         } else {
             Vec::new()
         },
-        package_mask: grab_mask_atoms(
-            &dir.join("package.mask"),
-            portage1_dirs,
-            mask_opts,
-            warnings,
-        )?,
-        package_unmask: if portage1_dirs {
-            grab_mask_atoms(
-                &dir.join("package.unmask"),
-                portage1_dirs,
-                mask_opts,
-                warnings,
-            )?
-        } else {
-            Vec::new()
-        },
+        package_mask,
+        package_unmask,
         package_use: parse_pair_rules(&dir.join("package.use"), portage1_dirs)?,
         use_stable: if allow_use_stable {
             grab_single_use_flags(&dir.join("use.stable"), portage1_dirs, warnings)?
@@ -461,7 +494,8 @@ pub(super) fn load_repo_profile_rules(
         let parsed = parse_shell_file(&file, &scope, &mut total_bytes)?;
         for (k, v) in parsed {
             scope.insert(k.clone(), v.clone());
-            if !profile_only_vars.contains(&k)
+            if k != "EPREFIX"
+                && !profile_only_vars.contains(&k)
                 && !ENV_BLACKLIST.contains(&k.as_str())
                 && k != "CONFIG_PROTECT"
             {
@@ -483,22 +517,34 @@ pub(super) fn load_repo_profile_rules(
         allow_versioned_wildcard: false,
     };
 
+    let repo_eapi_opt = Some(repo_eapi.as_str());
+    let package_mask = grab_mask_atoms(
+        &p.join("package.mask"),
+        portage1_dirs,
+        mask_opts,
+        repo_eapi_opt,
+        warnings,
+    )?;
+    let package_unmask = if portage1_dirs {
+        grab_mask_atoms(
+            &p.join("package.unmask"),
+            portage1_dirs,
+            mask_opts,
+            repo_eapi_opt,
+            warnings,
+        )?
+    } else {
+        Vec::new()
+    };
+
     Ok(RepoProfileRules {
         repo: repo.name.clone(),
+        eapi: repo_eapi,
         allow_repo_deps,
         allow_build_id,
         make_defaults,
-        package_mask: grab_mask_atoms(&p.join("package.mask"), portage1_dirs, mask_opts, warnings)?,
-        package_unmask: if portage1_dirs {
-            grab_mask_atoms(
-                &p.join("package.unmask"),
-                portage1_dirs,
-                mask_opts,
-                warnings,
-            )?
-        } else {
-            Vec::new()
-        },
+        package_mask,
+        package_unmask,
         use_mask: grab_single_use_flags(&p.join("use.mask"), portage1_dirs, warnings)?,
         use_force: grab_single_use_flags(&p.join("use.force"), portage1_dirs, warnings)?,
         use_stable_mask: if allow_stable_mask {
@@ -590,6 +636,9 @@ pub(super) fn merge_effective_vars(
 
     for layer in &layers {
         for (k, v) in *layer {
+            if k == "EPREFIX" {
+                continue;
+            }
             vars.insert(k.clone(), v.clone());
         }
     }
@@ -671,26 +720,100 @@ pub(super) fn parse_pair_rules(
     Ok(out)
 }
 
+/// Validates whether a parsed [`PackagePattern`] uses only atom syntax
+/// permitted by `eapi` (Portage `Atom(..., eapi=eapi)` / `verify_eapi=True`,
+/// `portage/eapi.py:258-296`).
+///
+/// When `eapi` is `None` or empty (e.g. `/etc/portage/profile` without an
+/// explicit `eapi` file, or user `/etc/portage/package.*`), all syntax is
+/// permitted.
+pub fn pattern_allowed_in_profile_eapi(pat: &PackagePattern, eapi: Option<&str>) -> bool {
+    let Some(eapi_str) = eapi.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let Some(n) = eapi_str
+        .split('-')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+    else {
+        return true;
+    };
+    let slot = match pat {
+        PackagePattern::Exact(atom) => atom.slot.as_ref(),
+        PackagePattern::Wildcard { slot, .. } => slot.as_ref(),
+    };
+    if let Some(slot_dep) = slot {
+        if n < 1 {
+            return false;
+        }
+        if !matches!(slot_dep, SlotDep::Exact(_, None)) && n < 5 {
+            return false;
+        }
+    }
+    if let PackagePattern::Exact(atom) = pat {
+        if !atom.use_deps.is_empty() {
+            if n < 2 {
+                return false;
+            }
+            if atom.use_deps.iter().any(|u| u.default.is_some()) && n < 4 {
+                return false;
+            }
+        }
+        if matches!(atom.blocker, Blocker::Hard) && n < 2 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Reads `<profile>/packages` enforcing `verify_eapi=True` and preserving bare
+/// `"-*"` incremental reset markers (Portage `util/__init__.py:582-622`).
+fn grab_profile_packages(
+    path: &Path,
+    opts: PatternOptions,
+    eapi: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<String>, StoreError> {
+    let mut out = Vec::new();
+    for line in grab_file(path, false)? {
+        if line == "-*" {
+            out.push(line);
+            continue;
+        }
+        let stripped = line.strip_prefix('-').unwrap_or(line.as_str());
+        let atom_part = stripped.strip_prefix('*').unwrap_or(stripped);
+        match PackagePattern::parse_with_options(atom_part, opts) {
+            Ok(pat) if pattern_allowed_in_profile_eapi(&pat, eapi) => out.push(line),
+            _ => warnings.push(format!(
+                "{}: ignoring invalid or EAPI-unsupported packages atom {line:?}",
+                path.display()
+            )),
+        }
+    }
+    Ok(out)
+}
+
 /// Reads a `package.mask` or `package.unmask` file/dir validating every atom
-/// against `opts` (after stripping at most one leading `-`), rejecting `-*` and
-/// invalid atoms with non-fatal warnings (Portage `util/__init__.py:576-620`).
+/// against `opts` and optional profile `eapi` (after stripping at most one
+/// leading `-`), rejecting `-*` and invalid/EAPI-unsupported atoms with
+/// non-fatal warnings (Portage `util/__init__.py:576-620`).
 pub(super) fn grab_mask_atoms(
     path: &Path,
     recursive: bool,
     opts: PatternOptions,
+    eapi: Option<&str>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<String>, StoreError> {
     let mut out = Vec::new();
     for line in grab_file(path, recursive)? {
         let atom_part = line.strip_prefix('-').unwrap_or(line.as_str());
-        if PackagePattern::parse_with_options(atom_part, opts).is_err() {
-            warnings.push(format!(
+        match PackagePattern::parse_with_options(atom_part, opts) {
+            Ok(pat) if pattern_allowed_in_profile_eapi(&pat, eapi) => out.push(line),
+            _ => warnings.push(format!(
                 "{}: ignoring invalid atom {line:?}",
                 path.display()
-            ));
-            continue;
+            )),
         }
-        out.push(line);
     }
     Ok(out)
 }
@@ -735,7 +858,9 @@ pub(super) fn collect_package_provided(profiles: &[ProfileNode]) -> Vec<String> 
     let mut set = BTreeSet::new();
     for node in profiles {
         for line in &node.package_provided {
-            if let Some(neg) = line.strip_prefix('-') {
+            if line == "-*" {
+                set.clear();
+            } else if let Some(neg) = line.strip_prefix('-') {
                 set.remove(neg);
             } else {
                 set.insert(line.clone());
