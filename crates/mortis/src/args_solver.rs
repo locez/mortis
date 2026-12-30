@@ -84,6 +84,7 @@ pub(crate) fn parse_solver_tokens(
     let mut color = ColorChoice::Auto;
     let mut usepkg_flag = false;
     let mut getbinpkg_flag = false;
+    let mut getbinpkg_negated = false;
     let mut usepkgonly_flag = false;
     let mut getbinpkgonly_flag = false;
     while let Some(arg) = parser.next()? {
@@ -95,8 +96,13 @@ pub(crate) fn parse_solver_tokens(
                 req.update = true;
                 explicit.update = true;
             }
-            Short('D') | Long("deep") => {
+            Short('D') => {
                 req.deep = true;
+                req.deep_limit = None;
+                explicit.deep = true;
+            }
+            Long("deep") => {
+                (req.deep, req.deep_limit) = opt_deep(&mut parser)?;
                 explicit.deep = true;
             }
             Short('N') | Long("newuse") => {
@@ -113,6 +119,12 @@ pub(crate) fn parse_solver_tokens(
             }
             Short('1') | Long("oneshot") => {
                 req.oneshot = true;
+                explicit.oneshot = true;
+            }
+            // Portage `_emerge/main.py:1015-1019`: `--select=n` implies
+            // `--oneshot`, `--select[=y]` clears it.
+            Long("select") => {
+                req.oneshot = !opt_yes_no(&mut parser, "select")?;
                 explicit.oneshot = true;
             }
             Short('e') | Long("emptytree") => {
@@ -155,11 +167,13 @@ pub(crate) fn parse_solver_tokens(
             }
             Short('g') => {
                 getbinpkg_flag = true;
+                getbinpkg_negated = false;
                 explicit.getbinpkg = true;
             }
             Long("getbinpkg") => {
                 let on = opt_yes_no(&mut parser, "getbinpkg")?;
                 getbinpkg_flag = on;
+                getbinpkg_negated = !on;
                 if !on {
                     getbinpkgonly_flag = false;
                 }
@@ -208,6 +222,24 @@ pub(crate) fn parse_solver_tokens(
             Long("binpkg-changed-deps") => {
                 req.binpkg_changed_deps = Some(opt_yes_no(&mut parser, "binpkg-changed-deps")?);
                 explicit.binpkg_changed_deps = true;
+            }
+            Long("rebuilt-binaries-timestamp") => {
+                req.rebuilt_binaries_timestamp = Some(parser.value()?.parse()?);
+                explicit.rebuilt_binaries_timestamp = true;
+            }
+            Long("binpkg-respect-user-patches") => {
+                req.binpkg_respect_user_patches =
+                    Some(opt_yes_no(&mut parser, "binpkg-respect-user-patches")?);
+                explicit.binpkg_respect_user_patches = true;
+            }
+            Long("rebuild-if-new-slot") => {
+                req.rebuild_if_new_slot = Some(opt_yes_no(&mut parser, "rebuild-if-new-slot")?);
+                explicit.rebuild_if_new_slot = true;
+            }
+            Long("ignore-built-slot-operator-deps") => {
+                req.ignore_built_slot_operator_deps =
+                    opt_yes_no(&mut parser, "ignore-built-slot-operator-deps")?;
+                explicit.ignore_built_slot_operator_deps = true;
             }
             Long("exclude") => {
                 push_filter_atoms(&mut req.exclude, parser.value()?, "exclude")?;
@@ -423,6 +455,9 @@ pub(crate) fn parse_solver_tokens(
     req.getbinpkg = getbinpkg_flag || getbinpkgonly_flag;
     req.usepkgonly = usepkgonly_flag || getbinpkgonly_flag;
     req.usepkg = usepkg_flag || req.getbinpkg || req.usepkgonly;
+    // H5: only an explicit `--getbinpkg=n` (never bare `--usepkg=n`) blocks
+    // `FEATURES="getbinpkg"` (`_emerge/actions.py:3981-3995`).
+    req.no_getbinpkg = getbinpkg_negated && !req.getbinpkg;
 
     if skipfirst && !resume {
         return Err("--skipfirst requires --resume".into());
@@ -466,4 +501,24 @@ pub(crate) fn parse_solver_tokens(
         fetch_pkgdir,
         fetch_emit_plan,
     })))
+}
+
+/// Parses `--deep[=N]` / `--deep N` (Portage `valid_integers`,
+/// `_emerge/main.py:1039-1054`): bare means unlimited, `0` disables deep
+/// traversal, and `N > 0` limits traversal depth to `N`.
+fn opt_deep(parser: &mut lexopt::Parser) -> Result<(bool, Option<usize>), lexopt::Error> {
+    let raw = match parser.optional_value() {
+        Some(v) => Some(v),
+        None => parser.try_raw_args().and_then(|mut raw| {
+            raw.peek()?
+                .to_str()
+                .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| raw.next())?
+        }),
+    };
+    let Some(raw) = raw else {
+        return Ok((true, None));
+    };
+    let n: usize = raw.parse()?;
+    Ok((n > 0, (n > 0).then_some(n)))
 }

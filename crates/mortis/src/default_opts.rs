@@ -432,6 +432,27 @@ fn next_opt_bool(inline: Option<&str>, tokens: &[String], idx: &mut usize) -> Op
     Some(true)
 }
 
+/// Parses inherited `--deep[=N]` / `--deep N` into `(deep, deep_limit)`
+/// (bare = unlimited, `0` = off, `N > 0` = finite depth; `y|n` tolerated).
+fn next_opt_deep(
+    inline: Option<&str>,
+    tokens: &[String],
+    idx: &mut usize,
+) -> Option<(bool, Option<usize>)> {
+    let from_num = |n: usize| (n > 0, (n > 0).then_some(n));
+    if let Some(raw) = inline {
+        return match raw.parse::<usize>() {
+            Ok(n) => Some(from_num(n)),
+            Err(_) => parse_bool(raw).map(|b| (b, None)),
+        };
+    }
+    if let Some(n) = tokens.get(*idx).and_then(|t| t.parse::<usize>().ok()) {
+        *idx += 1;
+        return Some(from_num(n));
+    }
+    next_opt_bool(None, tokens, idx).map(|b| (b, None))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn apply_long(
     name: &str,
@@ -458,7 +479,25 @@ fn apply_long(
     };
     match name {
         "update" => set_opt(&mut dst.req.update, explicit.update, inline, tokens, idx),
-        "deep" => set_opt(&mut dst.req.deep, explicit.deep, inline, tokens, idx),
+        "deep" if !explicit.deep => {
+            if let Some((on, limit)) = next_opt_deep(inline, tokens, idx) {
+                dst.req.deep = on;
+                dst.req.deep_limit = limit;
+            }
+        }
+        "emptytree" => set_opt(
+            &mut dst.req.empty_tree,
+            explicit.empty_tree,
+            inline,
+            tokens,
+            idx,
+        ),
+        // Portage `_emerge/main.py:1015-1019`: `--select=n` implies `--oneshot`.
+        "select" if !explicit.oneshot => {
+            if let Some(on) = next_opt_bool(inline, tokens, idx) {
+                dst.req.oneshot = !on;
+            }
+        }
         "newuse" => set_opt(&mut dst.req.newuse, explicit.newuse, inline, tokens, idx),
         // Portage defines --newrepo as a switch. Ignore invalid assignments in defaults.
         "newrepo" if !explicit.newrepo && inline.is_none() => dst.req.newrepo = true,
@@ -528,6 +567,7 @@ fn apply_long(
             if let Some(on) = next_opt_bool(inline, tokens, idx) {
                 if !explicit.getbinpkg && !explicit.getbinpkgonly {
                     dst.req.getbinpkg = on;
+                    dst.req.no_getbinpkg = !on;
                 }
                 if on && !explicit.usepkg && !explicit.getbinpkgonly {
                     dst.req.usepkg = true;
@@ -604,6 +644,28 @@ fn apply_long(
                 dst.req.binpkg_changed_deps = Some(on);
             }
         }
+        "rebuilt-binaries-timestamp" if !explicit.rebuilt_binaries_timestamp => {
+            if let Some(ts) = next_non_flag_val(inline, tokens, idx).and_then(|v| v.parse().ok()) {
+                dst.req.rebuilt_binaries_timestamp = Some(ts);
+            }
+        }
+        "binpkg-respect-user-patches" if !explicit.binpkg_respect_user_patches => {
+            if let Some(on) = next_opt_bool(inline, tokens, idx) {
+                dst.req.binpkg_respect_user_patches = Some(on);
+            }
+        }
+        "rebuild-if-new-slot" if !explicit.rebuild_if_new_slot => {
+            if let Some(on) = next_opt_bool(inline, tokens, idx) {
+                dst.req.rebuild_if_new_slot = Some(on);
+            }
+        }
+        "ignore-built-slot-operator-deps" => set_opt(
+            &mut dst.req.ignore_built_slot_operator_deps,
+            explicit.ignore_built_slot_operator_deps,
+            inline,
+            tokens,
+            idx,
+        ),
         "exclude" => push_opt_atoms(&mut inherited.exclude, inline, tokens, idx),
         "usepkg-exclude" => push_opt_atoms(&mut inherited.usepkg_exclude, inline, tokens, idx),
         "usepkg-include" => push_opt_atoms(&mut inherited.usepkg_include, inline, tokens, idx),
@@ -743,7 +805,11 @@ fn apply_short_cluster(
     while let Some((pos, ch)) = chars.next() {
         match ch {
             'u' if !explicit.update => dst.req.update = true,
-            'D' if !explicit.deep => dst.req.deep = true,
+            'D' if !explicit.deep => {
+                dst.req.deep = true;
+                dst.req.deep_limit = None;
+            }
+            'e' if !explicit.empty_tree => dst.req.empty_tree = true,
             'N' if !explicit.newuse => dst.req.newuse = true,
             'U' if !explicit.changed_use => dst.req.changed_use = true,
             '1' if !explicit.oneshot => dst.req.oneshot = true,
@@ -755,6 +821,7 @@ fn apply_short_cluster(
                 }
                 if !explicit.getbinpkg && !explicit.getbinpkgonly {
                     dst.req.getbinpkg = true;
+                    dst.req.no_getbinpkg = false;
                 }
                 if !explicit.usepkg && !explicit.getbinpkgonly {
                     dst.req.usepkg = true;

@@ -209,3 +209,48 @@ impl ResolveRequest {
         self.getbinpkg || (features_getbinpkg && !self.no_getbinpkg)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::ResolveRequest;
+
+    #[test]
+    fn w2_new_flags_round_trip_and_getbinpkg_n_blocks_features() {
+        let default_json = serde_json::to_value(ResolveRequest::default()).unwrap();
+        for key in [
+            "no_getbinpkg",
+            "deep_limit",
+            "rebuilt_binaries_timestamp",
+            "binpkg_respect_user_patches",
+            "rebuild_if_new_slot",
+            "ignore_built_slot_operator_deps",
+        ] {
+            assert!(
+                default_json.get(key).is_none(),
+                "{key} must be omitted by default"
+            );
+        }
+        let req = ResolveRequest {
+            deep: true,
+            deep_limit: Some(2),
+            no_getbinpkg: true,
+            rebuilt_binaries_timestamp: Some(7),
+            binpkg_respect_user_patches: Some(false),
+            rebuild_if_new_slot: Some(false),
+            ignore_built_slot_operator_deps: true,
+            ..ResolveRequest::default()
+        };
+        let again: ResolveRequest =
+            serde_json::from_str(&serde_json::to_string(&req).unwrap()).unwrap();
+        assert_eq!(req, again);
+
+        assert!(!req.remote_binpkgs_enabled(true));
+        assert!(ResolveRequest::default().remote_binpkgs_enabled(true));
+        assert!(!ResolveRequest::default().remote_binpkgs_enabled(false));
+        let g = ResolveRequest {
+            getbinpkg: true,
+            ..ResolveRequest::default()
+        };
+        assert!(g.remote_binpkgs_enabled(false));
+    }
+}

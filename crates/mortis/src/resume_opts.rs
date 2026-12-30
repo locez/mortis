@@ -45,6 +45,10 @@ pub(super) const MANAGED_MYOPT_KEYS: &[&str] = &[
     "--rebuilt-binaries",
     "--binpkg-changed-deps",
     "--binpkg-respect-use",
+    "--rebuilt-binaries-timestamp",
+    "--binpkg-respect-user-patches",
+    "--rebuild-if-new-slot",
+    "--ignore-built-slot-operator-deps",
     "--usepkg-exclude-live",
     "--exclude",
     "--usepkg-exclude",
@@ -96,7 +100,11 @@ pub(super) fn myopts_from_weave_args(
         }
     };
     record_bool("--update", req.update, explicit.update);
-    record_bool("--deep", req.deep, explicit.deep);
+    record_bool(
+        "--deep",
+        req.deep && req.deep_limit.is_none(),
+        explicit.deep,
+    );
     record_bool("--newuse", req.newuse, explicit.newuse);
     record_bool("--newrepo", req.newrepo, explicit.newrepo);
     record_bool("--changed-use", req.changed_use, explicit.changed_use);
@@ -106,7 +114,11 @@ pub(super) fn myopts_from_weave_args(
     record_bool("--noreplace", req.noreplace, explicit.noreplace);
     record_bool("--changed-slot", req.changed_slot, explicit.changed_slot);
     record_bool("--usepkg", req.usepkg, explicit.usepkg);
-    record_bool("--getbinpkg", req.getbinpkg, explicit.getbinpkg);
+    record_bool(
+        "--getbinpkg",
+        req.getbinpkg,
+        explicit.getbinpkg || req.no_getbinpkg,
+    );
     record_bool("--usepkgonly", req.usepkgonly, explicit.usepkgonly);
     record_bool(
         "--getbinpkgonly",
@@ -114,6 +126,26 @@ pub(super) fn myopts_from_weave_args(
         explicit.getbinpkgonly,
     );
     record_bool("--keep-going", exec.keep_going, explicit.keep_going);
+    record_bool(
+        "--ignore-built-slot-operator-deps",
+        req.ignore_built_slot_operator_deps,
+        explicit.ignore_built_slot_operator_deps,
+    );
+    // Portage stores finite `--deep=<N>` as an integer (`_emerge/main.py:1039-1054`).
+    if req.deep
+        && let Some(n) = req.deep_limit
+    {
+        map.insert("--deep".to_owned(), Value::from(n));
+    }
+    if let Some(ts) = req.rebuilt_binaries_timestamp {
+        map.insert("--rebuilt-binaries-timestamp".to_owned(), Value::from(ts));
+    }
+    if let Some(b) = req.binpkg_respect_user_patches {
+        map.insert("--binpkg-respect-user-patches".to_owned(), yn_val(b));
+    }
+    if let Some(b) = req.rebuild_if_new_slot {
+        map.insert("--rebuild-if-new-slot".to_owned(), yn_val(b));
+    }
     if let Some(b) = req.complete_graph {
         map.insert("--complete-graph".to_owned(), opt_bool_portage_val(b));
     }
@@ -163,8 +195,12 @@ pub(super) fn restore_myopts(args: &mut WeaveArgs, myopts: &BTreeMap<String, Val
                 }
             }
             "--deep" if !explicit.deep => {
-                if let Some(b) = parse_opt_bool(val) {
+                if let Some(n) = val.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                    args.request.deep = n > 0;
+                    args.request.deep_limit = (n > 0).then_some(n);
+                } else if let Some(b) = parse_opt_bool(val) {
                     args.request.deep = b;
+                    args.request.deep_limit = None;
                 }
             }
             "--newuse" if !explicit.newuse => {
@@ -243,6 +279,7 @@ pub(super) fn restore_myopts(args: &mut WeaveArgs, myopts: &BTreeMap<String, Val
                 if let Some(on) = parse_opt_bool(val) {
                     if !explicit.getbinpkg && !explicit.getbinpkgonly {
                         args.request.getbinpkg = on;
+                        args.request.no_getbinpkg = !on;
                     }
                     if on && !explicit.usepkg && !explicit.getbinpkgonly {
                         args.request.usepkg = true;
@@ -305,6 +342,24 @@ pub(super) fn restore_myopts(args: &mut WeaveArgs, myopts: &BTreeMap<String, Val
             "--binpkg-changed-deps" if !explicit.binpkg_changed_deps => {
                 if let Some(b) = parse_opt_bool(val) {
                     args.request.binpkg_changed_deps = Some(b);
+                }
+            }
+            "--rebuilt-binaries-timestamp" if !explicit.rebuilt_binaries_timestamp => {
+                args.request.rebuilt_binaries_timestamp = val.as_u64();
+            }
+            "--binpkg-respect-user-patches" if !explicit.binpkg_respect_user_patches => {
+                if let Some(b) = parse_opt_bool(val) {
+                    args.request.binpkg_respect_user_patches = Some(b);
+                }
+            }
+            "--rebuild-if-new-slot" if !explicit.rebuild_if_new_slot => {
+                if let Some(b) = parse_opt_bool(val) {
+                    args.request.rebuild_if_new_slot = Some(b);
+                }
+            }
+            "--ignore-built-slot-operator-deps" if !explicit.ignore_built_slot_operator_deps => {
+                if let Some(b) = parse_opt_bool(val) {
+                    args.request.ignore_built_slot_operator_deps = b;
                 }
             }
             "--binpkg-respect-use" if !explicit.binpkg_respect_use => {

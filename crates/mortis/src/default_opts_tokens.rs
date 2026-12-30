@@ -48,6 +48,14 @@ pub(crate) struct ExplicitFlags {
     pub(crate) rebuilt_binaries: bool,
     /// `--binpkg-changed-deps`
     pub(crate) binpkg_changed_deps: bool,
+    /// `--rebuilt-binaries-timestamp`
+    pub(crate) rebuilt_binaries_timestamp: bool,
+    /// `--binpkg-respect-user-patches`
+    pub(crate) binpkg_respect_user_patches: bool,
+    /// `--rebuild-if-new-slot`
+    pub(crate) rebuild_if_new_slot: bool,
+    /// `--ignore-built-slot-operator-deps`
+    pub(crate) ignore_built_slot_operator_deps: bool,
     /// `--usepkg-exclude-live`
     pub(crate) usepkg_exclude_live: bool,
     /// `--exclude`

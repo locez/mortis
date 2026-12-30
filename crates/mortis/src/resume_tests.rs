@@ -233,6 +233,8 @@ fn mixed_ebuild_binary_resume_excludes_ebuild_from_usepkg_and_getbinpkg() {
     args.request.getbinpkg = true;
     args.request.usepkg_include = vec!["dev-libs/*".into(), "=dev-libs/src-1.0".into()];
     args.request.getbinpkg_include = vec!["=dev-libs/src-1.0 dev-libs/*".into()];
+    args.request.deep = true;
+    args.request.deep_limit = Some(2);
 
     let entries = vec![
         mk_entry(ResumePkgType::Ebuild, "/", "dev-libs/src-1.0"),
@@ -246,6 +248,7 @@ fn mixed_ebuild_binary_resume_excludes_ebuild_from_usepkg_and_getbinpkg() {
     );
     assert_eq!(req.usepkg_include, vec!["dev-libs/*"]);
     assert_eq!(req.getbinpkg_include, vec!["dev-libs/*"]);
+    assert!(!req.deep && req.deep_limit.is_none());
 }
 
 #[test]

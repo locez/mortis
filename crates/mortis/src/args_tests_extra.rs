@@ -824,3 +824,69 @@ fn round2_all_autounmask_and_accept_properties_restrict_cli_flags_parse() {
         assert!(parse_line(bad).is_err(), "expected error for {bad}");
     }
 }
+
+#[test]
+fn w2_finite_deep_select_getbinpkg_n_and_new_solver_flags_parse() {
+    let weave_req = |line: &str| match parse_line(line).unwrap() {
+        Command::Weave(w) => w.request,
+        other => panic!("expected Weave, got {other:?}"),
+    };
+    // Finite `--deep=<N>` (Portage `valid_integers`): `=N`, ` N`, `0` = off, bare = unlimited.
+    let r = weave_req("weave --deep=2 @world");
+    assert!(r.deep && r.deep_limit == Some(2));
+    let r = weave_req("weave --deep 3 @world");
+    assert!(r.deep && r.deep_limit == Some(3) && r.targets == ["@world"]);
+    let r = weave_req("weave --deep=0 @world");
+    assert!(!r.deep && r.deep_limit.is_none());
+    let r = weave_req("weave --deep=2 -D @world");
+    assert!(r.deep && r.deep_limit.is_none());
+    let Command::Weave(up) = parse_line("upgrade --deep=2").unwrap() else {
+        panic!("expected Weave");
+    };
+    assert!(up.request.deep && up.request.deep_limit == Some(2) && up.explicit.deep);
+    assert!(parse_line("weave --deep=x @world").is_err());
+
+    // `--select=n` implies `--oneshot`; `--select` clears it.
+    let r = weave_req("weave --select=n @world");
+    assert!(r.oneshot);
+    let r = weave_req("weave -1 --select @world");
+    assert!(!r.oneshot);
+
+    // H5: only explicit `--getbinpkg=n` blocks `FEATURES="getbinpkg"`.
+    let r = weave_req("weave --getbinpkg=n @world");
+    assert!(r.no_getbinpkg && !r.getbinpkg && !r.remote_binpkgs_enabled(true));
+    let r = weave_req("weave --usepkg=n @world");
+    assert!(!r.no_getbinpkg && r.remote_binpkgs_enabled(true));
+    let r = weave_req("weave -g --usepkg=n @world");
+    assert!(!r.no_getbinpkg && r.remote_binpkgs_enabled(true));
+    let r = weave_req("weave --getbinpkg=n -g @world");
+    assert!(!r.no_getbinpkg && r.getbinpkg);
+    let r = weave_req("weave --getbinpkg=n -G @world");
+    assert!(!r.no_getbinpkg && r.getbinpkg && r.usepkgonly);
+    let r = weave_req("weave -G --getbinpkg=n @world");
+    assert!(r.no_getbinpkg && !r.getbinpkg && !r.remote_binpkgs_enabled(true));
+
+    // H3 / H7 / M7 solver flags.
+    let r = weave_req(
+        "weave --rebuild-if-new-slot=n --binpkg-respect-user-patches=n \
+         --ignore-built-slot-operator-deps=y --rebuilt-binaries-timestamp=1700000000 @world",
+    );
+    assert_eq!(r.rebuild_if_new_slot, Some(false));
+    assert_eq!(r.binpkg_respect_user_patches, Some(false));
+    assert!(r.ignore_built_slot_operator_deps);
+    assert_eq!(r.rebuilt_binaries_timestamp, Some(1_700_000_000));
+    let r = weave_req("weave --rebuild-if-new-slot --binpkg-respect-user-patches @world");
+    assert_eq!(r.rebuild_if_new_slot, Some(true));
+    assert_eq!(r.binpkg_respect_user_patches, Some(true));
+    let r = weave_req("weave @world");
+    assert!(r.rebuild_if_new_slot.is_none() && r.binpkg_respect_user_patches.is_none());
+    assert!(!r.ignore_built_slot_operator_deps && r.rebuilt_binaries_timestamp.is_none());
+    assert!(parse_line("weave --rebuilt-binaries-timestamp=-1 @world").is_err());
+    let Command::Resolve(res) =
+        parse_line("resolve --deep=4 --rebuild-if-new-slot=n @world").unwrap()
+    else {
+        panic!("expected Resolve");
+    };
+    assert_eq!(res.request.deep_limit, Some(4));
+    assert_eq!(res.request.rebuild_if_new_slot, Some(false));
+}

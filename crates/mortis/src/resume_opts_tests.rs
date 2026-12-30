@@ -375,3 +375,54 @@ fn fallback_dep_walker_orders_pms_prerelease_versions_accurately() {
         &p1_eval,
     ));
 }
+
+#[test]
+fn w2_myopts_round_trip_finite_deep_getbinpkg_n_and_new_solver_flags() {
+    let args = parse_weave(&[
+        "weave",
+        "--deep=2",
+        "--getbinpkg=n",
+        "--rebuild-if-new-slot=n",
+        "--binpkg-respect-user-patches=n",
+        "--ignore-built-slot-operator-deps=y",
+        "--rebuilt-binaries-timestamp=42",
+        "@world",
+    ]);
+    let opts = myopts_from_weave_args(&args.request, &args.exec, &args.explicit);
+    assert_eq!(opts.get("--deep"), Some(&json!(2)));
+    assert_eq!(opts.get("--getbinpkg"), Some(&json!("n")));
+    assert_eq!(opts.get("--rebuild-if-new-slot"), Some(&json!("n")));
+    assert_eq!(opts.get("--binpkg-respect-user-patches"), Some(&json!("n")));
+    assert_eq!(
+        opts.get("--ignore-built-slot-operator-deps"),
+        Some(&json!(true))
+    );
+    assert_eq!(opts.get("--rebuilt-binaries-timestamp"), Some(&json!(42)));
+    for k in opts.keys() {
+        assert!(MANAGED_MYOPT_KEYS.contains(&k.as_str()), "unmanaged {k}");
+    }
+
+    // An inherited `EMERGE_DEFAULT_OPTS="--getbinpkg=n"` is persisted too.
+    let mut cfg = PortageConfig::default();
+    cfg.vars
+        .insert("EMERGE_DEFAULT_OPTS".to_owned(), "--getbinpkg=n".to_owned());
+    let inherited =
+        default_opts::replay_weave_defaults(&parse_weave(&["weave", "@world"]), &cfg, false);
+    let inh_opts = myopts_from_weave_args(&inherited.request, &inherited.exec, &inherited.explicit);
+    assert_eq!(inh_opts.get("--getbinpkg"), Some(&json!("n")));
+
+    let mut resumed = parse_weave(&["--resume"]);
+    restore_myopts(&mut resumed, &opts);
+    let r = &resumed.request;
+    assert!(r.deep && r.deep_limit == Some(2));
+    assert!(r.no_getbinpkg && !r.getbinpkg);
+    assert_eq!(r.rebuild_if_new_slot, Some(false));
+    assert_eq!(r.binpkg_respect_user_patches, Some(false));
+    assert!(r.ignore_built_slot_operator_deps);
+    assert_eq!(r.rebuilt_binaries_timestamp, Some(42));
+
+    // Explicit `--resume -D` keeps unlimited deep over a saved finite depth.
+    let mut cli = parse_weave(&["--resume", "-D"]);
+    restore_myopts(&mut cli, &opts);
+    assert!(cli.request.deep && cli.request.deep_limit.is_none());
+}

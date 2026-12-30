@@ -38,7 +38,8 @@ pub(crate) fn load_portage_config(cfg: &SolverConfig) -> Result<PortageConfig, S
 
 /// Loads repositories, VDB, and binpkgs in parallel using an already-loaded
 /// [`PortageConfig`], refreshing remote binhost `Packages` indexes first when
-/// `request.getbinpkg` (`-g`/`-G`) or `FEATURES="getbinpkg"` is active (`PAR-3`).
+/// `request.getbinpkg` (`-g`/`-G`) or `FEATURES="getbinpkg"` (unless
+/// `--getbinpkg=n`) is active (`PAR-3`, H5).
 pub(crate) fn load_solver_data_for_request(
     config: PortageConfig,
     request: &ResolveRequest,
@@ -46,7 +47,9 @@ pub(crate) fn load_solver_data_for_request(
     color: ColorChoice,
 ) -> Result<(SolverData, u64), String> {
     let mut in_memory = std::collections::BTreeMap::new();
-    if (request.getbinpkg || config.features.contains("getbinpkg")) && !config.binrepos.is_empty() {
+    if request.remote_binpkgs_enabled(config.features.contains("getbinpkg"))
+        && !config.binrepos.is_empty()
+    {
         let transport = HttpTransport::from_make_conf(&config.make_conf);
         let report = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -724,6 +727,21 @@ mod tests {
             data_feat.binpkgs.packages[0].cpv.to_string(),
             "app-misc/remote-demo-1.0"
         );
+
+        // 2b. `FEATURES="getbinpkg"` + explicit `--getbinpkg=n` (H5): must NOT refresh.
+        let req_no_g = ResolveRequest {
+            no_getbinpkg: true,
+            ..ResolveRequest::default()
+        };
+        let (data_feat_no_g, _) = load_solver_data_for_request(
+            mk_cfg("feat-no-g", true),
+            &req_no_g,
+            Verbosity::Quiet,
+            ColorChoice::Never,
+        )
+        .unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(data_feat_no_g.binpkgs.is_empty());
 
         // 3. With `-g` (`request.getbinpkg == true`): refreshes into `<eroot>/var/cache/edb/binhost/...` and loads it!
         let req_g = ResolveRequest {

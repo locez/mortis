@@ -669,6 +669,7 @@ fn build_resume_resolve_request(
     let mut req = args.request.clone();
     req.update = false;
     req.deep = false;
+    req.deep_limit = None;
     req.newuse = false;
     req.changed_use = false;
     req.changed_deps = false;
@@ -713,7 +714,8 @@ fn build_resume_resolve_request(
     // Enable binpkg selection when `Binary` entries exist (unless CLI
     // explicitly negated `--usepkg=n` / `--getbinpkg=n`).
     let cli_no_usepkg = args.explicit.usepkg && !args.request.usepkg;
-    let cli_no_getbinpkg = args.explicit.getbinpkg && !args.request.getbinpkg;
+    let cli_no_getbinpkg =
+        args.request.no_getbinpkg || (args.explicit.getbinpkg && !args.request.getbinpkg);
     if has_binary && !cli_no_usepkg {
         req.usepkg = true;
         if has_remote_binary && !cli_no_getbinpkg {
