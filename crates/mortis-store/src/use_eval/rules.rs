@@ -10,6 +10,8 @@ use mortis_pms::{
 };
 
 use super::PkgMeta;
+use super::compile::parse_rule_pattern;
+use super::updates::RuleUpdates;
 use crate::StoreError;
 use crate::cache::RepoPkg;
 use crate::config::{INCREMENTALS, PortageConfig};
@@ -454,6 +456,7 @@ pub(super) struct UseRuleLayer {
 }
 
 impl UseRuleLayer {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn extend_from(
         &mut self,
         global: &[String],
@@ -461,11 +464,13 @@ impl UseRuleLayer {
         stable_global: &[String],
         stable_pkg: &[(String, Vec<String>)],
         opts: PatternOptions,
+        eapi: Option<&str>,
+        updates: Option<&RuleUpdates<'_>>,
     ) {
         self.global.extend(global.iter().cloned());
-        insert_pair_rules_with_options(&mut self.pkg, pkg, opts);
+        insert_pair_rules_with_options(&mut self.pkg, pkg, opts, eapi, updates);
         self.stable_global.extend(stable_global.iter().cloned());
-        insert_pair_rules_with_options(&mut self.stable_pkg, stable_pkg, opts);
+        insert_pair_rules_with_options(&mut self.stable_pkg, stable_pkg, opts, eapi, updates);
     }
 
     pub(super) fn apply(&self, pkg: &PkgMeta<'_>, stable: bool, out: &mut BTreeSet<String>) {
@@ -507,6 +512,19 @@ pub(super) struct RepoUseTables {
     pub(super) use_stable: Vec<String>,
     pub(super) package_use: RuleTable<Vec<String>>,
     pub(super) package_use_stable: RuleTable<Vec<String>>,
+    /// Precomputed effective pre-env `FEATURES` when this repo's
+    /// `[direct_masters..., repo]` `profiles/make.defaults` sets `FEATURES`
+    /// (`None` when untouched — zero runtime cost on the common path).
+    pub(super) pre_env_features: Option<BTreeSet<String>>,
+    /// Precomputed lowest-precedence `ALLOW_TEST` fallback from this repo's
+    /// `[direct_masters..., repo]` `profiles/make.defaults`.
+    pub(super) allow_test: Option<Vec<String>>,
+    /// Precomputed effective `USE_EXPAND` when this repo's `make.defaults`
+    /// chain sets `USE_EXPAND` (`None` on the common path).
+    pub(super) use_expand: Option<Vec<String>>,
+    /// Precomputed effective `USE_EXPAND_UNPREFIXED` when this repo's
+    /// `make.defaults` chain sets `USE_EXPAND_UNPREFIXED`.
+    pub(super) use_expand_unprefixed: Option<Vec<String>>,
 }
 
 pub(super) fn calc_profile_iuse_effective(config: &PortageConfig) -> BTreeSet<String> {
@@ -539,9 +557,11 @@ pub(super) fn insert_pair_rules_with_options(
     table: &mut RuleTable<Vec<String>>,
     rules: &[(String, Vec<String>)],
     opts: PatternOptions,
+    eapi: Option<&str>,
+    updates: Option<&RuleUpdates<'_>>,
 ) {
     for (raw, vals) in rules {
-        if let Ok(pat) = PackagePattern::parse_with_options(raw, opts) {
+        if let Some(pat) = parse_rule_pattern(raw, opts, eapi, updates) {
             table.push(pat, vals.clone());
         }
     }

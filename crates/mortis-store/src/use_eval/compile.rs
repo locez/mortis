@@ -2,17 +2,103 @@
 //! [`super::UseEvaluator`], enforcing per-file Portage atom syntax, USE flag
 //! validation, mask stacking, keyword atom merging, and license overwrite rules.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
-use mortis_pms::{PackagePattern, PatternOptions, valid_use_flag};
+use mortis_pms::{PackagePattern, PatternOptions, SlotDep, valid_use_flag};
 
 use crate::config::{PortageConfig, ProfileNode, RepoProfileRules};
 
 use super::ProfileDefaults;
 use super::rules::{
-    RepoUseTables, RuleTable, UseModifiers, append_repo_if_missing, expand_colon_syntax,
-    insert_atom_rules_with_options, insert_pair_rules_with_options, stack_atom_lists,
+    RepoUseTables, RuleTable, UseModifiers, append_repo_if_missing, apply_simple_incremental,
+    expand_colon_syntax, insert_atom_rules_with_options, insert_pair_rules_with_options,
+    stack_atom_lists,
 };
+use super::updates::RuleUpdates;
+
+/// Validates a parsed profile atom against Portage's `verify_eapi=True` rules
+/// (`portage/dep/__init__.py:1857-1895, 2120-2214`, `portage/eapi.py:247-325`).
+///
+/// When `eapi` is `None`, empty, or unrecognized, returns `true` (matching
+/// Portage `_get_eapi_attrs(None)` / user-config `extended_syntax`).
+/// Otherwise enforces per-EAPI atom capabilities:
+/// - EAPI 0: rejects `:slot` (including sub-slots / slot operators) and `[use]`
+/// - EAPI 1: allows plain `:slot`; rejects sub-slots / slot operators and `[use]`
+/// - EAPI 2–3: allows plain `:slot` and `[use]`; rejects `(+)`/`(-)` defaults
+///   and sub-slots / slot operators
+/// - EAPI 4: allows plain `:slot`, `[use]`, and `(+)`/`(-)`; rejects sub-slots
+///   and slot operators (`:=`, `:*`, `:slot=`, `:slot/sub`)
+/// - EAPI 5+: allows all of the above (`::repo` and `-BUILD_ID` remain gated
+///   independently by [`PatternOptions`]).
+pub(crate) fn pattern_valid_for_profile_eapi(pat: &PackagePattern, eapi: Option<&str>) -> bool {
+    let Some(raw) = eapi.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let head = raw.split('-').next().unwrap_or(raw);
+    let Ok(ver) = head.parse::<u32>() else {
+        return true;
+    };
+    if ver >= 5 {
+        return true;
+    }
+    match pat {
+        PackagePattern::Exact(atom) => {
+            if let Some(slot) = &atom.slot
+                && !slot_valid_for_eapi_lt5(slot, ver)
+            {
+                return false;
+            }
+            if !atom.use_deps.is_empty() {
+                if ver < 2 {
+                    return false;
+                }
+                if ver < 4 && atom.use_deps.iter().any(|u| u.default.is_some()) {
+                    return false;
+                }
+            }
+            true
+        }
+        PackagePattern::Wildcard { slot, .. } => slot
+            .as_ref()
+            .is_none_or(|s| slot_valid_for_eapi_lt5(s, ver)),
+    }
+}
+
+fn slot_valid_for_eapi_lt5(slot: &SlotDep, eapi_ver: u32) -> bool {
+    if eapi_ver < 1 {
+        return false;
+    }
+    slot.subslot().is_none() && !slot.is_slot_operator_equal() && !matches!(slot, SlotDep::Star)
+}
+
+/// Parses one package rule atom enforcing `opts`, optional profile `eapi`
+/// validation (`verify_eapi=True`), and optional in-memory `profiles/updates`
+/// rewriting (`move` / `slotmove`).
+pub(super) fn parse_rule_pattern(
+    raw: &str,
+    opts: PatternOptions,
+    eapi: Option<&str>,
+    updates: Option<&RuleUpdates<'_>>,
+) -> Option<PackagePattern> {
+    let pat = PackagePattern::parse_with_options(raw, opts).ok()?;
+    if !pattern_valid_for_profile_eapi(&pat, eapi) {
+        return None;
+    }
+    Some(match updates {
+        Some(u) => u.rewrite_pattern(pat),
+        None => pat,
+    })
+}
+
+fn node_verify_eapi(node: &ProfileNode) -> Option<&str> {
+    (!node.user_config && !node.eapi.is_empty()).then_some(node.eapi.as_str())
+}
+
+fn repo_verify_eapi(_rr: &RepoProfileRules) -> Option<&str> {
+    // Wave 2 hook: once `RepoProfileRules.eapi` is added by `w-etc-config`,
+    // return `(!rr.eapi.is_empty()).then_some(rr.eapi.as_str())`.
+    None
+}
 
 pub(super) fn repo_format_flags(config: &PortageConfig, rr: &RepoProfileRules) -> (bool, bool) {
     let repo_cfg = config.repo(&rr.repo);
@@ -40,15 +126,36 @@ pub(super) fn profile_format_flags(config: &PortageConfig, node: &ProfileNode) -
 }
 
 /// Filters `package.mask` / `package.unmask` lines against `opts` (after
-/// stripping at most one leading `-`), rejecting `-*` and disallowed atoms.
-fn filter_mask_lines(lines: &[String], opts: PatternOptions) -> Vec<String> {
+/// stripping at most one leading `-`), enforcing optional profile `eapi`
+/// validation and applying optional in-memory `profiles/updates` rewrites.
+fn filter_mask_lines(
+    lines: &[String],
+    opts: PatternOptions,
+    eapi: Option<&str>,
+    updates: Option<&RuleUpdates<'_>>,
+) -> Vec<String> {
     lines
         .iter()
-        .filter(|raw| {
-            let atom_part = raw.strip_prefix('-').unwrap_or(raw.as_str());
-            PackagePattern::parse_with_options(atom_part, opts).is_ok()
+        .filter_map(|raw| {
+            let (neg, atom_part) = match raw.strip_prefix('-') {
+                Some(rest) => (true, rest),
+                None => (false, raw.as_str()),
+            };
+            let pat = PackagePattern::parse_with_options(atom_part, opts).ok()?;
+            if !pattern_valid_for_profile_eapi(&pat, eapi) {
+                return None;
+            }
+            if let Some(u) = updates
+                && let Some(rewritten) = u.try_rewrite_pattern(&pat)
+            {
+                return Some(if neg {
+                    format!("-{rewritten}")
+                } else {
+                    rewritten.to_string()
+                });
+            }
+            Some(raw.clone())
         })
-        .cloned()
         .collect()
 }
 
@@ -86,16 +193,19 @@ fn filter_strict_pair_rules(
 
 /// Parses and merges `(atom, tokens)` lines by unique parsed [`PackagePattern`]
 /// key in first-seen order (matching Portage `grabdict_package`:
-/// `atoms.setdefault(k, []).extend(v)`).
+/// `atoms.setdefault(k, []).extend(v)`), applying optional profile `eapi`
+/// validation and in-memory `profiles/updates` rewriting before deduplication.
 pub(super) fn insert_merged_pair_rules(
     table: &mut RuleTable<Vec<String>>,
     rules: &[(String, Vec<String>)],
     opts: PatternOptions,
+    eapi: Option<&str>,
+    updates: Option<&RuleUpdates<'_>>,
 ) {
     let mut order: Vec<(PackagePattern, Vec<String>)> = Vec::new();
     let mut index: HashMap<PackagePattern, usize> = HashMap::new();
     for (raw, vals) in rules {
-        let Ok(pat) = PackagePattern::parse_with_options(raw, opts) else {
+        let Some(pat) = parse_rule_pattern(raw, opts, eapi, updates) else {
             continue;
         };
         if let Some(&idx) = index.get(&pat) {
@@ -116,6 +226,8 @@ pub(super) fn insert_merged_pair_rules(
 pub(super) fn compile_repo_and_mask_tables(
     config: &PortageConfig,
     repo_masters: &HashMap<String, Vec<String>>,
+    base_pre_env_features: &BTreeSet<String>,
+    updates: &RuleUpdates<'_>,
 ) -> (
     HashMap<String, RepoUseTables>,
     RuleTable<String>,
@@ -127,6 +239,7 @@ pub(super) fn compile_repo_and_mask_tables(
 
     for rr in &config.repo_rules {
         let (allow_repo, allow_build_id) = repo_format_flags(config, rr);
+        let repo_eapi = repo_verify_eapi(rr);
         let use_opts = PatternOptions {
             allow_wildcard: false,
             allow_repo,
@@ -149,6 +262,8 @@ pub(super) fn compile_repo_and_mask_tables(
             &rr.use_stable_mask,
             &rr.package_use_stable_mask,
             use_opts,
+            repo_eapi,
+            None,
         );
         rt.mods.force.extend_from(
             &rr.use_force,
@@ -156,6 +271,8 @@ pub(super) fn compile_repo_and_mask_tables(
             &rr.use_stable_force,
             &rr.package_use_stable_force,
             use_opts,
+            repo_eapi,
+            None,
         );
         rt.make_defaults = rr.make_defaults.clone();
         rt.use_stable = filter_strict_use_tokens(&rr.use_stable, false);
@@ -163,19 +280,23 @@ pub(super) fn compile_repo_and_mask_tables(
             &mut rt.package_use,
             &filter_strict_pair_rules(&rr.package_use, false),
             use_opts,
+            repo_eapi,
+            None,
         );
         insert_pair_rules_with_options(
             &mut rt.package_use_stable,
             &filter_strict_pair_rules(&rr.package_use_stable, false),
             use_opts,
+            repo_eapi,
+            None,
         );
         raw_repo_masks.insert(
             rr.repo.as_str(),
-            filter_mask_lines(&rr.package_mask, mask_opts),
+            filter_mask_lines(&rr.package_mask, mask_opts, repo_eapi, None),
         );
         raw_repo_unmasks.insert(
             rr.repo.as_str(),
-            filter_mask_lines(&rr.package_unmask, mask_opts),
+            filter_mask_lines(&rr.package_unmask, mask_opts, repo_eapi, None),
         );
         repo_tables.insert(rr.repo.clone(), rt);
     }
@@ -188,7 +309,7 @@ pub(super) fn compile_repo_and_mask_tables(
     }
     let mut repo_pkgmasklines: Vec<String> = Vec::new();
     let mut repo_pkgunmasklines: Vec<String> = Vec::new();
-    for repo_name in repo_names {
+    for &repo_name in &repo_names {
         let repo_lines = raw_repo_masks
             .get(repo_name)
             .map(Vec::as_slice)
@@ -231,6 +352,17 @@ pub(super) fn compile_repo_and_mask_tables(
         }
     }
 
+    // Precompute `<repo>/profiles/make.defaults` non-USE variables (`FEATURES`,
+    // `ALLOW_TEST`, `USE_EXPAND`, `USE_EXPAND_UNPREFIXED`) per repo chain once
+    // at construction time (zero runtime cost when absent).
+    precompute_repo_non_use_vars(
+        config,
+        &repo_names,
+        repo_masters,
+        base_pre_env_features,
+        &mut repo_tables,
+    );
+
     let profile_masks: Vec<Vec<String>> = config
         .profiles
         .iter()
@@ -243,7 +375,13 @@ pub(super) fn compile_repo_and_mask_tables(
                 allow_build_id,
                 allow_versioned_wildcard: false,
             };
-            filter_mask_lines(&node.package_mask, opts)
+            let node_updates = updates.is_user_profile_node(node).then_some(updates);
+            filter_mask_lines(
+                &node.package_mask,
+                opts,
+                node_verify_eapi(node),
+                node_updates,
+            )
         })
         .collect();
     let profile_unmasks: Vec<Vec<String>> = config
@@ -258,7 +396,13 @@ pub(super) fn compile_repo_and_mask_tables(
                 allow_build_id,
                 allow_versioned_wildcard: false,
             };
-            filter_mask_lines(&node.package_unmask, opts)
+            let node_updates = updates.is_user_profile_node(node).then_some(updates);
+            filter_mask_lines(
+                &node.package_unmask,
+                opts,
+                node_verify_eapi(node),
+                node_updates,
+            )
         })
         .collect();
     let profile_mask_slices: Vec<&[String]> = profile_masks.iter().map(Vec::as_slice).collect();
@@ -267,8 +411,18 @@ pub(super) fn compile_repo_and_mask_tables(
     let profile_pkgunmasklines = stack_atom_lists(&profile_unmask_slices, false, false);
 
     let user_mask_opts = PatternOptions::user_config();
-    let user_masks = filter_mask_lines(&config.user_package_mask, user_mask_opts);
-    let user_unmasks = filter_mask_lines(&config.user_package_unmask, user_mask_opts);
+    let user_masks = filter_mask_lines(
+        &config.user_package_mask,
+        user_mask_opts,
+        None,
+        Some(updates),
+    );
+    let user_unmasks = filter_mask_lines(
+        &config.user_package_unmask,
+        user_mask_opts,
+        None,
+        Some(updates),
+    );
 
     let final_masks = stack_atom_lists(
         &[&repo_pkgmasklines, &profile_pkgmasklines, &user_masks],
@@ -287,6 +441,141 @@ pub(super) fn compile_repo_and_mask_tables(
     (repo_tables, effective_masks, effective_unmasks)
 }
 
+fn precompute_repo_non_use_vars(
+    config: &PortageConfig,
+    repo_names: &[&str],
+    repo_masters: &HashMap<String, Vec<String>>,
+    base_pre_env_features: &BTreeSet<String>,
+    repo_tables: &mut HashMap<String, RepoUseTables>,
+) {
+    let any_non_use = repo_tables.values().any(|rt| {
+        rt.make_defaults.contains_key("FEATURES")
+            || rt.make_defaults.contains_key("ALLOW_TEST")
+            || rt.make_defaults.contains_key("USE_EXPAND")
+            || rt.make_defaults.contains_key("USE_EXPAND_UNPREFIXED")
+    });
+    if !any_non_use {
+        return;
+    }
+
+    let has_layer_features = config.make_globals.contains_key("FEATURES")
+        || config.make_conf.contains_key("FEATURES")
+        || config
+            .profiles
+            .iter()
+            .any(|p| p.make_defaults.contains_key("FEATURES"));
+
+    for &repo_name in repo_names {
+        let mut chain_names: Vec<&str> = Vec::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        if let Some(masters) = repo_masters.get(repo_name) {
+            for m in masters {
+                if seen.insert(m.as_str()) {
+                    chain_names.push(m.as_str());
+                }
+            }
+        }
+        if seen.insert(repo_name) {
+            chain_names.push(repo_name);
+        }
+
+        let mut repo_features_toks: Vec<&str> = Vec::new();
+        let mut repo_allow_test: Option<Vec<String>> = None;
+        let mut repo_use_expand_toks: Vec<&str> = Vec::new();
+        let mut repo_unprefixed_toks: Vec<&str> = Vec::new();
+        for name in &chain_names {
+            let Some(rt) = repo_tables.get(*name) else {
+                continue;
+            };
+            if let Some(f) = rt.make_defaults.get("FEATURES") {
+                repo_features_toks.extend(f.split_whitespace());
+            }
+            if let Some(at) = rt.make_defaults.get("ALLOW_TEST") {
+                repo_allow_test = Some(at.split_whitespace().map(str::to_owned).collect());
+            }
+            if let Some(ue) = rt.make_defaults.get("USE_EXPAND") {
+                repo_use_expand_toks.extend(ue.split_whitespace());
+            }
+            if let Some(ueu) = rt.make_defaults.get("USE_EXPAND_UNPREFIXED") {
+                repo_unprefixed_toks.extend(ueu.split_whitespace());
+            }
+        }
+
+        if repo_features_toks.is_empty()
+            && repo_allow_test.is_none()
+            && repo_use_expand_toks.is_empty()
+            && repo_unprefixed_toks.is_empty()
+        {
+            continue;
+        }
+
+        let pre_env_features = (!repo_features_toks.is_empty()).then(|| {
+            // Portage `configlist` order: `[repo, globals, defaults, conf]`.
+            let mut set = BTreeSet::new();
+            apply_simple_incremental(&mut set, repo_features_toks.iter().copied());
+            if has_layer_features {
+                if let Some(v) = config.make_globals.get("FEATURES") {
+                    apply_simple_incremental(&mut set, v.split_whitespace());
+                }
+                for p in &config.profiles {
+                    if let Some(v) = p.make_defaults.get("FEATURES") {
+                        apply_simple_incremental(&mut set, v.split_whitespace());
+                    }
+                }
+                if let Some(v) = config.make_conf.get("FEATURES") {
+                    apply_simple_incremental(&mut set, v.split_whitespace());
+                }
+            } else {
+                set.extend(base_pre_env_features.iter().cloned());
+            }
+            set
+        });
+
+        let use_expand = (!repo_use_expand_toks.is_empty())
+            .then(|| stack_repo_incremental(config, "USE_EXPAND", &repo_use_expand_toks));
+        let use_expand_unprefixed = (!repo_unprefixed_toks.is_empty()).then(|| {
+            stack_repo_incremental(config, "USE_EXPAND_UNPREFIXED", &repo_unprefixed_toks)
+        });
+
+        let entry = repo_tables.entry(repo_name.to_owned()).or_default();
+        entry.pre_env_features = pre_env_features;
+        entry.allow_test = repo_allow_test;
+        entry.use_expand = use_expand;
+        entry.use_expand_unprefixed = use_expand_unprefixed;
+    }
+}
+
+fn stack_repo_incremental(config: &PortageConfig, key: &str, repo_toks: &[&str]) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    apply_simple_incremental(&mut set, repo_toks.iter().copied());
+    let has_layers = config.make_globals.contains_key(key)
+        || config.make_conf.contains_key(key)
+        || config.env_overrides.contains_key(key)
+        || config
+            .profiles
+            .iter()
+            .any(|p| p.make_defaults.contains_key(key));
+    if has_layers {
+        if let Some(v) = config.make_globals.get(key) {
+            apply_simple_incremental(&mut set, v.split_whitespace());
+        }
+        for p in &config.profiles {
+            if let Some(v) = p.make_defaults.get(key) {
+                apply_simple_incremental(&mut set, v.split_whitespace());
+            }
+        }
+        if let Some(v) = config.make_conf.get(key) {
+            apply_simple_incremental(&mut set, v.split_whitespace());
+        }
+        if let Some(v) = config.env_overrides.get(key) {
+            apply_simple_incremental(&mut set, v.split_whitespace());
+        }
+    } else if let Some(v) = config.var(key) {
+        apply_simple_incremental(&mut set, v.split_whitespace());
+    }
+    set.into_iter().collect()
+}
+
 pub(super) struct CompiledProfiles {
     pub(super) profile_mods: Vec<UseModifiers>,
     pub(super) profile_defaults: Vec<ProfileDefaults>,
@@ -302,6 +591,7 @@ pub(super) fn compile_profile_tables(
     config: &PortageConfig,
     use_expand: &[String],
     use_expand_unprefixed: &[String],
+    updates: &RuleUpdates<'_>,
 ) -> CompiledProfiles {
     let mut profile_mods = Vec::with_capacity(config.profiles.len());
     let mut profile_defaults = Vec::with_capacity(config.profiles.len());
@@ -311,6 +601,8 @@ pub(super) fn compile_profile_tables(
 
     for node in &config.profiles {
         let (allow_repo, allow_build_id) = profile_format_flags(config, node);
+        let node_eapi = node_verify_eapi(node);
+        let node_updates = updates.is_user_profile_node(node).then_some(updates);
         let use_opts = PatternOptions {
             allow_wildcard: node.user_config,
             allow_repo,
@@ -342,6 +634,8 @@ pub(super) fn compile_profile_tables(
             &node.use_stable_mask,
             &node.package_use_stable_mask,
             use_opts,
+            node_eapi,
+            node_updates,
         );
         mods.force.extend_from(
             &node.use_force,
@@ -349,6 +643,8 @@ pub(super) fn compile_profile_tables(
             &node.use_stable_force,
             &node.package_use_stable_force,
             use_opts,
+            node_eapi,
+            node_updates,
         );
         profile_mods.push(mods);
 
@@ -386,22 +682,38 @@ pub(super) fn compile_profile_tables(
             &mut pd.package_use,
             &filter_strict_pair_rules(&node.package_use, node.user_config),
             use_opts,
+            node_eapi,
+            node_updates,
         );
         insert_pair_rules_with_options(
             &mut pd.package_use_stable,
             &filter_strict_pair_rules(&node.package_use_stable, node.user_config),
             use_opts,
+            node_eapi,
+            node_updates,
         );
         profile_defaults.push(pd);
 
         if !node.package_keywords.is_empty() {
             let mut tbl = RuleTable::default();
-            insert_merged_pair_rules(&mut tbl, &node.package_keywords, kw_ebuild_opts);
+            insert_merged_pair_rules(
+                &mut tbl,
+                &node.package_keywords,
+                kw_ebuild_opts,
+                node_eapi,
+                node_updates,
+            );
             profile_ebuild_keywords.push(tbl);
         }
         if !node.package_accept_keywords.is_empty() {
             let mut tbl = RuleTable::default();
-            insert_merged_pair_rules(&mut tbl, &node.package_accept_keywords, kw_accept_opts);
+            insert_merged_pair_rules(
+                &mut tbl,
+                &node.package_accept_keywords,
+                kw_accept_opts,
+                node_eapi,
+                node_updates,
+            );
             profile_package_keywords.push(tbl);
         }
     }
@@ -421,6 +733,7 @@ pub(super) fn compile_profile_tables(
 /// overwrite earlier sources on the exact same parsed atom (including `*/*`).
 pub(super) fn compile_package_licenses(
     config: &PortageConfig,
+    updates: &RuleUpdates<'_>,
 ) -> (RuleTable<Vec<String>>, Vec<String>) {
     let lic_opts = PatternOptions {
         allow_wildcard: true,
@@ -433,7 +746,8 @@ pub(super) fn compile_package_licenses(
     let mut index: HashMap<PackagePattern, usize> = HashMap::new();
     let mut star_global: Option<Vec<String>> = None;
 
-    let mut apply_source = |rules: &[(String, Vec<String>)]| {
+    let mut apply_source = |rules: &[(String, Vec<String>)],
+                            src_updates: Option<&RuleUpdates<'_>>| {
         let mut src_order: Vec<(PackagePattern, Vec<String>)> = Vec::new();
         let mut src_index: HashMap<PackagePattern, usize> = HashMap::new();
         let mut src_star: Option<Vec<String>> = None;
@@ -444,7 +758,7 @@ pub(super) fn compile_package_licenses(
                     .extend(vals.iter().cloned());
                 continue;
             }
-            let Ok(pat) = PackagePattern::parse_with_options(raw, lic_opts) else {
+            let Some(pat) = parse_rule_pattern(raw, lic_opts, None, src_updates) else {
                 continue;
             };
             if let Some(&idx) = src_index.get(&pat) {
@@ -471,11 +785,11 @@ pub(super) fn compile_package_licenses(
 
     for node in &config.profiles {
         if !node.package_license.is_empty() {
-            apply_source(&node.package_license);
+            apply_source(&node.package_license, None);
         }
     }
     if !config.user_package_license.is_empty() {
-        apply_source(&config.user_package_license);
+        apply_source(&config.user_package_license, Some(updates));
     }
 
     let mut table = RuleTable::default();
