@@ -173,6 +173,7 @@ pub(crate) fn evaluate_vdb_visibilities(
                 restrict: &p.restrict,
                 properties: &p.properties,
                 license: &p.license,
+                build_id: p.build_id,
             };
             let enabled = &enabled_uses[idx];
             let hard_visible = eapi_is_supported(&p.eapi)

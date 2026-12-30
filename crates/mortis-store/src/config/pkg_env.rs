@@ -3,15 +3,17 @@
 //! `PORTAGE_FETCH_RESUME_MIN_SIZE` parsing.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 
-use mortis_pms::{Cpv, PackagePattern, Slot};
+use mortis_pms::{Cpv, PackagePattern, PatternOptions, Slot};
 
 use crate::digest::ChecksumFilter;
-use crate::use_eval::rules::{RuleTable, apply_simple_incremental};
+use crate::use_eval::rules::{RuleTable, apply_simple_incremental, expand_colon_syntax};
 
 use super::parse::is_env_blacklisted;
 use super::profile::{merge_effective_vars, prune_incremental_preserve_neg, stack_incremental};
-use super::{INCREMENTALS, PortageConfig};
+use super::shell::parse_shell_str_with_dir;
+use super::{INCREMENTALS, PortageConfig, ProfileNode};
 
 /// Portage variables disallowed in per-package `package.env` files
 /// (`portage/package/ebuild/_config/special_env_vars.py` `global_only_vars`).
@@ -83,14 +85,166 @@ pub fn parse_fetch_resume_min_size(raw: &str) -> Option<u64> {
     }
 }
 
-/// Pops exact `*/*` entries from `user_package_env` and merges their resolved
-/// env-file variables into `make_conf` (`conf` layer; incremental append for
-/// [`INCREMENTALS`], replacement otherwise), matching Portage `config.py:884-908`.
+fn append_conf_tokens(make_conf: &mut BTreeMap<String, String>, key: &str, tokens: &[String]) {
+    if tokens.is_empty() {
+        return;
+    }
+    let joined = tokens.join(" ");
+    make_conf
+        .entry(key.to_owned())
+        .and_modify(|cur| {
+            if !cur.is_empty() {
+                cur.push(' ');
+            }
+            cur.push_str(&joined);
+        })
+        .or_insert(joined);
+}
+
+/// Promotes exact `*/*` entries from `package.{use,license,properties,accept_restrict}`
+/// into `make_conf` (`conf` layer) BEFORE `*/*` `package.env` promotion, matching
+/// Portage `config.py:831-893` and `LicenseManager.py:31-46,55-67`.
+pub(super) fn promote_global_package_rules(
+    profiles: &mut [ProfileNode],
+    user_package_use: &mut Vec<(String, Vec<String>)>,
+    user_package_license: &mut Vec<(String, Vec<String>)>,
+    user_package_properties: &mut Vec<(String, Vec<String>)>,
+    user_package_accept_restrict: &mut Vec<(String, Vec<String>)>,
+    make_conf: &mut BTreeMap<String, String>,
+) {
+    let mut global_use = Vec::new();
+    user_package_use.retain(|(atom, vals)| {
+        if atom.trim() == "*/*" {
+            global_use.extend(expand_colon_syntax(vals));
+            false
+        } else {
+            true
+        }
+    });
+    append_conf_tokens(make_conf, "USE", &global_use);
+
+    // Per `LicenseManager.py:31-46`: each later source (later profile, then
+    // `/etc/portage/package.license`) overwrites prior sources on exact `*/*`.
+    let mut global_license: Option<Vec<String>> = None;
+    for node in profiles {
+        let mut node_star: Option<Vec<String>> = None;
+        node.package_license.retain(|(atom, vals)| {
+            if atom.trim() == "*/*" {
+                node_star
+                    .get_or_insert_with(Vec::new)
+                    .extend(vals.iter().cloned());
+                false
+            } else {
+                true
+            }
+        });
+        if node_star.is_some() {
+            global_license = node_star;
+        }
+    }
+    let mut user_star_lic: Option<Vec<String>> = None;
+    user_package_license.retain(|(atom, vals)| {
+        if atom.trim() == "*/*" {
+            user_star_lic
+                .get_or_insert_with(Vec::new)
+                .extend(vals.iter().cloned());
+            false
+        } else {
+            true
+        }
+    });
+    if user_star_lic.is_some() {
+        global_license = user_star_lic;
+    }
+    if let Some(tokens) = global_license {
+        append_conf_tokens(make_conf, "ACCEPT_LICENSE", &tokens);
+    }
+
+    let mut global_props = Vec::new();
+    user_package_properties.retain(|(atom, vals)| {
+        if atom.trim() == "*/*" {
+            global_props.extend(vals.iter().cloned());
+            false
+        } else {
+            true
+        }
+    });
+    append_conf_tokens(make_conf, "ACCEPT_PROPERTIES", &global_props);
+
+    let mut global_restrict = Vec::new();
+    user_package_accept_restrict.retain(|(atom, vals)| {
+        if atom.trim() == "*/*" {
+            global_restrict.extend(vals.iter().cloned());
+            false
+        } else {
+            true
+        }
+    });
+    append_conf_tokens(make_conf, "ACCEPT_RESTRICT", &global_restrict);
+}
+
+/// Evaluates a sequence of `/etc/portage/env/*` files sequentially sharing one
+/// mutable `expand_map` copy (Portage `config.py:2287-2324`), falling back to
+/// pre-parsed `env_files` for synthetic test configs.
+pub(crate) fn eval_env_file_sequence(
+    names: &[&str],
+    env_files: &BTreeMap<String, BTreeMap<String, String>>,
+    env_file_sources: &BTreeMap<String, (PathBuf, String)>,
+    env_expand_map: &BTreeMap<String, String>,
+    profile_only_vars: &BTreeSet<String>,
+) -> Vec<BTreeMap<String, String>> {
+    if names.is_empty() {
+        return Vec::new();
+    }
+    if names.len() == 1 && !env_file_sources.contains_key(names[0]) {
+        return env_files.get(names[0]).cloned().into_iter().collect();
+    }
+    if !names.iter().any(|n| env_file_sources.contains_key(*n)) {
+        return names
+            .iter()
+            .filter_map(|n| env_files.get(*n).cloned())
+            .collect();
+    }
+    let mut expand_map = env_expand_map.clone();
+    let mut total_bytes = 0usize;
+    let mut out = Vec::with_capacity(names.len());
+    for &name in names {
+        if let Some((path, text)) = env_file_sources.get(name) {
+            if let Ok(mut vars) =
+                parse_shell_str_with_dir(text, path, &expand_map, &mut total_bytes)
+            {
+                for (k, v) in &vars {
+                    expand_map.insert(k.clone(), v.clone());
+                }
+                vars.retain(|k, _| {
+                    !profile_only_vars.contains(k)
+                        && !is_env_blacklisted(k)
+                        && !is_global_only_var(k)
+                });
+                out.push(vars);
+            }
+        } else if let Some(map) = env_files.get(name) {
+            for (k, v) in map {
+                expand_map.insert(k.clone(), v.clone());
+            }
+            out.push(map.clone());
+        }
+    }
+    out
+}
+
+/// Pops exact `*/*` entries from `user_package_env`, evaluates matched env files
+/// sequentially sharing `expand_map`, and merges their variables into `make_conf`
+/// (`conf` layer; incremental append for [`INCREMENTALS`], replacement otherwise)
+/// while updating `env_expand_map` (Portage `config.py:895-918`).
 ///
 /// Returns `true` if at least one `*/*` entry was promoted.
 pub(super) fn promote_global_package_env(
     user_package_env: &mut Vec<(String, Vec<String>)>,
     env_files: &BTreeMap<String, BTreeMap<String, String>>,
+    env_file_sources: &BTreeMap<String, (PathBuf, String)>,
+    env_expand_map: &mut BTreeMap<String, String>,
+    profile_only_vars: &BTreeSet<String>,
     make_conf: &mut BTreeMap<String, String>,
 ) -> bool {
     let mut global_files = Vec::new();
@@ -105,30 +259,98 @@ pub(super) fn promote_global_package_env(
     if global_files.is_empty() {
         return false;
     }
-    for env_name in &global_files {
-        let Some(map) = env_files.get(env_name) else {
-            continue;
-        };
+    let name_refs: Vec<&str> = global_files.iter().map(String::as_str).collect();
+    let maps = eval_env_file_sequence(
+        &name_refs,
+        env_files,
+        env_file_sources,
+        env_expand_map,
+        profile_only_vars,
+    );
+    let mut global_wildcard_conf: BTreeMap<String, String> = BTreeMap::new();
+    for map in maps {
         for (k, v) in map {
-            if is_global_only_var(k) || is_env_blacklisted(k) {
+            if is_global_only_var(&k) || is_env_blacklisted(&k) {
                 continue;
             }
             if INCREMENTALS.contains(&k.as_str()) {
-                make_conf
-                    .entry(k.clone())
+                global_wildcard_conf
+                    .entry(k)
                     .and_modify(|cur| {
                         if !cur.is_empty() {
                             cur.push(' ');
                         }
-                        cur.push_str(v);
+                        cur.push_str(&v);
                     })
-                    .or_insert_with(|| v.clone());
+                    .or_insert(v);
             } else {
-                make_conf.insert(k.clone(), v.clone());
+                global_wildcard_conf.insert(k, v);
             }
         }
     }
+    for (k, v) in global_wildcard_conf {
+        if INCREMENTALS.contains(&k.as_str()) {
+            make_conf
+                .entry(k.clone())
+                .and_modify(|cur| {
+                    if !cur.is_empty() {
+                        cur.push(' ');
+                    }
+                    cur.push_str(&v);
+                })
+                .or_insert_with(|| v.clone());
+        } else {
+            make_conf.insert(k.clone(), v.clone());
+        }
+        env_expand_map.insert(k, v);
+    }
     true
+}
+
+fn matched_pkg_env_names<'a>(
+    config: &'a PortageConfig,
+    cpv: &Cpv,
+    slot: Option<&Slot>,
+    repo: Option<&str>,
+) -> Vec<&'a str> {
+    if config.user_package_env.is_empty() {
+        return Vec::new();
+    }
+    let mut table = RuleTable::default();
+    let opts = PatternOptions::user_config();
+    for (raw, files) in &config.user_package_env {
+        if let Ok(pat) = PackagePattern::parse_with_options(raw, opts) {
+            table.push(pat, files.as_slice());
+        }
+    }
+    let mut out = Vec::new();
+    for files in table.matches_cpv(cpv, slot, repo) {
+        for name in *files {
+            out.push(name.as_str());
+        }
+    }
+    out
+}
+
+/// Evaluates matching `/etc/portage/env/*` files sequentially per package
+/// sharing a mutable `expand_map` copy (Portage `config.py:2287-2324`).
+pub(crate) fn eval_matched_pkg_env(
+    config: &PortageConfig,
+    cpv: &Cpv,
+    slot: Option<&Slot>,
+    repo: Option<&str>,
+) -> Vec<BTreeMap<String, String>> {
+    let names = matched_pkg_env_names(config, cpv, slot, repo);
+    if names.is_empty() {
+        return Vec::new();
+    }
+    eval_env_file_sequence(
+        &names,
+        &config.env_files,
+        &config.env_file_sources,
+        &config.env_expand_map,
+        &config.profile_only_vars,
+    )
 }
 
 /// Returns matching `/etc/portage/env/*` maps for `(cpv, slot, repo)` ordered
@@ -140,24 +362,10 @@ pub(crate) fn matched_pkg_env_maps<'a>(
     slot: Option<&Slot>,
     repo: Option<&str>,
 ) -> Vec<&'a BTreeMap<String, String>> {
-    if config.user_package_env.is_empty() {
-        return Vec::new();
-    }
-    let mut table = RuleTable::default();
-    for (raw, files) in &config.user_package_env {
-        if let Ok(pat) = raw.parse::<PackagePattern>() {
-            table.push(pat, files.as_slice());
-        }
-    }
-    let mut out = Vec::new();
-    for files in table.matches_cpv(cpv, slot, repo) {
-        for name in *files {
-            if let Some(map) = config.env_files.get(name) {
-                out.push(map);
-            }
-        }
-    }
-    out
+    matched_pkg_env_names(config, cpv, slot, repo)
+        .into_iter()
+        .filter_map(|name| config.env_files.get(name))
+        .collect()
 }
 
 impl PortageConfig {
@@ -230,7 +438,7 @@ impl PortageConfig {
         slot: Option<&Slot>,
         repo: Option<&str>,
     ) -> BTreeMap<String, String> {
-        let matched = matched_pkg_env_maps(self, cpv, slot, repo);
+        let matched = eval_matched_pkg_env(self, cpv, slot, repo);
         if matched.is_empty() {
             return self.vars.clone();
         }
@@ -245,11 +453,9 @@ impl PortageConfig {
 
         let filtered_pkg: Vec<BTreeMap<String, String>> = matched
             .into_iter()
-            .map(|m| {
-                m.iter()
-                    .filter(|(k, _)| !is_global_only_var(k) && !is_env_blacklisted(k))
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect()
+            .map(|mut m| {
+                m.retain(|k, _| !is_global_only_var(k) && !is_env_blacklisted(k));
+                m
             })
             .collect();
 
@@ -286,7 +492,7 @@ impl PortageConfig {
             vars.insert(key.to_owned(), value);
         }
         for key in INCREMENTALS {
-            if key == "USE" || key == "ACCEPT_LICENSE" {
+            if key == "USE" {
                 continue;
             }
             let mut tokens: Vec<String> = Vec::new();
@@ -311,7 +517,7 @@ impl PortageConfig {
         slot: Option<&Slot>,
         repo: Option<&str>,
     ) -> BTreeSet<String> {
-        let matched = matched_pkg_env_maps(self, cpv, slot, repo);
+        let matched = eval_matched_pkg_env(self, cpv, slot, repo);
         let has_layer_features = self.make_globals.contains_key("FEATURES")
             || self.make_conf.contains_key("FEATURES")
             || self
@@ -422,6 +628,15 @@ impl PortageConfig {
         if is_global_only_var(key) {
             return self.vars.get(key).cloned();
         }
+        let matched_envs = cpv_str
+            .parse::<Cpv>()
+            .ok()
+            .map(|cpv| {
+                let slot = slot_str.parse::<Slot>().ok();
+                eval_matched_pkg_env(self, &cpv, slot.as_ref(), repo)
+            })
+            .unwrap_or_default();
+
         if key == "CONFIG_PROTECT_MASK" {
             let mut items = Vec::new();
             let mut saw_any = false;
@@ -450,7 +665,7 @@ impl PortageConfig {
                 saw_any = true;
                 apply_incremental_paths(&mut items, raw);
             }
-            for env_map in self.matching_package_env_maps(cpv_str, slot_str, repo) {
+            for env_map in &matched_envs {
                 if let Some(raw) = env_map.get(key) {
                     saw_any = true;
                     apply_incremental_paths(&mut items, raw);
@@ -463,16 +678,16 @@ impl PortageConfig {
             return saw_any.then(|| items.join(" "));
         }
 
-        let mut val = self.pre_env_var(key);
-        for env_map in self.matching_package_env_maps(cpv_str, slot_str, repo) {
+        let mut val: Option<String> = self.pre_env_var(key).map(str::to_owned);
+        for env_map in &matched_envs {
             if let Some(v) = env_map.get(key) {
-                val = Some(v.as_str());
+                val = Some(v.clone());
             }
         }
         if let Some(v) = self.env_overrides.get(key) {
-            val = Some(v.as_str());
+            val = Some(v.clone());
         }
-        val.map(str::to_owned)
+        val
     }
 
     /// Configured Portage unprivileged username (`PORTAGE_USERNAME`, default `"portage"`).

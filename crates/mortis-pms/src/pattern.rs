@@ -6,9 +6,60 @@
 use std::fmt;
 use std::str::FromStr;
 
-use crate::atom::{matches_slot_opt, matches_ver_op, split_slot_and_repo};
+use crate::atom::{matches_slot_opt, matches_ver_op, parse_dep_atom, split_slot_and_repo};
 use crate::cpv::{split_pf, valid_category, valid_package_name};
 use crate::{Cpn, Cpv, DepAtom, ParseError, Slot, SlotDep, VerOp, Version};
+
+/// Syntax gates controlling which Portage atom extensions
+/// [`PackagePattern::parse_with_options`] accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PatternOptions {
+    /// Permit category/package wildcards (`*/*`, `dev-python/*`, `=cat/pkg-*sub*`).
+    pub allow_wildcard: bool,
+    /// Permit `::repo` repository constraints.
+    pub allow_repo: bool,
+    /// Permit `[use]` dependency constraints.
+    pub allow_use: bool,
+    /// Permit multi-instance binpkg build IDs (`=cat/pkg-ver-BUILD_ID`).
+    pub allow_build_id: bool,
+    /// Permit versioned category/package wildcards (`>=cat/*-1.0`, `=cat/*-1.0*`, `~cat/*-1.0`),
+    /// gated strictly to CLI `--exclude` filters (rejected in Portage `package.*` rules).
+    pub allow_versioned_wildcard: bool,
+}
+
+impl PatternOptions {
+    /// User `/etc/portage/package.{mask,unmask,properties,accept_restrict,env}`:
+    /// wildcards, `::repo`, `[use]`, and build IDs allowed; versioned wildcards rejected.
+    pub const fn user_config() -> Self {
+        Self {
+            allow_wildcard: true,
+            allow_repo: true,
+            allow_use: true,
+            allow_build_id: true,
+            allow_versioned_wildcard: false,
+        }
+    }
+
+    /// User `/etc/portage/package.{use,keywords,accept_keywords}`: same as
+    /// [`Self::user_config`] with `allow_use: false`.
+    pub const fn user_config_no_use() -> Self {
+        Self {
+            allow_use: false,
+            ..Self::user_config()
+        }
+    }
+
+    /// CLI `--exclude` / `--usepkg-*` filter syntax (used by [`FromStr`]).
+    pub const fn cli_filter() -> Self {
+        Self {
+            allow_wildcard: true,
+            allow_repo: true,
+            allow_use: true,
+            allow_build_id: false,
+            allow_versioned_wildcard: true,
+        }
+    }
+}
 
 /// Package matcher for `/etc/portage/package.*` files supporting both strict
 /// [`DepAtom`]s and Portage extended wildcard atoms.
@@ -82,8 +133,19 @@ impl PackagePattern {
 
     /// Returns `true` if a package with `(cpv, slot, repo)` matches this pattern.
     pub fn matches_pkg(&self, cpv: &Cpv, slot: Option<&Slot>, repo: Option<&str>) -> bool {
+        self.matches_pkg_with_build_id(cpv, slot, repo, None)
+    }
+
+    /// Returns `true` if a package with `(cpv, slot, repo, build_id)` matches this pattern.
+    pub fn matches_pkg_with_build_id(
+        &self,
+        cpv: &Cpv,
+        slot: Option<&Slot>,
+        repo: Option<&str>,
+        build_id: Option<u64>,
+    ) -> bool {
         match self {
-            Self::Exact(atom) => atom.matches_pkg(cpv, slot, repo),
+            Self::Exact(atom) => atom.matches_pkg_with_build_id(cpv, slot, repo, build_id),
             Self::Wildcard {
                 category,
                 package,
@@ -116,6 +178,102 @@ impl PackagePattern {
                 matches_slot_opt(want_slot.as_ref(), slot)
             }
         }
+    }
+
+    /// Parses a package pattern enforcing Portage per-file syntax gates (`opts`).
+    pub fn parse_with_options(s: &str, opts: PatternOptions) -> Result<Self, ParseError> {
+        let err = |reason| ParseError::new(s, reason);
+        if s.starts_with('!') {
+            return Err(err("blocker atom not allowed in package pattern"));
+        }
+        if let Ok(atom) = parse_dep_atom(s, opts.allow_build_id) {
+            if !opts.allow_repo && atom.repo.is_some() {
+                return Err(err("repository atom not allowed here"));
+            }
+            if !opts.allow_use && !atom.use_deps.is_empty() {
+                return Err(err("USE dependency not allowed here"));
+            }
+            return Ok(Self::Exact(atom));
+        }
+        if !opts.allow_wildcard {
+            return Err(err("wildcard atom not allowed here"));
+        }
+        if s.contains('[') || s.contains(']') {
+            return Err(err("invalid package pattern"));
+        }
+
+        let (op_opt, rest) = strip_ver_op(s);
+        let (core, slot, repo) = split_slot_and_repo(rest, s)?;
+        if !opts.allow_repo && repo.is_some() {
+            return Err(err("repository atom not allowed here"));
+        }
+        let (cat, tail) = core.split_once('/').ok_or(err("missing category"))?;
+        if !valid_wildcard_cat(cat) {
+            return Err(err("invalid wildcard category"));
+        }
+
+        if let Some(op) = op_opt {
+            // 1. Versioned category/package wildcards (`>=kde-plasma/*-6.0`,
+            //    `=dev-qt/*-6.8*`, `=dev-qt/qt-*-6.8*`, `~kde-frameworks/*-6.5.0`)
+            //    are gated strictly to CLI `--exclude` (`allow_versioned_wildcard`).
+            if opts.allow_versioned_wildcard {
+                let (eff_op, pf) = if op == VerOp::Eq
+                    && let Some(stripped) = tail.strip_suffix('*')
+                {
+                    (VerOp::EqGlob, stripped)
+                } else {
+                    (op, tail)
+                };
+                if let Some((pkg, ver_str)) = split_pf(pf)
+                    && (cat.contains('*') || pkg.contains('*'))
+                    && valid_wildcard_pkg(pkg)
+                    && let Ok(ver) = ver_str.parse::<Version>()
+                {
+                    if eff_op == VerOp::Tilde && ver.revision().is_some() {
+                        return Err(err("tilde operator forbids a revision"));
+                    }
+                    return Ok(Self::Wildcard {
+                        category: cat.to_owned(),
+                        package: pkg.to_owned(),
+                        version_substring: Some(encode_ver_op(eff_op, &ver)),
+                        slot,
+                        repo,
+                    });
+                }
+            }
+
+            // 2. Portage `=cat/pkg-*needle*` version substring pattern.
+            if op == VerOp::Eq
+                && let Some(before_end_star) = tail.strip_suffix('*')
+                && let Some((pkg, inner)) = before_end_star.rsplit_once("-*")
+                && valid_version_substring(inner)
+                && valid_wildcard_pkg(pkg)
+            {
+                return Ok(Self::Wildcard {
+                    category: cat.to_owned(),
+                    package: pkg.to_owned(),
+                    version_substring: Some(inner.to_owned()),
+                    slot,
+                    repo,
+                });
+            }
+
+            return Err(err("invalid wildcard version pattern"));
+        }
+
+        if !cat.contains('*') && !tail.contains('*') {
+            return Err(err("invalid package atom"));
+        }
+        if !valid_wildcard_pkg(tail) {
+            return Err(err("invalid wildcard package"));
+        }
+        Ok(Self::Wildcard {
+            category: cat.to_owned(),
+            package: tail.to_owned(),
+            version_substring: None,
+            slot,
+            repo,
+        })
     }
 }
 
@@ -214,84 +372,7 @@ impl FromStr for PackagePattern {
     type Err = ParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let err = |reason| ParseError::new(s, reason);
-        if s.starts_with('!') {
-            return Err(err("blocker atom not allowed in package pattern"));
-        }
-        if let Ok(atom) = s.parse::<DepAtom>() {
-            return Ok(Self::Exact(atom));
-        }
-        if s.contains('[') || s.contains(']') {
-            return Err(err("invalid package pattern"));
-        }
-
-        let (op_opt, rest) = strip_ver_op(s);
-        let (core, slot, repo) = split_slot_and_repo(rest, s)?;
-        let (cat, tail) = core.split_once('/').ok_or(err("missing category"))?;
-        if !valid_wildcard_cat(cat) {
-            return Err(err("invalid wildcard category"));
-        }
-
-        if let Some(op) = op_opt {
-            // 1. Try versioned category/package wildcard first (`>=kde-plasma/*-6.0`,
-            //    `=dev-qt/*-6.8*`, `=dev-qt/qt-*-6.8*`, `~kde-frameworks/*-6.5.0`) so
-            //    a `-*` inside the package glob is not misread as `=cat/pkg-*needle*`.
-            let (eff_op, pf) = if op == VerOp::Eq
-                && let Some(stripped) = tail.strip_suffix('*')
-            {
-                (VerOp::EqGlob, stripped)
-            } else {
-                (op, tail)
-            };
-            if let Some((pkg, ver_str)) = split_pf(pf)
-                && (cat.contains('*') || pkg.contains('*'))
-                && valid_wildcard_pkg(pkg)
-                && let Ok(ver) = ver_str.parse::<Version>()
-            {
-                if eff_op == VerOp::Tilde && ver.revision().is_some() {
-                    return Err(err("tilde operator forbids a revision"));
-                }
-                return Ok(Self::Wildcard {
-                    category: cat.to_owned(),
-                    package: pkg.to_owned(),
-                    version_substring: Some(encode_ver_op(eff_op, &ver)),
-                    slot,
-                    repo,
-                });
-            }
-
-            // 2. Fall back to `=cat/pkg-*needle*` version substring pattern.
-            if op == VerOp::Eq
-                && let Some(before_end_star) = tail.strip_suffix('*')
-                && let Some((pkg, inner)) = before_end_star.rsplit_once("-*")
-                && valid_version_substring(inner)
-                && valid_wildcard_pkg(pkg)
-            {
-                return Ok(Self::Wildcard {
-                    category: cat.to_owned(),
-                    package: pkg.to_owned(),
-                    version_substring: Some(inner.to_owned()),
-                    slot,
-                    repo,
-                });
-            }
-
-            return Err(err("invalid wildcard version pattern"));
-        }
-
-        if !cat.contains('*') && !tail.contains('*') {
-            return Err(err("invalid package atom"));
-        }
-        if !valid_wildcard_pkg(tail) {
-            return Err(err("invalid wildcard package"));
-        }
-        Ok(Self::Wildcard {
-            category: cat.to_owned(),
-            package: tail.to_owned(),
-            version_substring: None,
-            slot,
-            repo,
-        })
+        Self::parse_with_options(s, PatternOptions::cli_filter())
     }
 }
 
@@ -445,5 +526,105 @@ mod tests {
         assert!(!glob_match("*a*b*", "xxbyyazz"));
         assert!(glob_match("dev-*", "dev-libs"));
         assert!(!glob_match("dev-*", "sys-libs"));
+    }
+
+    #[test]
+    fn r2_mask2_pat1_atom1_parse_with_options_gates() {
+        let cpv: Cpv = "app-misc/foo-1.0".parse().unwrap();
+        let cpv_rev: Cpv = "app-misc/foo-1.0-r1".parse().unwrap();
+        let slot: Slot = "0".parse().unwrap();
+
+        // MASK-2: `=cat/pkg-ver-BUILD_ID` accepted when `allow_build_id = true`,
+        // rejected by strict `DepAtom::from_str` / `validate_eapi`, and rejects leading zeros.
+        let bid = PackagePattern::parse_with_options(
+            "=app-misc/foo-1.0-2",
+            PatternOptions::user_config(),
+        )
+        .unwrap();
+        assert_eq!(bid.to_string(), "=app-misc/foo-1.0-2");
+        assert!(bid.matches_pkg_with_build_id(&cpv, Some(&slot), Some("gentoo"), Some(2)));
+        assert!(!bid.matches_pkg_with_build_id(&cpv, Some(&slot), Some("gentoo"), Some(1)));
+        assert!(!bid.matches_pkg_with_build_id(&cpv, Some(&slot), Some("gentoo"), None));
+        assert!(!bid.matches_pkg(&cpv, Some(&slot), Some("gentoo")));
+
+        let bid_rev = PackagePattern::parse_with_options(
+            "=app-misc/foo-1.0-r1-0:0::gentoo",
+            PatternOptions::user_config(),
+        )
+        .unwrap();
+        assert_eq!(bid_rev.to_string(), "=app-misc/foo-1.0-r1-0:0::gentoo");
+        assert!(bid_rev.matches_pkg_with_build_id(&cpv_rev, Some(&slot), Some("gentoo"), Some(0)));
+        assert!(!bid_rev.matches_pkg_with_build_id(&cpv_rev, Some(&slot), Some("gentoo"), Some(1)));
+        if let PackagePattern::Exact(atom) = &bid {
+            assert_eq!(atom.build_id, Some(2));
+            assert!(atom.validate_eapi("8").is_err());
+        } else {
+            panic!("expected Exact atom");
+        }
+        for bad_bid in [
+            "=app-misc/foo-1.0-02",
+            "=app-misc/foo-1.0-00",
+            ">=app-misc/foo-1.0-2",
+            "~app-misc/foo-1.0-2",
+            "=app-misc/foo-1.0-2*",
+        ] {
+            assert!(
+                PackagePattern::parse_with_options(bad_bid, PatternOptions::user_config()).is_err(),
+                "must reject {bad_bid:?}"
+            );
+        }
+        assert!("=app-misc/foo-1.0-2".parse::<DepAtom>().is_err());
+
+        // PAT-1: versioned wildcards rejected in `package.*` (`user_config`),
+        // accepted in CLI `--exclude` (`cli_filter` / `FromStr`); `=cat/pkg-*sub*` stays allowed.
+        for ver_wild in [
+            ">=kde-plasma/*-6.0",
+            "=dev-qt/*-6.8*",
+            "~kde-frameworks/*-6.5.0",
+            "=dev-qt/qt-*-6.8*",
+        ] {
+            assert!(
+                PackagePattern::parse_with_options(ver_wild, PatternOptions::user_config())
+                    .is_err(),
+                "user_config must reject versioned wildcard {ver_wild:?}"
+            );
+            assert!(
+                ver_wild.parse::<PackagePattern>().is_ok(),
+                "cli_filter FromStr must still accept {ver_wild:?}"
+            );
+        }
+        assert!(
+            PackagePattern::parse_with_options(
+                "=dev-lang/python-*3.13*",
+                PatternOptions::user_config()
+            )
+            .is_ok()
+        );
+
+        // ATOM-1: `[use]` rejected when `allow_use = false`, accepted when `allow_use = true`.
+        assert!(
+            PackagePattern::parse_with_options(
+                "app-misc/foo[ssl]",
+                PatternOptions::user_config_no_use()
+            )
+            .is_err()
+        );
+        assert!(
+            PackagePattern::parse_with_options("app-misc/foo[ssl]", PatternOptions::user_config())
+                .is_ok()
+        );
+
+        // PROF-1: `allow_wildcard = false` / `allow_repo = false` gating.
+        let strict = PatternOptions {
+            allow_wildcard: false,
+            allow_repo: false,
+            allow_use: false,
+            allow_build_id: false,
+            allow_versioned_wildcard: false,
+        };
+        assert!(PackagePattern::parse_with_options("app-misc/foo", strict).is_ok());
+        assert!(PackagePattern::parse_with_options("app-misc/*", strict).is_err());
+        assert!(PackagePattern::parse_with_options("app-misc/foo::gentoo", strict).is_err());
+        assert!(PackagePattern::parse_with_options("=app-misc/foo-1.0-2", strict).is_err());
     }
 }

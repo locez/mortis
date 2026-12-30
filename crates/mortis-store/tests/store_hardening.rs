@@ -38,6 +38,7 @@ fn make_pkg<'a>(
         restrict: "",
         properties: "",
         license,
+        build_id: None,
     }
 }
 
@@ -219,17 +220,25 @@ fn use_eval_conf_pkg_env_use_expand_order_and_stacking() {
         )],
         ..Default::default()
     };
-    let iuse = "video_cards_nouveau video_cards_amdgpu video_cards_intel video_cards_radeon \
-        python_targets_python3_13 python_targets_python3_14 foo bar";
-    let conf_flags = eval_flags(&conf_cfg, "dev-libs/demo-1.0", iuse);
+    // Test explicit `IUSE` wildcard expansion (`abi_x86_* -abi_x86_32` disables
+    // `abi_x86_32`) AND Portage `config.py:2250-2263` implicit fallback when
+    // zero explicit `abi_x86_*` flags exist.
+    let iuse_explicit = "video_cards_nouveau video_cards_amdgpu video_cards_intel video_cards_radeon \
+        python_targets_python3_13 python_targets_python3_14 abi_x86_32 abi_x86_64 abi_x86_x32 foo bar";
+    let conf_flags = eval_flags(&conf_cfg, "dev-libs/demo-1.0", iuse_explicit);
     assert!(conf_flags.contains("video_cards_amdgpu"));
     assert!(!conf_flags.contains("video_cards_nouveau"));
     assert!(conf_flags.contains("python_targets_python3_13"));
     assert!(!conf_flags.contains("python_targets_python3_14"));
-    // Implicit IUSE_EFFECTIVE wildcard expanded in order without re-enabling `-abi_x86_32`.
     assert!(conf_flags.contains("abi_x86_64"));
     assert!(conf_flags.contains("abi_x86_x32"));
     assert!(!conf_flags.contains("abi_x86_32"));
+    let iuse = "video_cards_nouveau video_cards_amdgpu video_cards_intel video_cards_radeon \
+        python_targets_python3_13 python_targets_python3_14 foo bar";
+    let implicit_flags = eval_flags(&conf_cfg, "dev-libs/demo-1.0", iuse);
+    assert!(implicit_flags.contains("abi_x86_32"));
+    assert!(implicit_flags.contains("abi_x86_64"));
+    assert!(implicit_flags.contains("abi_x86_x32"));
 
     // Invalid `-`/`+` tokens in non-incremental `make.conf` USE_EXPAND are ignored after wipe;
     // empty `VIDEO_CARDS=""` wipes prior values cleanly.
@@ -339,6 +348,8 @@ fn visibility_exact_mask_negation_repo_scoped_direct_masters_license_and_keyword
         ..Default::default()
     };
     p0.make_defaults.insert("ARCH".into(), "amd64".into());
+    p0.make_defaults
+        .insert("ACCEPT_KEYWORDS".into(), "amd64".into());
     p0.package_mask.push(">=dev-libs/foo-2.0".into());
     p0.package_mask.push("=dev-libs/foo-2.1".into());
 

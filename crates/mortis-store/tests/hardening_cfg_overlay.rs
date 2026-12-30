@@ -124,6 +124,7 @@ fn eval_meta<'a>(
         restrict: "",
         properties: "",
         license,
+        build_id: None,
     }
 }
 

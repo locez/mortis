@@ -210,21 +210,9 @@ pub(crate) fn pkg_test_allowed(
         slot: slot_str.to_owned(),
         subslot: None,
     });
-    // Sync effective `env > pkg > conf` FEATURES and ALLOW_TEST into a
-    // lightweight config view so `UseEvaluator::eval_use` uses exact Portage
-    // precedence while preserving any `package.env` `USE` overrides.
-    let mut eff_cfg = config.clone();
-    eff_cfg.features = config.resolve_pkg_features(cpv_str, slot_str, repo);
-    if let Some(allow_test) = config.resolve_pkg_var("ALLOW_TEST", cpv_str, slot_str, repo) {
-        eff_cfg.vars.insert("ALLOW_TEST".to_owned(), allow_test);
-    } else {
-        eff_cfg.vars.remove("ALLOW_TEST");
-    }
-    for env_map in eff_cfg.env_files.values_mut() {
-        env_map.remove("FEATURES");
-        env_map.remove("ALLOW_TEST");
-    }
-    let eval = UseEvaluator::new(&eff_cfg);
+    // `UseEvaluator::new(config)` natively evaluates `package.env` `FEATURES`
+    // and `ALLOW_TEST` in Portage `env > pkg > conf` precedence.
+    let eval = UseEvaluator::new(config);
     let meta = PkgMeta {
         cpv: &cpv,
         slot: &slot,
@@ -235,6 +223,7 @@ pub(crate) fn pkg_test_allowed(
         restrict,
         properties,
         license: "",
+        build_id: None,
     };
     let eff = eval.eval_use(&meta);
     if has_iuse_test && !eff.enabled.contains("test") {
@@ -727,5 +716,113 @@ pub(crate) fn backfill_build_id_from_pkgdir(build_info: &Path, pkgdir: &Path, cp
                 return;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use mortis_pms::{parse_iuse, parse_keywords};
+    use mortis_store::config::PortageConfig;
+
+    use super::pkg_test_allowed;
+
+    #[test]
+    fn r2_env3_pkg_test_allowed_honors_package_env_features_and_allow_test_when_precomputed_none() {
+        let kws = parse_keywords("amd64").unwrap();
+        let iuse = parse_iuse("test").unwrap();
+
+        // 1. `make.globals` sets `FEATURES="sandbox"` (no test); `package.env`
+        //    adds `FEATURES="test"`. With `precomputed_use = None`, `pkg_test_allowed`
+        //    must honor `package.env` `FEATURES="test"` and return `true`.
+        let mut cfg_on = PortageConfig::default();
+        cfg_on
+            .make_globals
+            .insert("FEATURES".into(), "sandbox".into());
+        cfg_on
+            .user_package_env
+            .push(("app-misc/demo".into(), vec!["test-on.conf".into()]));
+        cfg_on.env_files.insert(
+            "test-on.conf".into(),
+            BTreeMap::from([("FEATURES".into(), "test".into())]),
+        );
+        assert!(
+            pkg_test_allowed(
+                &cfg_on,
+                "app-misc/demo-1.0",
+                "0",
+                Some("gentoo"),
+                "8",
+                &kws,
+                &iuse,
+                "",
+                "",
+                None,
+            ),
+            "package.env FEATURES=\"test\" must enable src_test when precomputed_use is None"
+        );
+
+        // 2. `make.globals` sets `FEATURES="sandbox test"`; `package.env`
+        //    disables `-test` -> must return `false`.
+        let mut cfg_off = PortageConfig::default();
+        cfg_off
+            .make_globals
+            .insert("FEATURES".into(), "sandbox test".into());
+        cfg_off
+            .user_package_env
+            .push(("app-misc/demo".into(), vec!["test-off.conf".into()]));
+        cfg_off.env_files.insert(
+            "test-off.conf".into(),
+            BTreeMap::from([("FEATURES".into(), "-test".into())]),
+        );
+        assert!(
+            !pkg_test_allowed(
+                &cfg_off,
+                "app-misc/demo-1.0",
+                "0",
+                Some("gentoo"),
+                "8",
+                &kws,
+                &iuse,
+                "",
+                "",
+                None,
+            ),
+            "package.env FEATURES=\"-test\" must disable src_test when precomputed_use is None"
+        );
+
+        // 3. `RESTRICT="test"` + `PROPERTIES="test_network"`, `make.conf` sets
+        //    `ALLOW_TEST="none"`, `package.env` overrides `ALLOW_TEST="network"`
+        //    with `FEATURES="test"` -> must return `true`.
+        let mut cfg_allow = PortageConfig::default();
+        cfg_allow
+            .make_globals
+            .insert("FEATURES".into(), "sandbox test".into());
+        cfg_allow
+            .make_conf
+            .insert("ALLOW_TEST".into(), "none".into());
+        cfg_allow
+            .user_package_env
+            .push(("app-misc/demo".into(), vec!["allow-net.conf".into()]));
+        cfg_allow.env_files.insert(
+            "allow-net.conf".into(),
+            BTreeMap::from([("ALLOW_TEST".into(), "network".into())]),
+        );
+        assert!(
+            pkg_test_allowed(
+                &cfg_allow,
+                "app-misc/demo-1.0",
+                "0",
+                Some("gentoo"),
+                "8",
+                &kws,
+                &iuse,
+                "test",
+                "test_network",
+                None,
+            ),
+            "package.env ALLOW_TEST=\"network\" must exempt RESTRICT=test when precomputed_use is None"
+        );
     }
 }

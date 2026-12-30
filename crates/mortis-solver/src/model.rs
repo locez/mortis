@@ -479,17 +479,15 @@ pub(crate) enum ExclusionTag {
 }
 
 impl ExclusionTag {
-    /// Returns `true` if `missing` explicitly masks/forbids `host_arch`
-    /// (`-<arch>` in `KEYWORDS`), which Portage never auto-unmasks with `**`.
+    /// Per Portage `KeywordsManager.getKeywords` (`KeywordsManager.py:128-135`),
+    /// incremental keyword stacking removes `-<arch>` tokens before keyword
+    /// matching, reducing `KEYWORDS="-amd64"` to `[]` (`missing = ["**"]`,
+    /// which autounmask proposes as `**`). Retained for call-site compatibility.
     pub(crate) fn is_explicitly_broken_for_arch(
-        missing: &[String],
-        host_arch: Option<&str>,
+        _missing: &[String],
+        _host_arch: Option<&str>,
     ) -> bool {
-        let Some(arch) = host_arch.filter(|a| !a.is_empty()) else {
-            return false;
-        };
-        let neg = format!("-{arch}");
-        missing.iter().any(|k| k == &neg)
+        false
     }
 
     /// Selects the single host-`ARCH`-relevant keyword token to suggest for a

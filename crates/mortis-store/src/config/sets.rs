@@ -35,13 +35,15 @@ pub(super) fn load_sets(
     let mut system = Vec::new();
     let mut profile = Vec::new();
     for node in profiles {
-        let repo_has_profile_set = node
-            .repo
-            .as_deref()
-            .and_then(|name| repos.iter().find(|r| r.name == name))
-            .is_some_and(|r| r.profile_formats.iter().any(|f| f == "profile-set"));
-        let allow_profile_set =
-            node.eapi.parse::<u32>().is_ok_and(|n| n >= 7) || repo_has_profile_set;
+        // Per Portage `_sets/ProfilePackageSet.py:40` & `LocationsManager.py:182`:
+        // `@profile` is gated strictly on `"profile-set"` in `profile_formats`
+        // (`/etc/portage/profile` always carries `"profile-set"`).
+        let allow_profile_set = node.profile_formats.iter().any(|f| f == "profile-set")
+            || node
+                .repo
+                .as_deref()
+                .and_then(|name| repos.iter().find(|r| r.name == name))
+                .is_some_and(|r| r.profile_formats.iter().any(|f| f == "profile-set"));
         for line in &node.packages {
             if let Some(atom) = line.strip_prefix("-*") {
                 system.retain(|x| x != atom);

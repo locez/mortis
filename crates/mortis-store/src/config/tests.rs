@@ -75,7 +75,7 @@ fn loads_cascading_cross_repo_profiles_sets_and_user_rules() {
     tmp.write("repos/gentoo/metadata/layout.conf", "masters =\n");
     tmp.write(
         "repos/overlay/metadata/layout.conf",
-        "masters = gentoo\nprofile_eapi_when_unspecified = 8\n",
+        "masters = gentoo\nprofile-formats = portage-2 profile-default-eapi profile-set\nprofile_eapi_when_unspecified = 8\n",
     );
     tmp.write("repos/gentoo/profiles/license_groups", "FREE GPL-2 MIT\n");
     tmp.write(
@@ -212,16 +212,20 @@ fn verify_signature_tristate_and_make_conf_use_isolation() {
         "[DEFAULT]\nverify-signature = true\n[signed]\nsync-uri = https://s.example\n[unsigned]\nsync-uri = https://u.example\nverify-signature = false\n",
     );
 
-    let cfg = PortageConfig::load(&LoadOptions {
-        config_root: tmp.0.clone(),
-        root: tmp.0.clone(),
-        repo_overrides: Vec::new(),
-        env_overrides: BTreeMap::new(),
-    })
-    .unwrap();
-
-    // make.conf USE must NOT inherit `-* bar` from profile defaults_scope.
-    assert_eq!(cfg.make_conf["USE"].trim(), "foo");
+    let load = || {
+        PortageConfig::load(&LoadOptions {
+            config_root: tmp.0.clone(),
+            root: tmp.0.clone(),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let cfg = load();
+    // Per Portage `config.py:678-715`, leaf profile `USE` stays in `expand_map`
+    // for `make.conf`, while `/etc/portage/profile` pops `USE` before itself.
+    assert_eq!(cfg.make_conf["USE"].trim(), "-* bar foo");
+    fs::create_dir_all(tmp.0.join("etc/portage/profile")).unwrap();
+    assert_eq!(load().make_conf["USE"].trim(), "foo");
 
     let by_uri: BTreeMap<&str, Option<bool>> = cfg
         .binrepos
@@ -750,13 +754,18 @@ fn profile_set_eapi5_diamond_inheritance_user_parent_make_defaults_dir_and_sets(
     )
     .unwrap();
 
-    // `/etc/portage/profile/parent` must be honored via `visit_profile`.
+    // `/etc/portage/profile/parent` is NEVER recursed (`LocationsManager.py:169-190`),
+    // while `/etc/portage/profile` always carries `profile-set`.
     tmp.write("repos/gentoo/profiles/user-parent/eapi", "8\n");
     tmp.write(
         "repos/gentoo/profiles/user-parent/packages",
         "app-misc/from-user-parent\n",
     );
     tmp.write("etc/portage/profile/parent", "gentoo:user-parent\n");
+    tmp.write(
+        "etc/portage/profile/packages",
+        "app-misc/from-user-profile\n",
+    );
 
     // `profiles/updates` loaded automatically into `cfg.updates`.
     tmp.write(
@@ -781,32 +790,23 @@ fn profile_set_eapi5_diamond_inheritance_user_parent_make_defaults_dir_and_sets(
     })
     .unwrap();
 
-    // Diamond parent `shared` must appear twice in DFS order:
-    // [shared, left, shared, right, leaf, user-parent, /etc/portage/profile].
-    let names: Vec<String> = cfg
+    // Diamond parent `shared` appears twice in DFS order; `/etc/portage/profile/parent` is ignored.
+    let names: Vec<_> = cfg
         .profiles
         .iter()
         .map(|p| p.path.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
     assert_eq!(
         names,
-        vec![
-            "shared",
-            "left",
-            "shared",
-            "right",
-            "leaf",
-            "user-parent",
-            "profile"
-        ]
+        ["shared", "left", "shared", "right", "leaf", "profile"]
     );
     // `make.defaults/` directory preserved `a` across `01-base` -> `02-extra`.
     assert_eq!(cfg.profiles[0].make_defaults["USE"], "a diamond_flag b");
 
-    // EAPI 5 profile populated `@profile` because repo has `profile-formats = profile-set`.
+    // EAPI 5 + `/etc/portage/profile` populate `@profile` via `profile-set` (ignoring `parent`).
     assert_eq!(
         cfg.sets.profile,
-        vec!["app-misc/eapi5-prof-pkg", "app-misc/from-user-parent"]
+        ["app-misc/eapi5-prof-pkg", "app-misc/from-user-profile"]
     );
     // `selected_packages` is strictly `/var/lib/portage/world`; `world_sets_atoms`
     // has recursively expanded custom sets with no `@...` strings leaking in.

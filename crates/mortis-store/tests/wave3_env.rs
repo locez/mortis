@@ -324,6 +324,7 @@ fn e2_01_package_env_vs_process_env_precedence_features_reset_and_global_only() 
         restrict: "test",
         properties: "",
         license: "",
+        build_id: None,
     };
     let eval_feats = eval.pkg_features(&meta);
     assert_eq!(eval_feats, feats);
@@ -568,6 +569,7 @@ fn e2_09_package_env_global_wildcard_promoted_to_conf_layer() {
         restrict: "",
         properties: "",
         license: "",
+        build_id: None,
     };
     let eff = eval.eval_use(&meta);
     assert!(eff.enabled.contains("video_cards_intel"));

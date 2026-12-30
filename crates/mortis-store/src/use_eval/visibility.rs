@@ -76,8 +76,9 @@ impl UseEvaluator {
         }
     }
 
-    /// Effective ebuild `KEYWORDS` after stripping `-*` and stacking any
-    /// matching `<profile>/package.keywords` rules (Portage `KeywordsManager.getKeywords`).
+    /// Effective ebuild `KEYWORDS` after stripping `-*` and running incremental
+    /// stacking with any matching `<profile>/package.keywords` rules (Portage
+    /// `KeywordsManager.getKeywords`, `KeywordsManager.py:128-135`).
     fn effective_ebuild_keywords(&self, pkg: &PkgMeta<'_>) -> Vec<String> {
         let initial: Vec<String> = pkg
             .keywords
@@ -85,16 +86,13 @@ impl UseEvaluator {
             .map(ToString::to_string)
             .filter(|k| k != "-*")
             .collect();
-        if self.profile_ebuild_keywords.is_empty() {
-            return initial;
-        }
         let mut layers: Vec<&[String]> = vec![&initial];
         for tbl in &self.profile_ebuild_keywords {
             for rule in tbl.matches(pkg) {
                 layers.push(rule.as_slice());
             }
         }
-        stack_atom_lists(&layers, false)
+        stack_atom_lists(&layers, false, true)
     }
 
     fn raw_keyword_badge(&self, pkg: &PkgMeta<'_>) -> KeywordStatus {
@@ -405,29 +403,21 @@ impl UseEvaluator {
         pkg: &PkgMeta<'_>,
         extra_user_rule: Option<&[&str]>,
     ) -> BTreeSet<String> {
-        // Per Portage `KeywordsManager.py:101-106,194-200,249-260,341-357`:
+        // Per Portage `KeywordsManager.py:105-118,337-357` & `config.py:1317-1319`:
         // 1. Start with global `ACCEPT_KEYWORDS`.
         // 2. Apply `<profile>/package.accept_keywords` (per profile, ordered by
         //    atom specificity; bare atoms expand from global `ACCEPT_KEYWORDS`).
-        // 3. Apply `/etc/portage/package.{keywords,accept_keywords}` (bare atoms
-        //    expand from profile-defaults `ACCEPT_KEYWORDS`, falling back to
-        //    global `ACCEPT_KEYWORDS` / `~ARCH` when defaults omit it).
+        // 3. Apply `/etc/portage/package.{keywords,accept_keywords}` (merged per
+        //    unique atom key before checking emptiness; bare atoms expand strictly
+        //    from raw concatenated `configdict["defaults"]["ACCEPT_KEYWORDS"]`).
         // 4. Re-apply process-env `ACCEPT_KEYWORDS` last (`_getEgroups`) so
         //    `ACCEPT_KEYWORDS="-~amd64"` or `"-* amd64"` overrides per-package
         //    accept rules (Portage bug #139600).
         let expand_bare = |base: &[String]| -> Vec<String> {
-            let mut out: Vec<String> = base
-                .iter()
+            base.iter()
                 .filter(|k| !k.starts_with('~') && !k.starts_with('-') && !k.contains('*'))
                 .map(|k| format!("~{k}"))
-                .collect();
-            if out.is_empty()
-                && base.is_empty()
-                && let Some(arch) = self.arch.as_deref().filter(|a| !a.is_empty())
-            {
-                out.push(format!("~{arch}"));
-            }
-            out
+                .collect()
         };
 
         let mut all = self.global_accept_keywords.clone();
@@ -442,12 +432,7 @@ impl UseEvaluator {
             }
         }
 
-        let user_base = if self.defaults_accept_keywords.is_empty() {
-            &self.global_accept_keywords
-        } else {
-            &self.defaults_accept_keywords
-        };
-        let user_defaults = expand_bare(user_base);
+        let user_defaults = expand_bare(&self.defaults_accept_keywords);
         for kws in self.user_package_keywords.matches(pkg) {
             if kws.is_empty() {
                 all.extend(user_defaults.iter().cloned());
@@ -500,12 +485,13 @@ impl UseEvaluator {
         }
         if let Some(members) = self.license_groups.get(group) {
             for m in members {
+                // Per Portage `LicenseManager.py:100-109`: skip `-`-prefixed
+                // tokens inside `license_groups` definitions.
+                if m.starts_with('-') {
+                    continue;
+                }
                 if negated {
-                    let flipped = match m.strip_prefix('-') {
-                        Some(pos) => pos.to_owned(),
-                        None => format!("-{m}"),
-                    };
-                    self.expand_one_license(&flipped, seen, out);
+                    self.expand_one_license(&format!("-{m}"), seen, out);
                 } else {
                     self.expand_one_license(m, seen, out);
                 }

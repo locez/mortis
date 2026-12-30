@@ -5,6 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use mortis_pms::{PackagePattern, PatternOptions, valid_use_flag};
+
 use crate::StoreError;
 
 use super::parse::{ENV_BLACKLIST, grab_file, read_lossy, walk_config_files};
@@ -21,7 +23,7 @@ pub(super) fn load_profiles(
     opts: &LoadOptions,
     etc_portage: &Path,
     repos: &[RepoConfig],
-    base_expand_map: &BTreeMap<String, String>,
+    expand_map: &mut BTreeMap<String, String>,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<ProfileNode>, StoreError> {
     let primary = etc_portage.join("make.profile");
@@ -36,30 +38,27 @@ pub(super) fn load_profiles(
 
     let mut nodes = Vec::new();
     let mut in_stack = BTreeSet::new();
-    let mut expand_map = base_expand_map.clone();
     if let Some(dir) = start {
         visit_profile(
             &dir,
             repos,
             false,
             &mut in_stack,
-            &mut expand_map,
+            expand_map,
             &mut nodes,
             warnings,
         )?;
     }
 
+    // Per Portage `LocationsManager.py:169-190`: load `/etc/portage/profile`
+    // ONLY when `make.profile` loaded at least one profile, and NEVER recurse
+    // `/etc/portage/profile/parent`.
     let user_profile = etc_portage.join("profile");
-    if user_profile.is_dir() {
-        visit_profile(
-            &user_profile,
-            repos,
-            true,
-            &mut in_stack,
-            &mut expand_map,
-            &mut nodes,
-            warnings,
-        )?;
+    if !nodes.is_empty() && user_profile.is_dir() {
+        let canon = fs::canonicalize(&user_profile).unwrap_or(user_profile);
+        nodes.push(read_profile_node(
+            &canon, repos, true, expand_map, warnings,
+        )?);
     }
     Ok(nodes)
 }
@@ -238,41 +237,63 @@ fn read_profile_node(
         .flatten();
     let eapi_file = dir.join("eapi");
     let has_eapi_file = eapi_file.is_file();
-    let eapi = if has_eapi_file {
-        read_lossy(&eapi_file)?
+    // Per Portage `LocationsManager.py:178-188`: `/etc/portage/profile` leaves
+    // `eapi = None` when no explicit `eapi` file exists, and honors an explicit
+    // `eapi` file when present (controlling `use.stable*` and `extended_syntax`).
+    let (eapi, eapi_num) = if has_eapi_file {
+        let raw = read_lossy(&eapi_file)?
             .lines()
             .next()
             .unwrap_or("")
             .trim()
-            .to_owned()
+            .to_owned();
+        if !is_supported_profile_eapi(&raw) {
+            return Err(StoreError::Parse {
+                what: eapi_file.display().to_string(),
+                line: Some(1),
+                reason: format!("unsupported profile EAPI {raw:?}"),
+            });
+        }
+        let num = raw.parse::<u32>().ok();
+        (raw, num)
     } else if is_user_profile {
-        "8".to_owned()
+        (String::new(), None)
+    } else {
+        let raw = owning_repo
+            .and_then(|r| r.profile_eapi_when_unspecified.clone())
+            .unwrap_or_else(|| "0".to_owned());
+        if !is_supported_profile_eapi(&raw) {
+            return Err(StoreError::Parse {
+                what: dir.display().to_string(),
+                line: None,
+                reason: format!("unsupported profile EAPI {raw:?}"),
+            });
+        }
+        let num = raw.parse::<u32>().ok();
+        (raw, num)
+    };
+
+    // Per Portage `LocationsManager.py:182`, `/etc/portage/profile` always has
+    // `profile_formats = ("profile-bashrcs", "profile-set")` (never `profile-license`).
+    let profile_formats = if is_user_profile {
+        vec!["profile-bashrcs".to_owned(), "profile-set".to_owned()]
     } else {
         owning_repo
-            .and_then(|r| r.profile_eapi_when_unspecified.clone())
-            .unwrap_or_else(|| "0".to_owned())
+            .map(|r| r.profile_formats.clone())
+            .unwrap_or_default()
     };
-    if !is_supported_profile_eapi(&eapi) {
-        return Err(StoreError::Parse {
-            what: if has_eapi_file {
-                eapi_file.display().to_string()
-            } else {
-                dir.display().to_string()
-            },
-            line: has_eapi_file.then_some(1),
-            reason: format!("unsupported profile EAPI {eapi:?}"),
-        });
-    }
+    let extended_syntax = is_user_profile && eapi_num.is_none();
+    let allow_repo_deps =
+        eapi_num.is_none() || profile_formats.iter().any(|f| f == "profile-repo-deps");
+    let allow_build_id = is_user_profile || profile_formats.iter().any(|f| f == "build-id");
 
-    let eapi_num = eapi.parse::<u32>().ok();
     let portage1_dirs = is_user_profile
         || eapi_num.is_some_and(|n| n >= 7)
         || owning_repo.is_none_or(repo_has_portage1_dirs);
 
-    // Match Portage config.py: pop USE before evaluating a profile's
-    // `make.defaults` so a child profile's `USE="${USE} ..."` cannot pull in
-    // parent USE tokens and override parent `package.use` rules, while STILL
-    // preserving `${USE}` across files inside the same `make.defaults/` dir.
+    // Match Portage `config.py:683-715`: pop `USE` BEFORE each profile's
+    // `make.defaults` (leaving the final profile's `USE` in `expand_map` for
+    // `make.conf` unless a later profile like `/etc/portage/profile` pops it).
     expand_map.remove("USE");
     let mut make_defaults = BTreeMap::new();
     let md_path = dir.join("make.defaults");
@@ -291,19 +312,28 @@ fn read_profile_node(
             make_defaults.insert(k, v);
         }
     }
-    expand_map.remove("USE");
 
-    let allow_provided = is_user_profile || eapi_num.is_none_or(|n| n <= 6);
-    let allow_stable_mask = is_user_profile || eapi_num.is_some_and(|n| n >= 5);
-    let allow_use_stable = is_user_profile || eapi_num.is_some_and(|n| n >= 9);
-    let allow_profile_license = is_user_profile
-        || owning_repo.is_some_and(|r| r.profile_formats.iter().any(|f| f == "profile-license"));
+    let allow_provided = eapi_num.is_none_or(|n| n <= 6);
+    let allow_stable_mask = eapi_num.is_none_or(|n| n >= 5);
+    let allow_use_stable = eapi_num.is_none_or(|n| n >= 9);
+    let allow_profile_license =
+        !is_user_profile && profile_formats.iter().any(|f| f == "profile-license");
+    let mask_opts = PatternOptions {
+        allow_wildcard: false,
+        allow_repo: allow_repo_deps,
+        allow_use: true,
+        allow_build_id,
+        allow_versioned_wildcard: false,
+    };
 
     Ok(ProfileNode {
         path: dir.to_path_buf(),
         eapi,
         repo: owning_repo.map(|r| r.name.clone()),
-        user_config: is_user_profile && !has_eapi_file,
+        profile_formats,
+        allow_repo_deps,
+        allow_build_id,
+        user_config: extended_syntax,
         make_defaults,
         packages: grab_file(&dir.join("packages"), false)?,
         package_provided: if allow_provided {
@@ -311,9 +341,19 @@ fn read_profile_node(
         } else {
             Vec::new()
         },
-        package_mask: grab_file(&dir.join("package.mask"), portage1_dirs)?,
+        package_mask: grab_mask_atoms(
+            &dir.join("package.mask"),
+            portage1_dirs,
+            mask_opts,
+            warnings,
+        )?,
         package_unmask: if portage1_dirs {
-            grab_file(&dir.join("package.unmask"), portage1_dirs)?
+            grab_mask_atoms(
+                &dir.join("package.unmask"),
+                portage1_dirs,
+                mask_opts,
+                warnings,
+            )?
         } else {
             Vec::new()
         },
@@ -430,12 +470,32 @@ pub(super) fn load_repo_profile_rules(
         }
     }
 
+    let allow_repo_deps = repo
+        .profile_formats
+        .iter()
+        .any(|f| f == "profile-repo-deps");
+    let allow_build_id = repo.profile_formats.iter().any(|f| f == "build-id");
+    let mask_opts = PatternOptions {
+        allow_wildcard: false,
+        allow_repo: allow_repo_deps,
+        allow_use: true,
+        allow_build_id,
+        allow_versioned_wildcard: false,
+    };
+
     Ok(RepoProfileRules {
         repo: repo.name.clone(),
+        allow_repo_deps,
+        allow_build_id,
         make_defaults,
-        package_mask: grab_file(&p.join("package.mask"), portage1_dirs)?,
+        package_mask: grab_mask_atoms(&p.join("package.mask"), portage1_dirs, mask_opts, warnings)?,
         package_unmask: if portage1_dirs {
-            grab_file(&p.join("package.unmask"), portage1_dirs)?
+            grab_mask_atoms(
+                &p.join("package.unmask"),
+                portage1_dirs,
+                mask_opts,
+                warnings,
+            )?
         } else {
             Vec::new()
         },
@@ -553,10 +613,9 @@ pub(super) fn merge_effective_vars(
         };
         vars.insert(key.to_owned(), value);
     }
-    // Stack incrementals cleanly (except USE, handled via USE_ORDER in use_eval,
-    // and ACCEPT_LICENSE handled above).
+    // Stack incrementals cleanly (except USE, handled via USE_ORDER in use_eval).
     for key in INCREMENTALS {
-        if key == "USE" || key == "ACCEPT_LICENSE" {
+        if key == "USE" {
             continue;
         }
         let mut tokens: Vec<String> = Vec::new();
@@ -612,9 +671,35 @@ pub(super) fn parse_pair_rules(
     Ok(out)
 }
 
+/// Reads a `package.mask` or `package.unmask` file/dir validating every atom
+/// against `opts` (after stripping at most one leading `-`), rejecting `-*` and
+/// invalid atoms with non-fatal warnings (Portage `util/__init__.py:576-620`).
+pub(super) fn grab_mask_atoms(
+    path: &Path,
+    recursive: bool,
+    opts: PatternOptions,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<String>, StoreError> {
+    let mut out = Vec::new();
+    for line in grab_file(path, recursive)? {
+        let atom_part = line.strip_prefix('-').unwrap_or(line.as_str());
+        if PackagePattern::parse_with_options(atom_part, opts).is_err() {
+            warnings.push(format!(
+                "{}: ignoring invalid atom {line:?}",
+                path.display()
+            ));
+            continue;
+        }
+        out.push(line);
+    }
+    Ok(out)
+}
+
 /// Parses `use.{mask,force,stable.*}` strictly one flag per line (matching
-/// Portage `UseManager._parse_file_to_tuple`), rejecting multi-token lines and
-/// `-*` with non-fatal warnings.
+/// Portage `UseManager._parse_file_to_tuple`), validating every flag (after
+/// stripping at most one leading `-`) against `_get_useflag_re`
+/// (`^[A-Za-z0-9][A-Za-z0-9+_@-]*$`) and rejecting multi-token lines, `-*`,
+/// `-foo_*`, and `+flag` with non-fatal warnings.
 fn grab_single_use_flags(
     path: &Path,
     recursive: bool,
@@ -633,9 +718,10 @@ fn grab_single_use_flags(
             ));
             continue;
         }
-        if flag == "-*" {
+        let bare = flag.strip_prefix('-').unwrap_or(flag);
+        if !valid_use_flag(bare) {
             warnings.push(format!(
-                "{}: ignoring unsupported '-*' token in single-flag USE file",
+                "{}: ignoring invalid USE flag {flag:?} in single-flag USE file",
                 path.display()
             ));
             continue;

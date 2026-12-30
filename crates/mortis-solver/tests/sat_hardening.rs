@@ -794,7 +794,9 @@ fn sat_12_subslot_blocker_suppression_and_with_bdeps_gating() {
 
 #[test]
 fn sat_13_conflict_diagnostics_minus_arch_empty_license_and_missing_iuse() {
-    // (a) KEYWORDS="-amd64" must be marked unfixable and never suggest `**`.
+    // (a) Per Portage `KeywordsManager.getKeywords`, incremental stacking reduces
+    //     `KEYWORDS="-amd64"` to `[]` (`missing = ["**"]`), so autounmask proposes `**`
+    //     (matching live `emerge -pv --autounmask=y`).
     let mut eco_kw = EcoBuilder::new();
     eco_kw.repo("app-misc/broken-1.0").keywords("-amd64");
     let data_kw = eco_kw.build();
@@ -802,13 +804,13 @@ fn sat_13_conflict_diagnostics_minus_arch_empty_license_and_missing_iuse() {
     assert_eq!(p_kw.status, ResolveStatus::Unsat);
     let c_kw = p_kw.conflict.as_ref().unwrap();
     assert_eq!(c_kw.reason, ConflictReason::Keyword);
-    assert!(c_kw.has_unfixable_conjunctive);
+    assert!(!c_kw.has_unfixable_conjunctive);
     assert!(
-        !c_kw.config_changes.iter().any(|ch| matches!(
+        c_kw.config_changes.iter().any(|ch| matches!(
             ch,
             ConfigChange::Keyword { keyword, .. } if keyword == "**"
         )),
-        "must never suggest ** for -amd64: {:?}",
+        "expected ** autounmask proposal for KEYWORDS=-amd64 (Portage getKeywords == []): {:?}",
         c_kw.config_changes
     );
 

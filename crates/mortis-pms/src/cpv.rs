@@ -54,7 +54,7 @@ pub(crate) fn valid_slot_name(s: &str) -> bool {
 }
 
 /// PMS §3.1.4 / Portage `_useflag_re`: `[A-Za-z0-9][A-Za-z0-9+_@-]*`.
-pub(crate) fn valid_use_flag(s: &str) -> bool {
+pub fn valid_use_flag(s: &str) -> bool {
     valid_ident(s, false, b"+_@-")
 }
 

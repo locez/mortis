@@ -4,7 +4,10 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use mortis_pms::{Cpn, DepExpr, PackagePattern, VerOp, Version, parse_restrict_or_properties};
+use mortis_pms::{
+    Cpn, DepExpr, PackagePattern, PatternOptions, VerOp, Version, parse_restrict_or_properties,
+    valid_use_flag,
+};
 
 use super::PkgMeta;
 use crate::StoreError;
@@ -25,6 +28,7 @@ impl<'a> From<&'a RepoPkg> for PkgMeta<'a> {
             restrict: &p.restrict,
             properties: &p.properties,
             license: &p.license,
+            build_id: None,
         }
     }
 }
@@ -41,6 +45,7 @@ impl<'a> From<&'a VdbPkg> for PkgMeta<'a> {
             restrict: &p.restrict,
             properties: &p.properties,
             license: &p.license,
+            build_id: p.build_id,
         }
     }
 }
@@ -57,14 +62,15 @@ impl<'a> From<&'a BinpkgEntry> for PkgMeta<'a> {
             restrict: &p.restrict,
             properties: &p.properties,
             license: &p.license,
+            build_id: p.build_id,
         }
     }
 }
 
-pub(super) fn stack_env_maps(maps: &[&BTreeMap<String, String>]) -> BTreeMap<String, String> {
+pub(super) fn stack_env_maps(maps: &[BTreeMap<String, String>]) -> BTreeMap<String, String> {
     let mut stacked = BTreeMap::new();
     for map in maps {
-        for (k, v) in *map {
+        for (k, v) in map {
             if INCREMENTALS.contains(&k.as_str()) {
                 stacked
                     .entry(k.clone())
@@ -128,7 +134,7 @@ impl<T> RuleTable<T> {
     }
 
     pub(super) fn matches<'a>(&'a self, pkg: &PkgMeta<'_>) -> Vec<&'a T> {
-        self.matches_cpv(pkg.cpv, Some(pkg.slot), pkg.repo)
+        self.matches_cpv_with_build_id(pkg.cpv, Some(pkg.slot), pkg.repo, pkg.build_id)
     }
 
     pub(crate) fn matches_cpv<'a>(
@@ -137,16 +143,30 @@ impl<T> RuleTable<T> {
         slot: Option<&mortis_pms::Slot>,
         repo: Option<&str>,
     ) -> Vec<&'a T> {
+        self.matches_cpv_with_build_id(cpv, slot, repo, None)
+    }
+
+    pub(crate) fn matches_cpv_with_build_id<'a>(
+        &'a self,
+        cpv: &mortis_pms::Cpv,
+        slot: Option<&mortis_pms::Slot>,
+        repo: Option<&str>,
+        build_id: Option<u64>,
+    ) -> Vec<&'a T> {
         let mut hits: Vec<&'a IndexedRule<T>> = Vec::new();
         if let Some(list) = self.by_cpn.get(&cpv.cpn()) {
             for r in list {
-                if r.pattern.matches_pkg(cpv, slot, repo) {
+                if r.pattern
+                    .matches_pkg_with_build_id(cpv, slot, repo, build_id)
+                {
                     hits.push(r);
                 }
             }
         }
         for r in &self.wildcards {
-            if r.pattern.matches_pkg(cpv, slot, repo) {
+            if r.pattern
+                .matches_pkg_with_build_id(cpv, slot, repo, build_id)
+            {
                 hits.push(r);
             }
         }
@@ -189,7 +209,10 @@ impl<T> RuleTable<T> {
         let mut need_slot = false;
         let mut need_repo = false;
         let mut visit = |r: &IndexedRule<T>| {
-            if !r.pattern.matches_pkg(pkg.cpv, Some(pkg.slot), pkg.repo) {
+            if !r
+                .pattern
+                .matches_pkg_with_build_id(pkg.cpv, Some(pkg.slot), pkg.repo, pkg.build_id)
+            {
                 return;
             }
             let tier = specificity_tier(&r.pattern);
@@ -390,15 +413,22 @@ pub(super) fn append_repo_if_missing(atom: &str, repo: &str) -> String {
     }
 }
 
-/// Incrementally stacks atom lists (`-*` clears; `-atom` cancels exact atom
-/// entries, matching repo-qualified atoms when `ignore_repo` is `true` and the
-/// removal lacks `::repo`), matching Portage `portage.util.stack_lists`.
-pub(super) fn stack_atom_lists(lists: &[&[String]], ignore_repo: bool) -> Vec<String> {
+/// Incrementally stacks atom lists (`-atom` cancels exact atom entries,
+/// matching repo-qualified atoms when `ignore_repo` is `true` and the removal
+/// lacks `::repo`; `-*` clears ONLY when `allow_reset` is `true`), matching
+/// Portage `portage.util.stack_lists`.
+pub(super) fn stack_atom_lists(
+    lists: &[&[String]],
+    ignore_repo: bool,
+    allow_reset: bool,
+) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for list in lists {
         for raw in *list {
             if raw == "-*" {
-                out.clear();
+                if allow_reset {
+                    out.clear();
+                }
             } else if let Some(neg) = raw.strip_prefix('-') {
                 if ignore_repo && !neg.contains("::") {
                     out.retain(|existing| strip_repo_suffix(existing) != neg);
@@ -430,32 +460,27 @@ impl UseRuleLayer {
         pkg: &[(String, Vec<String>)],
         stable_global: &[String],
         stable_pkg: &[(String, Vec<String>)],
+        opts: PatternOptions,
     ) {
         self.global.extend(global.iter().cloned());
-        insert_pair_rules(&mut self.pkg, pkg);
+        insert_pair_rules_with_options(&mut self.pkg, pkg, opts);
         self.stable_global.extend(stable_global.iter().cloned());
-        insert_pair_rules(&mut self.stable_pkg, stable_pkg);
+        insert_pair_rules_with_options(&mut self.stable_pkg, stable_pkg, opts);
     }
 
     pub(super) fn apply(&self, pkg: &PkgMeta<'_>, stable: bool, out: &mut BTreeSet<String>) {
-        apply_simple_incremental(out, self.global.iter().map(String::as_str));
+        // Per Portage `UseManager.py:217-231,314-328`: validate every USE flag
+        // token (after stripping at most one `-`) against `_get_useflag_re`,
+        // rejecting `-*`, `-foo_*`, and `+flag`.
+        apply_strict_use_flags(out, self.global.iter().map(String::as_str));
         if stable {
-            apply_simple_incremental(out, self.stable_global.iter().map(String::as_str));
+            apply_strict_use_flags(out, self.stable_global.iter().map(String::as_str));
         }
         let apply_pkg = |tokens: &[String], out: &mut BTreeSet<String>| {
             if self.allow_colon_syntax {
-                apply_simple_incremental(
-                    out,
-                    expand_colon_syntax(tokens).iter().map(String::as_str),
-                );
+                apply_strict_use_flags(out, expand_colon_syntax(tokens).iter().map(String::as_str));
             } else {
-                apply_simple_incremental(
-                    out,
-                    tokens
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|t| !t.ends_with(':')),
-                );
+                apply_strict_use_flags(out, tokens.iter().map(String::as_str));
             }
         };
         for t in self.pkg.matches(pkg) {
@@ -510,20 +535,25 @@ pub(super) fn calc_profile_iuse_effective(config: &PortageConfig) -> BTreeSet<St
     out
 }
 
-pub(super) fn insert_pair_rules(
+pub(super) fn insert_pair_rules_with_options(
     table: &mut RuleTable<Vec<String>>,
     rules: &[(String, Vec<String>)],
+    opts: PatternOptions,
 ) {
     for (raw, vals) in rules {
-        if let Ok(pat) = raw.parse::<PackagePattern>() {
+        if let Ok(pat) = PackagePattern::parse_with_options(raw, opts) {
             table.push(pat, vals.clone());
         }
     }
 }
 
-pub(super) fn insert_atom_rules(table: &mut RuleTable<String>, rules: &[String]) {
+pub(super) fn insert_atom_rules_with_options(
+    table: &mut RuleTable<String>,
+    rules: &[String],
+    opts: PatternOptions,
+) {
     for raw in rules {
-        if let Ok(pat) = raw.parse::<PackagePattern>() {
+        if let Ok(pat) = PackagePattern::parse_with_options(raw, opts) {
             table.push(pat, raw.clone());
         }
     }
@@ -561,10 +591,28 @@ fn wildcard_underscore_prefix(tok: &str) -> Option<&str> {
     tok.ends_with("_*").then(|| &tok[..tok.len() - 1])
 }
 
+/// Applies strict Portage `UseManager` USE flag tokens (after stripping at most
+/// one leading `-`, every flag must match `^[A-Za-z0-9][A-Za-z0-9+_@-]*$`,
+/// rejecting `-*`, `-foo_*`, `foo_*`, and `+flag`).
+pub(super) fn apply_strict_use_flags<'a>(
+    set: &mut BTreeSet<String>,
+    tokens: impl Iterator<Item = &'a str>,
+) {
+    for tok in tokens {
+        if let Some(neg) = tok.strip_prefix('-') {
+            if valid_use_flag(neg) {
+                set.remove(neg);
+            }
+        } else if valid_use_flag(tok) {
+            set.insert(tok.to_owned());
+        }
+    }
+}
+
 pub(super) fn apply_use_tokens(
     flags: &mut BTreeSet<String>,
     tokens: &[String],
-    iuse_effective: &BTreeSet<String>,
+    explicit_iuse: &BTreeSet<String>,
 ) {
     for raw in tokens {
         let tok = raw.trim_start_matches('+');
@@ -579,10 +627,19 @@ pub(super) fn apply_use_tokens(
             }
             flags.remove(neg);
         } else if let Some(prefix) = wildcard_underscore_prefix(tok) {
-            for cand in iuse_effective {
+            // Per Portage `config.py:2918-2933`: expand `prefix_*` against
+            // explicit `IUSE` first whenever >= 1 explicit flag matches;
+            // otherwise pass the literal `prefix_*` token through for Phase 2
+            // `USE_EXPAND` fallback against `iuse_effective \ usemask`.
+            let mut matched_explicit = false;
+            for cand in explicit_iuse {
                 if cand.starts_with(prefix) {
+                    matched_explicit = true;
                     flags.insert(cand.clone());
                 }
+            }
+            if !matched_explicit {
+                flags.insert(tok.to_owned());
             }
         } else {
             flags.insert(tok.to_owned());

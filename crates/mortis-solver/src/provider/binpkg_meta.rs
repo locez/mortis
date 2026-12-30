@@ -58,6 +58,7 @@ impl PortageProvider<'_> {
             restrict: &vdb.restrict,
             properties: &vdb.properties,
             license: &vdb.license,
+            build_id: vdb.build_id,
         };
         let enabled = &vdb_meta.eff_use.enabled;
         let hard_visible = crate::depclean_dynamic::eapi_is_supported(&vdb.eapi)
@@ -193,13 +194,9 @@ impl PortageProvider<'_> {
         let binpkg_use_mismatch = use_diff.len();
 
         let is_live = eval_token_expr(&pkg.properties, &enabled).contains("live");
-        let kw_check = if pkg.keywords.is_empty()
-            && let Some(eb) = live_ebuild
-        {
-            self.evaluator.check_keywords(&PkgMeta::from(eb))
-        } else {
-            self.evaluator.check_keywords(&meta)
-        };
+        // Per Portage `_emerge/Package.py:459`: evaluate the binpkg's own
+        // `KEYWORDS` without falling back to the live ebuild's `KEYWORDS`.
+        let kw_check = self.evaluator.check_keywords(&meta);
         let excluded = if let Some(tag) = self.check_eapi_exclusion(&pkg.eapi, binpkg_repo) {
             Some(tag)
         } else if let Some(tag) = self
@@ -406,5 +403,153 @@ impl PortageProvider<'_> {
             enabled,
             self.include_vdb_bdeps(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::path::PathBuf;
+
+    use mortis_plan::{Digests, ResolveRequest};
+    use mortis_pms::parse_keywords;
+    use mortis_store::cache::{RepoIndex, RepoPkg};
+    use mortis_store::config::{PortageConfig, PortageSetExpander, ProfileNode};
+    use mortis_store::packages::{BinpkgEntry, BinpkgIndex};
+    use mortis_store::vdb::VdbIndex;
+
+    use crate::SolverData;
+    use crate::model::ExclusionTag;
+    use crate::provider::PortageProvider;
+    use crate::provider::exclude::ResolveFilters;
+    use crate::sets::SetExpansionCache;
+
+    fn make_binpkg(cpv: &str, build_id: Option<u64>, keywords: &str) -> BinpkgEntry {
+        let cpv: mortis_pms::Cpv = cpv.parse().unwrap();
+        BinpkgEntry {
+            cpn: cpv.cpn(),
+            cpv,
+            slot: "0".parse().unwrap(),
+            build_id,
+            build_time: 100,
+            mtime: None,
+            size: Some(1024),
+            digests: Digests::default(),
+            path: PathBuf::from("app-misc/foo-1.0.gpkg.tar"),
+            base_uri: None,
+            cross_origin_uri: false,
+            binhost: None,
+            is_remote: false,
+            verify_signature: None,
+            chost: None,
+            repo: "gentoo".into(),
+            eapi: "8".into(),
+            keywords: parse_keywords(keywords).unwrap(),
+            iuse: Vec::new(),
+            iuse_effective: None,
+            use_enabled: BTreeSet::new(),
+            rdepend: String::new(),
+            idepend: String::new(),
+            pdepend: String::new(),
+            depend: String::new(),
+            bdepend: String::new(),
+            license: String::new(),
+            restrict: String::new(),
+            properties: String::new(),
+            defined_phases: Vec::new(),
+        }
+    }
+
+    fn base_config() -> PortageConfig {
+        let mut p = ProfileNode {
+            eapi: "8".into(),
+            ..Default::default()
+        };
+        p.make_defaults.insert("ARCH".into(), "amd64".into());
+        p.make_defaults
+            .insert("ACCEPT_KEYWORDS".into(), "amd64".into());
+        PortageConfig {
+            vars: BTreeMap::from([
+                ("ARCH".into(), "amd64".into()),
+                ("ACCEPT_KEYWORDS".into(), "amd64".into()),
+                ("ACCEPT_LICENSE".into(), "*".into()),
+                ("ACCEPT_PROPERTIES".into(), "*".into()),
+                ("ACCEPT_RESTRICT".into(), "*".into()),
+            ]),
+            profiles: vec![p],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn r2_mask2_binpkg_build_id_mask_excludes_only_matching_build() {
+        let mut cfg = base_config();
+        cfg.user_package_mask.push("=app-misc/foo-1.0-2".into());
+        let data = SolverData {
+            config: cfg,
+            vdb: VdbIndex::default(),
+            repos: RepoIndex::default(),
+            binpkgs: BinpkgIndex::from_packages(vec![
+                make_binpkg("app-misc/foo-1.0", Some(1), "amd64"),
+                make_binpkg("app-misc/foo-1.0", Some(2), "amd64"),
+            ]),
+        };
+        let req = ResolveRequest {
+            usepkg: true,
+            usepkgonly: true,
+            ..Default::default()
+        };
+        let (filters, _) = ResolveFilters::from_request(&req).unwrap();
+        let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
+        let provider = PortageProvider::new(&data, &req, filters, None, &mut set_cache);
+        assert!(provider.cached_binpkg_meta(0).excluded.is_none());
+        assert!(matches!(
+            provider.cached_binpkg_meta(1).excluded,
+            Some(ExclusionTag::Masked { ref atom }) if atom == "=app-misc/foo-1.0-2"
+        ));
+    }
+
+    #[test]
+    fn r2_binpkg1_empty_keywords_does_not_inherit_live_ebuild_keywords() {
+        let cpv: mortis_pms::Cpv = "app-misc/foo-1.0".parse().unwrap();
+        let ebuild = RepoPkg {
+            cpn: cpv.cpn(),
+            cpv,
+            repo: "gentoo".into(),
+            slot: "0".parse().unwrap(),
+            eapi: "8".into(),
+            keywords: parse_keywords("amd64").unwrap(),
+            iuse: Vec::new(),
+            depend: String::new(),
+            rdepend: String::new(),
+            bdepend: String::new(),
+            idepend: String::new(),
+            pdepend: String::new(),
+            required_use: String::new(),
+            license: String::new(),
+            restrict: String::new(),
+            properties: String::new(),
+            src_uri: String::new(),
+            description: String::new(),
+            homepage: String::new(),
+            defined_phases: Vec::new(),
+        };
+        let data = SolverData {
+            config: base_config(),
+            vdb: VdbIndex::default(),
+            repos: RepoIndex::from_packages(vec![ebuild]),
+            binpkgs: BinpkgIndex::from_packages(vec![make_binpkg("app-misc/foo-1.0", Some(1), "")]),
+        };
+        let req = ResolveRequest {
+            usepkg: true,
+            ..Default::default()
+        };
+        let (filters, _) = ResolveFilters::from_request(&req).unwrap();
+        let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
+        let provider = PortageProvider::new(&data, &req, filters, None, &mut set_cache);
+        assert!(matches!(
+            provider.cached_binpkg_meta(0).excluded,
+            Some(ExclusionTag::Keyword { ref missing }) if missing == &["**"]
+        ));
     }
 }

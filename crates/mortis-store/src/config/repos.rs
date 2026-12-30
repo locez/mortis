@@ -615,7 +615,7 @@ fn build_repo_config(
         .get("auto-sync")
         .or_else(|| defaults.get("auto-sync"))
         .is_none_or(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "yes" | "true"));
-    let profile_formats = layout
+    let profile_formats: Vec<String> = layout
         .get("profile-formats")
         .map(|s| s.split_whitespace().map(str::to_owned).collect())
         .unwrap_or_default();
@@ -623,12 +623,23 @@ fn build_repo_config(
         .ok()
         .and_then(|s| s.lines().next().map(|l| l.trim().to_owned()))
         .filter(|e| e.parse::<u32>().is_ok_and(|n| n >= 9));
-    let profile_eapi_when_unspecified = repo_profiles_eapi.or_else(|| {
-        layout
-            .get("profile_eapi_when_unspecified")
-            .filter(|s| !s.is_empty())
-            .cloned()
-    });
+    // Per Portage `repository/config.py:1691-1728`, `profile_eapi_when_unspecified`
+    // in `layout.conf` is ONLY honored when `profile-formats` includes `profile-default-eapi`.
+    let has_default_eapi_format = profile_formats.iter().any(|f| f == "profile-default-eapi");
+    let layout_default_eapi = layout
+        .get("profile_eapi_when_unspecified")
+        .filter(|s| !s.is_empty())
+        .and_then(|e| {
+            if has_default_eapi_format {
+                Some(e.clone())
+            } else {
+                warnings.push(format!(
+                    "repository '{name}' sets profile_eapi_when_unspecified without 'profile-default-eapi' in profile-formats; ignoring"
+                ));
+                None
+            }
+        });
+    let profile_eapi_when_unspecified = repo_profiles_eapi.or(layout_default_eapi);
     let eapis_banned = layout
         .get("eapis-banned")
         .map(|s| s.split_whitespace().map(str::to_owned).collect())

@@ -5,6 +5,7 @@ use std::fmt;
 use std::str::FromStr;
 
 use crate::cpv::{valid_repo_name, valid_use_flag};
+use crate::version::parse_build_id;
 use crate::{Cpn, Cpv, ParseError, Slot, SlotDep, Version};
 
 /// Blocker strength prefix on a [`DepAtom`] (PMS §8.2.6.2).
@@ -200,6 +201,8 @@ pub struct DepAtom {
     pub cpn: Cpn,
     /// Target version (`Some` iff `op` is `Some`).
     pub version: Option<Version>,
+    /// Optional multi-instance binary package build ID (`=cat/pkg-ver-BUILD_ID`).
+    pub build_id: Option<u64>,
     /// Optional slot / slot-operator constraint.
     pub slot: Option<SlotDep>,
     /// Optional repository constraint (`::repo`).
@@ -236,13 +239,29 @@ impl DepAtom {
     }
 
     /// Returns `true` if a package with `(cpv, slot, repo)` matches this atom
-    /// (ignoring blocker prefix and USE dependencies).
+    /// (ignoring blocker prefix and USE dependencies; requires `build_id` to
+    /// be unset on this atom).
     ///
     /// If this atom requires a specific slot and `slot` is `None`, returns `false`.
     pub fn matches_pkg(&self, cpv: &Cpv, slot: Option<&Slot>, repo: Option<&str>) -> bool {
+        self.matches_pkg_with_build_id(cpv, slot, repo, None)
+    }
+
+    /// Returns `true` if a package with `(cpv, slot, repo, build_id)` matches
+    /// this atom (ignoring blocker prefix and USE dependencies).
+    ///
+    /// When `self.build_id` is `Some(want)`, matches only when `build_id == Some(want)`.
+    pub fn matches_pkg_with_build_id(
+        &self,
+        cpv: &Cpv,
+        slot: Option<&Slot>,
+        repo: Option<&str>,
+        build_id: Option<u64>,
+    ) -> bool {
         self.matches_cpv(cpv)
             && self.matches_repo(repo)
             && matches_slot_opt(self.slot.as_ref(), slot)
+            && self.build_id.is_none_or(|want| build_id == Some(want))
     }
 
     /// Validates that this atom uses only PMS syntax permitted in `eapi` (0–9).
@@ -262,6 +281,9 @@ impl DepAtom {
             return Err(err(
                 "repository atoms are not allowed in ebuild dependencies",
             ));
+        }
+        if self.build_id.is_some() {
+            return Err(err("build-id atoms are not allowed in ebuild dependencies"));
         }
         if self.blocker == Blocker::Hard && ver < 2 {
             return Err(err("hard blockers require EAPI 2 or newer"));
@@ -378,83 +400,98 @@ pub(crate) fn split_slot_and_repo<'a>(
     Ok((core, slot, repo))
 }
 
-impl FromStr for DepAtom {
-    type Err = ParseError;
+pub(crate) fn parse_dep_atom(s: &str, allow_build_id: bool) -> Result<DepAtom, ParseError> {
+    let err = |reason| ParseError::new(s, reason);
+    let (blocker, rest) = if let Some(r) = s.strip_prefix("!!") {
+        (Blocker::Hard, r)
+    } else if let Some(r) = s.strip_prefix('!') {
+        (Blocker::Soft, r)
+    } else {
+        (Blocker::None, s)
+    };
 
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let err = |reason| ParseError::new(s, reason);
-        let (blocker, rest) = if let Some(r) = s.strip_prefix("!!") {
-            (Blocker::Hard, r)
-        } else if let Some(r) = s.strip_prefix('!') {
-            (Blocker::Soft, r)
-        } else {
-            (Blocker::None, s)
-        };
+    let (mut op, rest) = if let Some(r) = rest.strip_prefix(">=") {
+        (Some(VerOp::Ge), r)
+    } else if let Some(r) = rest.strip_prefix("<=") {
+        (Some(VerOp::Le), r)
+    } else if let Some(r) = rest.strip_prefix('>') {
+        (Some(VerOp::Gt), r)
+    } else if let Some(r) = rest.strip_prefix('<') {
+        (Some(VerOp::Lt), r)
+    } else if let Some(r) = rest.strip_prefix('=') {
+        (Some(VerOp::Eq), r)
+    } else if let Some(r) = rest.strip_prefix('~') {
+        (Some(VerOp::Tilde), r)
+    } else {
+        (None, rest)
+    };
 
-        let (mut op, rest) = if let Some(r) = rest.strip_prefix(">=") {
-            (Some(VerOp::Ge), r)
-        } else if let Some(r) = rest.strip_prefix("<=") {
-            (Some(VerOp::Le), r)
-        } else if let Some(r) = rest.strip_prefix('>') {
-            (Some(VerOp::Gt), r)
-        } else if let Some(r) = rest.strip_prefix('<') {
-            (Some(VerOp::Lt), r)
-        } else if let Some(r) = rest.strip_prefix('=') {
-            (Some(VerOp::Eq), r)
-        } else if let Some(r) = rest.strip_prefix('~') {
-            (Some(VerOp::Tilde), r)
-        } else {
-            (None, rest)
-        };
-
-        let (before_use, use_deps) = match rest.find('[') {
-            Some(idx) => (&rest[..idx], parse_use_block(&rest[idx..], s)?),
-            None => {
-                if rest.contains(']') {
-                    return Err(err("stray closing bracket"));
-                }
-                (rest, Vec::new())
+    let (before_use, use_deps) = match rest.find('[') {
+        Some(idx) => (&rest[..idx], parse_use_block(&rest[idx..], s)?),
+        None => {
+            if rest.contains(']') {
+                return Err(err("stray closing bracket"));
             }
-        };
-
-        let (mut core, slot, repo) = split_slot_and_repo(before_use, s)?;
-
-        // Portage 3.0.83 (`portage.dep.Atom` / `use_reduce` in EAPI 5-8) accepts
-        // slot operators (`:*`, `:=`, `:slot=`, `:slot/subslot=`) on blocker atoms,
-        // and live `::gentoo` ebuilds rely on `!<...:*`.
-
-        if op == Some(VerOp::Eq)
-            && let Some(stripped) = core.strip_suffix('*')
-        {
-            op = Some(VerOp::EqGlob);
-            core = stripped;
+            (rest, Vec::new())
         }
+    };
 
-        let (cpn, version) = if op.is_some() {
-            let cpv: Cpv = core
-                .parse()
-                .map_err(|_| err("versioned atom requires valid category/package-version"))?;
+    let (mut core, slot, repo) = split_slot_and_repo(before_use, s)?;
+
+    // Portage 3.0.83 (`portage.dep.Atom` / `use_reduce` in EAPI 5-8) accepts
+    // slot operators (`:*`, `:=`, `:slot=`, `:slot/subslot=`) on blocker atoms,
+    // and live `::gentoo` ebuilds rely on `!<...:*`.
+
+    if op == Some(VerOp::Eq)
+        && let Some(stripped) = core.strip_suffix('*')
+    {
+        op = Some(VerOp::EqGlob);
+        core = stripped;
+    }
+
+    let (cpn, version, build_id) = if op.is_some() {
+        if let Ok(cpv) = core.parse::<Cpv>() {
             // PMS §8.3.1: `~` operator forbids an explicit `-rN` revision.
             if op == Some(VerOp::Tilde) && cpv.version.revision().is_some() {
                 return Err(err("tilde operator forbids a revision"));
             }
-            (cpv.cpn(), Some(cpv.version))
+            (cpv.cpn(), Some(cpv.version), None)
+        } else if allow_build_id
+            && op == Some(VerOp::Eq)
+            && let Some((prefix, bid_str)) = core.rsplit_once('-')
+            && let Some(bid) = parse_build_id(bid_str)
+            && let Ok(cpv) = prefix.parse::<Cpv>()
+        {
+            (cpv.cpn(), Some(cpv.version), Some(bid))
         } else {
-            let cpn: Cpn = core
-                .parse()
-                .map_err(|_| err("unversioned atom requires valid category/package"))?;
-            (cpn, None)
-        };
+            return Err(err(
+                "versioned atom requires valid category/package-version",
+            ));
+        }
+    } else {
+        let cpn: Cpn = core
+            .parse()
+            .map_err(|_| err("unversioned atom requires valid category/package"))?;
+        (cpn, None, None)
+    };
 
-        Ok(Self {
-            blocker,
-            op,
-            cpn,
-            version,
-            slot,
-            repo,
-            use_deps,
-        })
+    Ok(DepAtom {
+        blocker,
+        op,
+        cpn,
+        version,
+        build_id,
+        slot,
+        repo,
+        use_deps,
+    })
+}
+
+impl FromStr for DepAtom {
+    type Err = ParseError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        parse_dep_atom(s, false)
     }
 }
 
@@ -477,6 +514,9 @@ impl fmt::Display for DepAtom {
         write!(f, "{}", self.cpn)?;
         if let Some(ver) = &self.version {
             write!(f, "-{ver}")?;
+            if let Some(bid) = self.build_id {
+                write!(f, "-{bid}")?;
+            }
             if self.op == Some(VerOp::EqGlob) {
                 f.write_str("*")?;
             }

@@ -33,11 +33,11 @@ impl SuffixKind {
 /// algorithm (so `1.0`, `1.00` and `1.0-r0` compare equal and hash identically).
 #[derive(Debug, Clone)]
 pub struct Version {
-    text: String,
-    numbers: Vec<String>,
+    text: Box<str>,
+    numbers: Box<[Box<str>]>,
     letter: Option<u8>,
-    suffixes: Vec<(SuffixKind, String)>,
-    revision: Option<String>,
+    suffixes: Box<[(SuffixKind, Box<str>)]>,
+    revision: Option<Box<str>>,
 }
 
 impl Version {
@@ -55,7 +55,7 @@ impl Version {
     pub fn without_revision(&self) -> &str {
         self.text
             .split_once('-')
-            .map_or(self.text.as_str(), |(base, _)| base)
+            .map_or(&self.text, |(base, _)| base)
     }
 
     /// Compares two versions according to PMS §3.3 while ignoring revisions.
@@ -116,6 +116,15 @@ fn is_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// Parses a Portage multi-instance binary-package `BUILD_ID` (`0` or `[1-9][0-9]*`,
+/// rejecting leading zeros matching `portage/dep/__init__.py:2072-2079`).
+pub(crate) fn parse_build_id(s: &str) -> Option<u64> {
+    if !is_digits(s) || (s.len() > 1 && s.starts_with('0')) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
 impl FromStr for Version {
     type Err = ParseError;
 
@@ -124,7 +133,10 @@ impl FromStr for Version {
         let (main, revision) = match s.split_once('-') {
             Some((main, rev)) => {
                 let digits = rev.strip_prefix('r').filter(|d| is_digits(d));
-                (main, Some(digits.ok_or(err("bad revision"))?.to_owned()))
+                (
+                    main,
+                    Some(Box::<str>::from(digits.ok_or(err("bad revision"))?)),
+                )
             }
             None => (s, None),
         };
@@ -137,23 +149,24 @@ impl FromStr for Version {
             letter = Some(last);
             head = &head[..head.len() - 1];
         }
-        let numbers: Vec<String> = head.split('.').map(str::to_owned).collect();
+        let numbers: Box<[Box<str>]> = head.split('.').map(Box::<str>::from).collect();
         if !numbers.iter().all(|n| is_digits(n)) {
             return Err(err("bad numeric component"));
         }
-        let suffixes = parts
+        let suffixes: Box<[(SuffixKind, Box<str>)]> = parts
             .map(|part| {
                 SuffixKind::NAMES
                     .iter()
                     .find_map(|(name, kind)| {
                         let num = part.strip_prefix(name)?;
-                        (num.is_empty() || is_digits(num)).then(|| (*kind, num.to_owned()))
+                        (num.is_empty() || is_digits(num)).then(|| (*kind, Box::<str>::from(num)))
                     })
                     .ok_or(err("bad suffix"))
             })
-            .collect::<Result<_, _>>()?;
+            .collect::<Result<Vec<_>, _>>()?
+            .into_boxed_slice();
         Ok(Self {
-            text: s.to_owned(),
+            text: Box::<str>::from(s),
             numbers,
             letter,
             suffixes,
@@ -184,14 +197,14 @@ fn cmp_component(a: &str, b: &str) -> Ordering {
 }
 
 /// PMS algorithm 3.5/3.6: a missing suffix sorts above everything except `_p`.
-fn cmp_suffixes(a: &[(SuffixKind, String)], b: &[(SuffixKind, String)]) -> Ordering {
+fn cmp_suffixes(a: &[(SuffixKind, Box<str>)], b: &[(SuffixKind, Box<str>)]) -> Ordering {
     for (x, y) in a.iter().zip(b) {
         let ord = x.0.cmp(&y.0).then_with(|| cmp_int(&x.1, &y.1));
         if ord != Ordering::Equal {
             return ord;
         }
     }
-    let extra = |s: &[(SuffixKind, String)], n| match s.get(n) {
+    let extra = |s: &[(SuffixKind, Box<str>)], n| match s.get(n) {
         Some((SuffixKind::P, _)) => Ordering::Greater,
         _ => Ordering::Less,
     };

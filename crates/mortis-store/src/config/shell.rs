@@ -96,6 +96,35 @@ fn parse_shell_file_inner(path: &Path, ctx: &mut ShellCtx<'_>) -> Result<(), Sto
     parse_shell_str_inner(&text, &what, Some(dir), ctx)
 }
 
+/// Parses in-memory shell config text as if located at `path` (preserving
+/// relative `source` resolution and inode cycle guards against `path`).
+pub(crate) fn parse_shell_str_with_dir(
+    text: &str,
+    path: &Path,
+    base: &BTreeMap<String, String>,
+    total_bytes: &mut usize,
+) -> Result<BTreeMap<String, String>, StoreError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let mut out = BTreeMap::new();
+    let mut visited_inodes = BTreeSet::new();
+    if let Ok(meta) = std::fs::metadata(path) {
+        visited_inodes.insert((meta.dev(), meta.ino()));
+    }
+    let mut ctx = ShellCtx {
+        base,
+        out: &mut out,
+        visited_inodes,
+        total_bytes,
+        depth: 0,
+        files_parsed: 1,
+    };
+    let what = path.display().to_string();
+    let dir = path.parent().unwrap_or(Path::new("."));
+    parse_shell_str_inner(text, &what, Some(dir), &mut ctx)?;
+    Ok(out)
+}
+
 /// Pure string variant of [`parse_shell_file`] (ignores `source` directives).
 #[cfg(test)]
 pub(crate) fn parse_shell_vars(

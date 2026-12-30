@@ -111,6 +111,7 @@ fn p01_p03_restrict_no_anyof_no_leak_and_eapi4_hidden_iuse_effective() {
         restrict: "off? ( test ) (unclosed",
         properties: "",
         license: "",
+        build_id: None,
     };
     assert!(
         eval.eval_use(&pkg_bad_restrict).enabled.contains("test"),
@@ -282,6 +283,7 @@ fn p06_accept_properties_and_accept_restrict_visibility() {
         restrict: "need_net? ( fetch )",
         properties: "interactive live",
         license: "",
+        build_id: None,
     };
     assert_eq!(
         eval.check_properties(&blocked, &use_on)
@@ -391,10 +393,12 @@ fn p07_p08_p10_p11_p12_config_repos_use_sets_and_updates_parity() {
         tmp.0.join("etc/portage/make.profile"),
     )
     .unwrap();
-    // User profile (no eapi file!) uses colon syntax + wildcard removal `-python_targets_*`.
+    // User profile (no eapi file!) uses colon syntax; per Portage
+    // `UseManager.py:320`, `PYTHON_TARGETS: -*` (`-python_targets_*`) is
+    // rejected while explicit `-python3_12` expands and unmasks cleanly.
     tmp.write(
         "etc/portage/profile/package.use.mask",
-        "app-misc/colon-test PYTHON_TARGETS: -*\n",
+        "app-misc/colon-test PYTHON_TARGETS: -* -python3_12\n",
     );
     tmp.write(
         "etc/portage/make.conf",
@@ -441,13 +445,15 @@ fn p07_p08_p10_p11_p12_config_repos_use_sets_and_updates_parity() {
     );
     assert_eq!(cfg.make_conf["EXTRA_A"], "x");
     assert_eq!(cfg.make_conf["EXTRA_B"], "y");
+    // Per Portage `config.py:678-715` (`CONF-3`), `make.conf` expands against
+    // the raw last-profile `expand_map` (`pid-sandbox`), while effective
+    // `cfg.features` still stacks all layers (`sandbox userpriv pid-sandbox test`).
+    assert_eq!(cfg.make_conf["FEATURES"], "pid-sandbox test");
     for feat in ["sandbox", "userpriv", "pid-sandbox", "test"] {
         assert!(
-            cfg.make_conf["FEATURES"]
-                .split_whitespace()
-                .any(|f| f == feat),
-            "make.conf FEATURES={:?} missing stacked {feat}",
-            cfg.make_conf["FEATURES"]
+            cfg.features.contains(feat),
+            "cfg.features={:?} missing stacked {feat}",
+            cfg.features
         );
     }
 
@@ -479,6 +485,7 @@ fn p07_p08_p10_p11_p12_config_repos_use_sets_and_updates_parity() {
         restrict: "",
         properties: "",
         license: "",
+        build_id: None,
     };
     let eff = eval.eval_use(&pkg);
     // `-*` in child use.mask was rejected, so `good_mask` stays masked!
@@ -486,9 +493,11 @@ fn p07_p08_p10_p11_p12_config_repos_use_sets_and_updates_parity() {
     assert!(!eff.enabled.contains("good_mask"));
     // Multi-token line `bad_multi_a bad_multi_b` was rejected!
     assert!(!eff.masked.contains("bad_multi_a"));
-    // User profile `PYTHON_TARGETS: -*` unmasked BOTH `python_targets_*` flags via wildcard!
+    // User profile `PYTHON_TARGETS: -*` was rejected (`python_targets_python3_13`
+    // stays masked), while explicit `PYTHON_TARGETS: -python3_12` expanded via
+    // colon syntax and unmasked `python_targets_python3_12`!
     assert!(!eff.masked.contains("python_targets_python3_12"));
-    assert!(!eff.masked.contains("python_targets_python3_13"));
+    assert!(eff.masked.contains("python_targets_python3_13"));
     assert!(eff.enabled.contains("python_targets_python3_12"));
     // Repo profile `PYTHON_TARGETS: python3_13` did NOT expand colon syntax.
     assert!(!eff.enabled.contains("python_targets_python3_13"));

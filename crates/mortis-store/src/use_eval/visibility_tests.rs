@@ -87,6 +87,7 @@ fn evaluates_use_order_expand_colon_mask_force_and_iuse_effective() {
         restrict: "!wayland? ( test )",
         properties: "",
         license: "MIT wayland? ( GPL-2 )",
+        build_id: None,
     };
 
     let eff = eval.eval_use(&pkg);
@@ -143,6 +144,7 @@ fn checks_masks_keywords_and_license_groups() {
         restrict: "",
         properties: "",
         license: "|| ( NVIDIA MIT )",
+        build_id: None,
     };
     assert!(eval.check_mask(&pkg_overlay).is_none());
     assert!(eval.check_keywords(&pkg_overlay).is_ok());
@@ -210,6 +212,7 @@ fn per_profile_stable_mask_interleaving_and_profile_keywords() {
         restrict: "",
         properties: "",
         license: "",
+        build_id: None,
     };
     let eff = eval.eval_use(&py_pkg);
     assert!(eff.enabled.contains("py315"));
@@ -226,6 +229,7 @@ fn per_profile_stable_mask_interleaving_and_profile_keywords() {
         restrict: "",
         properties: "",
         license: "",
+        build_id: None,
     };
     assert!(eval.check_keywords(&mix_pkg).is_ok());
 }
@@ -260,6 +264,7 @@ fn package_use_overrides_package_env_and_process_env_overrides_both() {
         restrict: "",
         properties: "",
         license: "",
+        build_id: None,
     };
     let eff = eval.eval_use(&pkg);
     assert!(eff.enabled.contains("from_penv"));
@@ -305,6 +310,7 @@ fn keyword_status_distinguishes_unmasked_missing_testing_and_accepted() {
         restrict: "",
         properties: "",
         license: "",
+        build_id: None,
     };
     assert!(eval.was_unmasked(&p_unmasked));
     assert_eq!(eval.keyword_status(&p_unmasked), KeywordStatus::Unmasked);
@@ -383,6 +389,7 @@ fn check_keywords_with_extra_rule_honors_profile_defaults_and_env_override() {
         restrict: "",
         properties: "",
         license: "",
+        build_id: None,
     };
     assert!(eval.check_keywords(&pkg_testing).is_err());
     assert!(
@@ -472,9 +479,10 @@ fn expand_license_group_handles_nested_negations_diamonds_and_cycles() {
     let eval = UseEvaluator::new(&cfg);
     assert_eq!(eval.global_accept_license(), &["@FREE", "-@EULA"]);
 
-    // @LEFT expands MIT, BSD, DROP, Apache-2.0; -@EXCL negates MIT/BSD/DROP and
-    // double-negates -BSD back into +BSD -> {Apache-2.0, BSD}.
-    let expected_net: BTreeSet<String> = ["Apache-2.0", "BSD"]
+    // Per Portage `LicenseManager.py:100-107`, any `-`-prefixed element inside
+    // `license_groups` (`-BSD` in `EXCL` and `-@EXCL` in `NET`) is skipped as
+    // invalid, so `@NET` expands `@LEFT` = {Apache-2.0, BSD, DROP, MIT}.
+    let expected_net: BTreeSet<String> = ["Apache-2.0", "BSD", "DROP", "MIT"]
         .into_iter()
         .map(str::to_owned)
         .collect();
@@ -516,6 +524,7 @@ fn accepted_licenses_for_applies_wildcards_package_license_and_negations() {
         restrict: "",
         properties: "",
         license: "",
+        build_id: None,
     };
     assert_eq!(
         eval.accepted_licenses_for(&p1, &universe),

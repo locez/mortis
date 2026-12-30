@@ -16,24 +16,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use mortis_pms::PatternOptions;
+
 use crate::StoreError;
 
 pub use parse::{PreservedLib, parse_logical_lines};
-use parse::{grab_file, is_env_blacklisted, is_host_portage_var, parse_ro_distdirs};
+use parse::{is_env_blacklisted, is_host_portage_var, parse_ro_distdirs};
 pub(crate) use paths::join_under;
+pub use paths::load_sync_repos;
 use paths::{
-    add_portdir_to_expand_map, build_builtin_expand_map, join_eroot, load_env_files,
-    load_make_conf, load_make_globals, load_token_map, normalize_root_path, resolve_eprefix,
-    resolve_eprefix_layered, resolve_global_config, resolve_gpg_dir,
+    add_portdir_to_expand_map, build_builtin_expand_map, eval_single_env_files, join_eroot,
+    load_arch_list, load_env_file_sources, load_make_conf, load_make_globals, load_token_map,
+    normalize_root_path, resolve_eprefix, resolve_eprefix_layered, resolve_global_config,
+    resolve_gpg_dir,
 };
-use pkg_env::promote_global_package_env;
+pub(crate) use pkg_env::eval_env_file_sequence;
 pub use pkg_env::{
     DEFAULT_FETCH_RESUME_MIN_SIZE, GLOBAL_ONLY_VARS, apply_incremental_paths, is_global_only_var,
     parse_fetch_resume_min_size,
 };
+use pkg_env::{promote_global_package_env, promote_global_package_rules};
 use profile::{
-    collect_package_provided, collect_profile_only_vars, load_profiles, load_repo_profile_rules,
-    merge_effective_vars, parse_pair_rules,
+    collect_package_provided, collect_profile_only_vars, grab_mask_atoms, load_profiles,
+    load_repo_profile_rules, merge_effective_vars, parse_pair_rules,
 };
 use repos::{apply_portage_rsync_extra_opts, load_binrepos_conf, load_repos_conf};
 pub use set_plugin::{PortageSetExpander, SetPluginExpander};
@@ -42,7 +47,7 @@ use sets::load_sets;
 pub use updates::{RepoUpdates, UpdateEntry};
 
 /// Portage incremental variables (`portage/const.py` `INCREMENTALS`).
-pub const INCREMENTALS: [&str; 13] = [
+pub const INCREMENTALS: [&str; 12] = [
     "ACCEPT_KEYWORDS",
     "CONFIG_PROTECT",
     "CONFIG_PROTECT_MASK",
@@ -55,7 +60,6 @@ pub const INCREMENTALS: [&str; 13] = [
     "USE_EXPAND_HIDDEN",
     "USE_EXPAND_IMPLICIT",
     "USE_EXPAND_UNPREFIXED",
-    "ACCEPT_LICENSE",
 ];
 
 /// Default `USE_ORDER` when `make.globals` does not set one.
@@ -253,6 +257,14 @@ pub struct ProfileNode {
     pub eapi: String,
     /// Owning repository name, when inside a known repository.
     pub repo: Option<String>,
+    /// Effective `profile-formats` for this node (`/etc/portage/profile` always
+    /// carries `["profile-bashrcs", "profile-set"]`).
+    pub profile_formats: Vec<String>,
+    /// Whether `::repo` qualifiers are permitted in this node's `package.*` rules
+    /// (`eapi is None` or `"profile-repo-deps"` in `profile_formats`).
+    pub allow_repo_deps: bool,
+    /// Whether `=cat/pkg-ver-BUILD_ID` atoms are permitted in this node's rules.
+    pub allow_build_id: bool,
     /// `true` strictly for user configuration (`/etc/portage/profile` without
     /// an explicit `eapi` file), enabling `USE_EXPAND:` colon syntax.
     pub user_config: bool,
@@ -301,6 +313,10 @@ pub struct ProfileNode {
 pub struct RepoProfileRules {
     /// Repository name.
     pub repo: String,
+    /// Whether `::repo` qualifiers are permitted in `<repo>/profiles/package.*`.
+    pub allow_repo_deps: bool,
+    /// Whether build-ID atoms are permitted in `<repo>/profiles/package.*`.
+    pub allow_build_id: bool,
     /// `<repo>/profiles/make.defaults` variables.
     pub make_defaults: BTreeMap<String, String>,
     /// `<repo>/profiles/package.mask`.
@@ -446,6 +462,14 @@ pub struct PortageConfig {
     pub user_package_env: Vec<(String, Vec<String>)>,
     /// Parsed `/etc/portage/env/<relpath>` files.
     pub env_files: BTreeMap<String, BTreeMap<String, String>>,
+    /// Base `expand_map` snapshot (post-`make.conf` & `*/*` `package.env`) used
+    /// for sequential per-package `package.env` evaluation (`config.py:2294`).
+    pub env_expand_map: BTreeMap<String, String>,
+    /// Raw `/etc/portage/env/<relpath>` file paths and contents for cross-file
+    /// `${VAR}` expansion across matched env files (`config.py:2287-2324`).
+    pub env_file_sources: BTreeMap<String, (PathBuf, String)>,
+    /// Effective `PROFILE_ONLY_VARIABLES` set for filtering re-evaluated env files.
+    pub profile_only_vars: BTreeSet<String>,
     /// Cascaded `package.provided` CPV strings from all profiles.
     pub package_provided: Vec<String>,
     /// Merged `profiles/license_groups` across active repos.
@@ -530,7 +554,7 @@ impl PortageConfig {
         } else {
             let mut peek_scope = prelim_expand.clone();
             peek_scope.extend(make_globals.iter().map(|(k, v)| (k.clone(), v.clone())));
-            let peek_conf = load_make_conf(&config_root, &etc_portage, &peek_scope)?;
+            let peek_conf = load_make_conf(&config_root, &etc_portage, &mut peek_scope)?;
             match peek_conf
                 .get("ROOT")
                 .map(|s| s.trim())
@@ -580,66 +604,82 @@ impl PortageConfig {
         let mut globals_expand = base_expand.clone();
         globals_expand.extend(make_globals.iter().map(|(k, v)| (k.clone(), v.clone())));
 
-        let profiles = load_profiles(
+        // Match Portage `config.py:680-718`: thread one mutable raw `expand_map`
+        // across profiles (popping `USE` before each profile) directly into `make.conf`.
+        let mut expand_map = globals_expand.clone();
+        let mut profiles = load_profiles(
             &effective_opts,
             &etc_portage,
             &repos,
-            &globals_expand,
+            &mut expand_map,
             &mut warnings,
         )?;
         let profile_only_vars = collect_profile_only_vars(&make_globals, &profiles);
 
-        // Stack non-`USE` `INCREMENTALS` across `make.globals` and cascading
-        // profiles on top of built-in location/repo vars so `make.conf`
-        // expansions like `DISTDIR="${EPREFIX}/..."` and `FEATURES="${FEATURES} test"`
-        // see both built-ins and stacked profile defaults (Portage `config.py`).
-        let mut defaults_scope = base_expand.clone();
-        defaults_scope.extend(merge_effective_vars(
-            &make_globals,
-            &profiles,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-        ));
-        // Prevent `USE="${USE} ..."` in make.conf from pulling a child
-        // profile's `-*` into the conf layer and wiping parent/pkginternal USE.
-        defaults_scope.remove("USE");
-        let mut make_conf = load_make_conf(&config_root, &etc_portage, &defaults_scope)?;
+        let mut make_conf = load_make_conf(&config_root, &etc_portage, &mut expand_map)?;
         // Per Portage `config.py:722-754`, strip `__*` local vars, blacklisted
         // vars, and `PROFILE_ONLY_VARIABLES` from user `make.conf` and `env`.
         make_conf.retain(|k, _| {
             !k.starts_with("__") && !profile_only_vars.contains(k) && !is_env_blacklisted(k)
         });
 
-        // Load `package.env` + `/etc/portage/env/*` before `merge_effective_vars`
-        // so exact `*/*` entries are promoted into `make_conf` (`conf` layer,
-        // Portage `config.py:884-908`).
-        let mut user_package_env = parse_pair_rules(&etc_portage.join("package.env"), true)?;
-        let build_env_file_scope = |mc: &BTreeMap<String, String>| {
-            let mut scope = base_expand.clone();
-            scope.extend(merge_effective_vars(
-                &make_globals,
-                &profiles,
-                mc,
-                &BTreeMap::new(),
-            ));
-            if let Some(u) = mc.get("USE") {
-                scope.insert("USE".to_owned(), u.clone());
-            } else {
-                scope.remove("USE");
-            }
-            scope
-        };
-        let env_file_scope = build_env_file_scope(&make_conf);
-        let mut env_files = load_env_files(
-            &etc_portage.join("env"),
-            &env_file_scope,
-            &profile_only_vars,
+        let mut user_package_use = parse_pair_rules(&etc_portage.join("package.use"), true)?;
+        let user_mask_opts = PatternOptions::user_config();
+        let user_package_mask = grab_mask_atoms(
+            &etc_portage.join("package.mask"),
+            true,
+            user_mask_opts,
+            &mut warnings,
         )?;
-        if promote_global_package_env(&mut user_package_env, &env_files, &mut make_conf)
-            && !user_package_env.is_empty()
-        {
-            let refreshed = build_env_file_scope(&make_conf);
-            env_files = load_env_files(&etc_portage.join("env"), &refreshed, &profile_only_vars)?;
+        let user_package_unmask = grab_mask_atoms(
+            &etc_portage.join("package.unmask"),
+            true,
+            user_mask_opts,
+            &mut warnings,
+        )?;
+        // Per Portage `KeywordsManager.py:72-99`, load legacy `/etc/portage/package.keywords`
+        // before `/etc/portage/package.accept_keywords`.
+        let mut user_package_keywords =
+            parse_pair_rules(&etc_portage.join("package.keywords"), true)?;
+        user_package_keywords.extend(parse_pair_rules(
+            &etc_portage.join("package.accept_keywords"),
+            true,
+        )?);
+        let mut user_package_license =
+            parse_pair_rules(&etc_portage.join("package.license"), true)?;
+        let mut user_package_properties =
+            parse_pair_rules(&etc_portage.join("package.properties"), true)?;
+        let mut user_package_accept_restrict =
+            parse_pair_rules(&etc_portage.join("package.accept_restrict"), true)?;
+        let mut user_package_env = parse_pair_rules(&etc_portage.join("package.env"), true)?;
+
+        // Per Portage `config.py:831-918`: apply `*/*` from
+        // `package.{use,license,properties,accept_restrict}` into `conf` FIRST,
+        // then promote `*/*` `package.env` SECOND (updating `expand_map`).
+        promote_global_package_rules(
+            &mut profiles,
+            &mut user_package_use,
+            &mut user_package_license,
+            &mut user_package_properties,
+            &mut user_package_accept_restrict,
+            &mut make_conf,
+        );
+        let env_file_sources = load_env_file_sources(&etc_portage.join("env"))?;
+        let mut env_files =
+            eval_single_env_files(&env_file_sources, &expand_map, &profile_only_vars)?;
+        if promote_global_package_env(
+            &mut user_package_env,
+            &env_files,
+            &env_file_sources,
+            &mut expand_map,
+            &profile_only_vars,
+            &mut make_conf,
+        ) {
+            env_files = eval_single_env_files(&env_file_sources, &expand_map, &profile_only_vars)?;
+        }
+        let arch_list = load_arch_list(&repos, &main_repo, &etc_portage)?;
+        if !arch_list.is_empty() {
+            make_conf.insert("PORTAGE_ARCHLIST".to_owned(), arch_list.join(" "));
         }
 
         let eprefix =
@@ -694,32 +734,22 @@ impl PortageConfig {
                 repo_updates.insert(repo.name.clone(), RepoUpdates { entries: per_repo });
             }
         }
-        // Per Portage `LicenseManager.py:24-27`, also load profile-dir and
-        // `/etc/portage/license_groups`.
-        for node in &profiles {
-            load_token_map(&node.path.join("license_groups"), &mut license_groups)?;
-        }
+        // Per Portage `LicenseManager.py:24-27`: load `license_groups` ONLY
+        // from `<repo>/profiles` and `/etc/portage` (never `<make.profile>` or
+        // `/etc/portage/profile`), and warn on `-`-prefixed tokens (`L100-107`).
         load_token_map(&etc_portage.join("license_groups"), &mut license_groups)?;
+        for (group, members) in &license_groups {
+            for tok in members {
+                if tok.starts_with('-') {
+                    warnings.push(format!(
+                        "Skipping invalid element {tok} in license group '{group}'"
+                    ));
+                }
+            }
+        }
         let updates = RepoUpdates {
             entries: update_entries,
         };
-
-        let user_package_use = parse_pair_rules(&etc_portage.join("package.use"), true)?;
-        let user_package_mask = grab_file(&etc_portage.join("package.mask"), true)?;
-        let user_package_unmask = grab_file(&etc_portage.join("package.unmask"), true)?;
-        // Per Portage `KeywordsManager.py:72-99`, load legacy `/etc/portage/package.keywords`
-        // before `/etc/portage/package.accept_keywords`.
-        let mut user_package_keywords =
-            parse_pair_rules(&etc_portage.join("package.keywords"), true)?;
-        user_package_keywords.extend(parse_pair_rules(
-            &etc_portage.join("package.accept_keywords"),
-            true,
-        )?);
-        let user_package_license = parse_pair_rules(&etc_portage.join("package.license"), true)?;
-        let user_package_properties =
-            parse_pair_rules(&etc_portage.join("package.properties"), true)?;
-        let user_package_accept_restrict =
-            parse_pair_rules(&etc_portage.join("package.accept_restrict"), true)?;
 
         let mut custom_mirrors = BTreeMap::new();
         load_token_map(&etc_portage.join("mirrors"), &mut custom_mirrors)?;
@@ -807,6 +837,9 @@ impl PortageConfig {
             user_package_accept_restrict,
             user_package_env,
             env_files,
+            env_expand_map: expand_map,
+            env_file_sources,
+            profile_only_vars,
             package_provided,
             license_groups,
             thirdparty_mirrors,
@@ -883,81 +916,6 @@ impl PortageConfig {
             .map(|s| parse_ro_distdirs(s))
             .unwrap_or_default()
     }
-}
-
-/// Loads all repositories configured in `repos.conf` — including repositories
-/// whose `location` directory does not yet exist on disk — so `mortis sync`
-/// can perform initial clones and completions can list every configured repo.
-///
-/// Returns `(main_repo, repos, warnings)`.
-pub fn load_sync_repos(
-    opts: &LoadOptions,
-) -> Result<(String, Vec<RepoConfig>, Vec<String>), StoreError> {
-    let mut warnings = Vec::new();
-    let config_root = normalize_root_path(&opts.config_root);
-    let etc_portage = join_under(&config_root, "etc/portage");
-    let root_explicit =
-        !opts.root.as_os_str().is_empty() || opts.env_overrides.contains_key("ROOT");
-    let initial_root = if !opts.root.as_os_str().is_empty() {
-        normalize_root_path(&opts.root)
-    } else if let Some(raw) = opts.env_overrides.get("ROOT") {
-        normalize_root_path(Path::new(raw.trim()))
-    } else {
-        PathBuf::from("/")
-    };
-    let env_eprefix = resolve_eprefix(&opts.env_overrides, &BTreeMap::new());
-    let prelim_expand = build_builtin_expand_map(
-        &config_root,
-        &initial_root,
-        &env_eprefix,
-        &opts.env_overrides,
-    );
-    let (make_globals, _) = load_make_globals(
-        &config_root,
-        Path::new("/usr/share/portage/config/make.globals"),
-        &prelim_expand,
-    )
-    .unwrap_or_default();
-    let mut conf_scope = prelim_expand;
-    conf_scope.extend(make_globals.iter().map(|(k, v)| (k.clone(), v.clone())));
-    let make_conf = load_make_conf(&config_root, &etc_portage, &conf_scope).unwrap_or_default();
-    let effective_root = if root_explicit {
-        initial_root
-    } else {
-        match make_conf
-            .get("ROOT")
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => normalize_root_path(Path::new(raw)),
-            None => initial_root,
-        }
-    };
-    let eprefix = resolve_eprefix_layered(&opts.env_overrides, &make_conf, &[], &make_globals);
-    let eroot = join_eroot(&effective_root, &eprefix);
-    let effective_opts = LoadOptions {
-        config_root,
-        root: effective_root,
-        repo_overrides: opts.repo_overrides.clone(),
-        env_overrides: opts.env_overrides.clone(),
-    };
-    let rsync_extra = opts
-        .env_overrides
-        .get("PORTAGE_RSYNC_EXTRA_OPTS")
-        .or_else(|| make_conf.get("PORTAGE_RSYNC_EXTRA_OPTS"))
-        .or_else(|| make_globals.get("PORTAGE_RSYNC_EXTRA_OPTS"))
-        .map(String::as_str);
-    let loaded = load_repos_conf(
-        &effective_opts,
-        &etc_portage,
-        Path::new("/usr/share/portage/config/repos.conf"),
-        &eprefix,
-        &eroot,
-        rsync_extra,
-        true,
-        &mut warnings,
-    )?;
-    Ok((loaded.main_repo, loaded.repos, warnings))
 }
 
 #[cfg(test)]

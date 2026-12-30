@@ -677,6 +677,7 @@ fn par15_use_wildcards_expand_only_underscore_star_patterns() {
         restrict: "",
         properties: "",
         license: "",
+        build_id: None,
     });
     assert!(eff_pos.enabled.contains("bar_a"));
     assert!(eff_pos.enabled.contains("bar_b"));
@@ -702,6 +703,7 @@ fn par15_use_wildcards_expand_only_underscore_star_patterns() {
         restrict: "",
         properties: "",
         license: "",
+        build_id: None,
     });
     assert!(
         eff_neg.enabled.contains("foobar"),
