@@ -57,6 +57,23 @@ fn h5_no_getbinpkg_blocks_features_getbinpkg_and_restores_with_bdeps_auto() {
             .iter()
             .all(|a| a.kind == ActionKind::Ebuild)
     );
+
+    // (3) `--with-bdeps-auto=n` disables automatic bdeps when `--with-bdeps` is unset,
+    // while explicit `--with-bdeps=y` overrides it (`create_depgraph_params.py:98-103`).
+    let mut r_bdeps_auto_off = r_off.clone();
+    r_bdeps_auto_off.with_bdeps_auto = Some(false);
+    let plan_no_auto = Engine::resolve_loaded(&data, &r_bdeps_auto_off);
+    assert!(plan_no_auto.is_resolved(), "{:?}", plan_no_auto.conflict);
+    assert_eq!(cpvs(&plan_no_auto), ["app-misc/target-1.0"]);
+
+    let mut r_bdeps_y = r_bdeps_auto_off;
+    r_bdeps_y.with_bdeps = Some(true);
+    let plan_explicit = Engine::resolve_loaded(&data, &r_bdeps_y);
+    assert!(plan_explicit.is_resolved(), "{:?}", plan_explicit.conflict);
+    assert_eq!(
+        cpvs(&plan_explicit),
+        ["app-misc/target-1.0", "dev-build/tool-1.0"]
+    );
 }
 
 #[test]

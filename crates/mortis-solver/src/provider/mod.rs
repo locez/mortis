@@ -333,7 +333,9 @@ impl<'a> PortageProvider<'a> {
         let binpkgs_on = request.usepkg
             || request.usepkgonly
             || request.remote_binpkgs_enabled(data.config.features.contains("getbinpkg"));
-        let include_vdb_bdeps = request.with_bdeps.unwrap_or(!binpkgs_on);
+        let include_vdb_bdeps = request
+            .with_bdeps
+            .unwrap_or(!binpkgs_on && request.with_bdeps_auto != Some(false));
         let cross_root = broot_vdb.is_some();
         let rebuild_if_new_slot = request.rebuild_if_new_slot.unwrap_or(true);
         let track_new_slots = rebuild_if_new_slot && request.update && request.deep;
@@ -442,7 +444,9 @@ impl<'a> PortageProvider<'a> {
     /// Returns whether installed VDB build-time (`DEPEND`/`BDEPEND`) deps are
     /// tracked for sub-slot bindings and deep resolution.
     pub(crate) fn include_vdb_bdeps(&self) -> bool {
-        self.request.with_bdeps.unwrap_or(!self.binpkgs_enabled())
+        self.request
+            .with_bdeps
+            .unwrap_or(!self.binpkgs_enabled() && self.request.with_bdeps_auto != Some(false))
     }
 
     /// Returns `true` when cross-root (`ROOT != /`) build-host `BROOT` separation is active.

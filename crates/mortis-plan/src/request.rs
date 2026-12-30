@@ -117,8 +117,8 @@ pub struct ResolveRequest {
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub dynamic_deps: bool,
     /// `--autounmask-license[=y|n]`: `None` or `Some(true)` allows license
-    /// changes in [`ConflictReport::config_changes`]; `Some(false)` withholds
-    /// them and sets [`ConflictReport::withheld_license_conflict`] when a
+    /// changes in [`crate::ConflictReport::config_changes`]; `Some(false)` withholds
+    /// them and sets [`crate::ConflictReport::withheld_license_conflict`] when a
     /// required candidate needs a license change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub autounmask_license: Option<bool>,
