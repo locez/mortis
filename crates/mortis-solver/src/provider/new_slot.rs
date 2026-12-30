@@ -1,0 +1,749 @@
+//! Portage `--rebuild-if-new-slot=y` (`_emerge/depgraph.py:2487-2815, 3110-3143`)
+//! probe: checks whether an installed `:=` consumer can migrate onto a newly
+//! available higher-version main slot without conflicting with in-scope reverse
+//! dependencies pinning the older slot.
+
+use std::collections::HashSet;
+use std::rc::Rc;
+
+use mortis_pms::{Cpn, SlotDep, Version, parse_dep_expr};
+
+use super::subslot::BoundSubslotDep;
+use super::{CandidateMeta, PortageProvider};
+use crate::model::{GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi};
+use crate::updates::rewrite_dep_expr;
+
+enum ReplacementParent {
+    Ebuild(usize, Rc<CandidateMeta>),
+    Binpkg(usize, Rc<CandidateMeta>),
+}
+
+impl ReplacementParent {
+    fn meta(&self) -> &Rc<CandidateMeta> {
+        match self {
+            Self::Ebuild(_, m) | Self::Binpkg(_, m) => m,
+        }
+    }
+}
+
+impl PortageProvider<'_> {
+    /// Portage `_slot_operator_update_probe(dep, new_child_slot=True)` parity
+    /// (`_emerge/depgraph.py:2604-2815, 3110-3143`): checks whether `vdb_idx`'s
+    /// preferred replacement can satisfy its `dep.dep_cpn` dependency using a
+    /// visible higher-version candidate in one of `dep.higher_slots` without
+    /// violating in-scope reverse dependencies pinning `(dep.dep_cpn, dep.dep_slot)`.
+    pub(super) fn vdb_can_rebuild_onto_new_slot(
+        &self,
+        vdb_idx: usize,
+        dep: &BoundSubslotDep,
+    ) -> bool {
+        let Some(child_vdb_idx) = self.canonical_vdb_idx_for_slot(&dep.dep_cpn, &dep.dep_slot)
+        else {
+            return false;
+        };
+        if self.is_vdb_cli_excluded(child_vdb_idx) {
+            return false;
+        }
+        let child_vdb_meta = self.cached_vdb_meta(child_vdb_idx);
+        let parent_meta = self.cached_vdb_meta(vdb_idx);
+        let Some(rep) = self.best_parent_replacement(&parent_meta) else {
+            return false;
+        };
+        let rep_exprs = self.replacement_dep_exprs_for_cpn(&rep, &dep.dep_cpn);
+        if rep_exprs.is_empty() {
+            return false;
+        }
+
+        for new_slot in &dep.higher_slots {
+            let Some(new_child) = self.best_higher_slot_candidate(
+                &dep.dep_cpn,
+                new_slot,
+                &child_vdb_meta.cpv.version,
+            ) else {
+                continue;
+            };
+            if !exprs_accept_new_child(&rep_exprs, &dep.dep_cpn, &new_child) {
+                continue;
+            }
+            if !self.is_old_slot_pinned_by_in_scope_vdb(
+                &dep.dep_cpn,
+                &dep.dep_slot,
+                child_vdb_idx,
+                &child_vdb_meta,
+                new_slot,
+                &new_child,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn best_parent_replacement(&self, parent_meta: &CandidateMeta) -> Option<ReplacementParent> {
+        let parent_cpn = parent_meta.cpv.cpn();
+        let parent_slot = parent_meta.slot.slot.as_str();
+        let installed_repo = Some(parent_meta.repo.as_str());
+        let mut best: Option<ReplacementParent> = None;
+
+        for (ri, m) in self.visible_repo_candidates(&parent_cpn, Some(parent_slot)) {
+            if m.cpv.version < parent_meta.cpv.version {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|cur| self.cmp_replacement(&m, cur.meta(), installed_repo).is_lt())
+            {
+                best = Some(ReplacementParent::Ebuild(ri, m));
+            }
+        }
+        for (bi, m) in self.visible_binpkg_candidates(&parent_cpn, Some(parent_slot)) {
+            if m.cpv.version < parent_meta.cpv.version {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|cur| self.cmp_replacement(&m, cur.meta(), installed_repo).is_lt())
+            {
+                best = Some(ReplacementParent::Binpkg(bi, m));
+            }
+        }
+        best
+    }
+
+    fn best_higher_slot_candidate(
+        &self,
+        cpn: &Cpn,
+        slot: &str,
+        min_exclusive_ver: &Version,
+    ) -> Option<Rc<CandidateMeta>> {
+        let mut best: Option<Rc<CandidateMeta>> = None;
+        for (_, m) in self
+            .visible_repo_candidates(cpn, Some(slot))
+            .chain(self.visible_binpkg_candidates(cpn, Some(slot)))
+        {
+            if m.cpv.version > *min_exclusive_ver
+                && best
+                    .as_ref()
+                    .is_none_or(|cur| self.cmp_replacement(&m, cur, None).is_lt())
+            {
+                best = Some(m);
+            }
+        }
+        if let Some(vi) = self.canonical_vdb_idx_for_slot(cpn, slot)
+            && !self.request.empty_tree
+        {
+            let vm = self.cached_vdb_meta(vi);
+            if vm.cpv.version > *min_exclusive_ver
+                && (self.is_vdb_cli_excluded(vi)
+                    || !self.vdb_needs_visible_replacement(vi, &vm, true))
+                && best
+                    .as_ref()
+                    .is_none_or(|cur| vm.cpv.version >= cur.cpv.version)
+            {
+                best = Some(vm);
+            }
+        }
+        best
+    }
+
+    fn replacement_dep_exprs_for_cpn(
+        &self,
+        rep: &ReplacementParent,
+        target_cpn: &Cpn,
+    ) -> Vec<GroundedExpr> {
+        let cross_root = self.is_cross_root();
+        let include_bdeps = self.include_vdb_bdeps();
+        let needle = target_cpn.package.as_str();
+        let mut out = Vec::new();
+        match rep {
+            ReplacementParent::Ebuild(ri, meta) => {
+                let pkg = &self.data.repos.packages[*ri];
+                let pkg_updates = self.updates.for_repo(Some(pkg.repo.as_str()));
+                let dep_is_broot = self.depend_targets_broot(&pkg.eapi);
+                let mut raws = vec![pkg.rdepend.as_str(), pkg.pdepend.as_str()];
+                if !cross_root {
+                    raws.push(pkg.idepend.as_str());
+                }
+                if !dep_is_broot {
+                    raws.push(pkg.depend.as_str());
+                }
+                if !cross_root {
+                    raws.push(pkg.bdepend.as_str());
+                }
+                for raw in raws {
+                    if !raw.contains(needle) {
+                        continue;
+                    }
+                    if let Ok(mut expr) = parse_dep_expr(raw) {
+                        rewrite_dep_expr(pkg_updates, &mut expr);
+                        out.extend(ground_dep_expr_for_eapi(
+                            &expr,
+                            &meta.eff_use.enabled,
+                            &pkg.eapi,
+                        ));
+                    }
+                }
+            }
+            ReplacementParent::Binpkg(bi, meta) => {
+                let pkg = &self.data.binpkgs.packages[*bi];
+                let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
+                let pkg_updates = self.updates.for_repo(pkg_repo);
+                let dep_is_broot = self.depend_targets_broot(&pkg.eapi);
+                let mut raws = vec![pkg.rdepend.as_str(), pkg.pdepend.as_str()];
+                if !cross_root {
+                    raws.push(pkg.idepend.as_str());
+                }
+                if include_bdeps {
+                    if !dep_is_broot {
+                        raws.push(pkg.depend.as_str());
+                    }
+                    if !cross_root {
+                        raws.push(pkg.bdepend.as_str());
+                    }
+                }
+                for raw in raws {
+                    if !raw.contains(needle) {
+                        continue;
+                    }
+                    if let Ok(mut expr) = parse_dep_expr(raw) {
+                        rewrite_dep_expr(pkg_updates, &mut expr);
+                        out.extend(ground_dep_expr_for_eapi(
+                            &expr,
+                            &meta.eff_use.enabled,
+                            &pkg.eapi,
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Memoized Portage `_slot_operator_check_reverse_dependencies` check
+    /// (`_emerge/depgraph.py:2487-2589`): returns `true` if any in-scope
+    /// installed VDB package (reachable from `root_target_slots`, not itself
+    /// upgradable) pins `(dep_cpn, old_slot)` in a way `new_child` cannot satisfy.
+    fn is_old_slot_pinned_by_in_scope_vdb(
+        &self,
+        dep_cpn: &Cpn,
+        old_slot: &str,
+        child_vdb_idx: usize,
+        child_vdb_meta: &CandidateMeta,
+        new_slot: &str,
+        new_child: &CandidateMeta,
+    ) -> bool {
+        let cache_key = (dep_cpn.clone(), old_slot.to_owned(), new_slot.to_owned());
+        if let Some(&cached) = self.state.borrow().new_slot_pinned_cache.get(&cache_key) {
+            return cached;
+        }
+
+        let cross_root = self.is_cross_root();
+        let needle = dep_cpn.package.as_str();
+        let mut pinned = false;
+
+        for (other_idx, other) in self.data.vdb.packages.iter().enumerate() {
+            if other_idx == child_vdb_idx {
+                continue;
+            }
+            let other_meta = self.cached_vdb_meta(other_idx);
+            let other_cpn = other_meta.cpv.cpn();
+            if self.canonical_vdb_idx_for_slot(&other_cpn, &other_meta.slot.slot) != Some(other_idx)
+            {
+                continue;
+            }
+            let live_sub = self.dynamic_vdb_deps(other_idx);
+            let (rdep, pdep, idep) = match &live_sub {
+                Some(sub) => (
+                    sub.rdepend.as_str(),
+                    sub.pdepend.as_str(),
+                    sub.idepend.as_str(),
+                ),
+                None => (
+                    other.rdepend.as_str(),
+                    other.pdepend.as_str(),
+                    other.idepend.as_str(),
+                ),
+            };
+            let fields: [&str; 3] = if cross_root {
+                [rdep, pdep, ""]
+            } else {
+                [rdep, pdep, idep]
+            };
+            if !fields.iter().any(|raw| raw.contains(needle)) {
+                continue;
+            }
+            // Portage `depgraph.py:2546`: if `other` itself has a higher-version
+            // visible upgrade in its slot, ignore its old dep.
+            if !self.is_vdb_cli_excluded(other_idx)
+                && self
+                    .visible_repo_candidates(&other_cpn, Some(&other_meta.slot.slot))
+                    .chain(self.visible_binpkg_candidates(&other_cpn, Some(&other_meta.slot.slot)))
+                    .any(|(_, m)| m.cpv.version > other_meta.cpv.version)
+            {
+                continue;
+            }
+
+            let other_repo = (!other.repo.is_empty()).then_some(other.repo.as_str());
+            let other_updates = self.updates.for_repo(other_repo);
+            let mut pins_old = false;
+            let mut had_relaxed_slot_op = false;
+            for raw in fields {
+                if !raw.contains(needle) {
+                    continue;
+                }
+                let Ok(mut expr) = parse_dep_expr(raw) else {
+                    continue;
+                };
+                rewrite_dep_expr(other_updates, &mut expr);
+                let grounded = ground_dep_expr(&expr, &other_meta.eff_use.enabled);
+                let (hard_pin, relaxed) =
+                    exprs_pin_old_slot(&grounded, dep_cpn, child_vdb_meta, new_child);
+                if hard_pin {
+                    pins_old = true;
+                    break;
+                }
+                had_relaxed_slot_op |= relaxed;
+            }
+            // If `other` had a built `:old_slot/sub=` dep whose live ebuild
+            // explicitly pins `:old_slot=` (e.g. `dev-libs/foo:1=`), it cannot
+            // migrate onto `new_child`.
+            if !pins_old
+                && had_relaxed_slot_op
+                && let Some(rep) = self.best_parent_replacement(&other_meta)
+            {
+                let rep_exprs = self.replacement_dep_exprs_for_cpn(&rep, dep_cpn);
+                if !rep_exprs.is_empty() && !exprs_accept_new_child(&rep_exprs, dep_cpn, new_child)
+                {
+                    pins_old = true;
+                }
+            }
+            if pins_old && self.is_vdb_reachable_from_root_targets(other_idx) {
+                pinned = true;
+                break;
+            }
+        }
+
+        self.state
+            .borrow_mut()
+            .new_slot_pinned_cache
+            .insert(cache_key, pinned);
+        pinned
+    }
+
+    fn is_vdb_reachable_from_root_targets(&self, start_vdb_idx: usize) -> bool {
+        let start_meta = self.cached_vdb_meta(start_vdb_idx);
+        if self
+            .root_target_slots
+            .contains(&(start_meta.cpv.cpn(), start_meta.slot.slot.clone()))
+        {
+            return true;
+        }
+        let cross_root = self.is_cross_root();
+        let mut visited: HashSet<usize> = HashSet::from([start_vdb_idx]);
+        let mut frontier: Vec<usize> = vec![start_vdb_idx];
+        for _ in 0..8 {
+            if frontier.is_empty() {
+                break;
+            }
+            let mut next_frontier = Vec::new();
+            for cur_idx in frontier {
+                let cur_meta = self.cached_vdb_meta(cur_idx);
+                let cur_cpn = cur_meta.cpv.cpn();
+                let needle = cur_cpn.package.as_str();
+                for (cand_idx, cand) in self.data.vdb.packages.iter().enumerate() {
+                    if visited.contains(&cand_idx) {
+                        continue;
+                    }
+                    let live_sub = self.dynamic_vdb_deps(cand_idx);
+                    let (rdep, pdep, idep) = match &live_sub {
+                        Some(sub) => (
+                            sub.rdepend.as_str(),
+                            sub.pdepend.as_str(),
+                            sub.idepend.as_str(),
+                        ),
+                        None => (
+                            cand.rdepend.as_str(),
+                            cand.pdepend.as_str(),
+                            cand.idepend.as_str(),
+                        ),
+                    };
+                    let fields: [&str; 3] = if cross_root {
+                        [rdep, pdep, ""]
+                    } else {
+                        [rdep, pdep, idep]
+                    };
+                    if !fields.iter().any(|raw| raw.contains(needle)) {
+                        continue;
+                    }
+                    let cand_meta = self.cached_vdb_meta(cand_idx);
+                    let cand_repo = (!cand.repo.is_empty()).then_some(cand.repo.as_str());
+                    let cand_updates = self.updates.for_repo(cand_repo);
+                    let mentions_cur = fields.iter().any(|raw| {
+                        raw.contains(needle)
+                            && parse_dep_expr(raw).is_ok_and(|mut expr| {
+                                rewrite_dep_expr(cand_updates, &mut expr);
+                                let grounded = ground_dep_expr(&expr, &cand_meta.eff_use.enabled);
+                                exprs_match_meta(&grounded, &cur_cpn, &cur_meta)
+                            })
+                    });
+                    if !mentions_cur {
+                        continue;
+                    }
+                    if self
+                        .root_target_slots
+                        .contains(&(cand_meta.cpv.cpn(), cand_meta.slot.slot.clone()))
+                    {
+                        return true;
+                    }
+                    visited.insert(cand_idx);
+                    next_frontier.push(cand_idx);
+                }
+            }
+            frontier = next_frontier;
+        }
+        false
+    }
+}
+
+fn exprs_accept_new_child(
+    exprs: &[GroundedExpr],
+    dep_cpn: &Cpn,
+    new_child: &CandidateMeta,
+) -> bool {
+    let (matched, rejected) = scan_accept_new_child(exprs, dep_cpn, new_child);
+    matched && !rejected
+}
+
+fn scan_accept_new_child(
+    exprs: &[GroundedExpr],
+    dep_cpn: &Cpn,
+    new_child: &CandidateMeta,
+) -> (bool, bool) {
+    let mut matched = false;
+    let mut rejected = false;
+    for expr in exprs {
+        match expr {
+            GroundedExpr::Atom(a) if a.cpn == *dep_cpn => {
+                if a.blocker.is_blocker() {
+                    if new_child.matches_atom(a) {
+                        rejected = true;
+                    }
+                } else if new_child.matches_atom(a) {
+                    matched = true;
+                } else {
+                    rejected = true;
+                }
+            }
+            GroundedExpr::Atom(_) => {}
+            GroundedExpr::AllOf(v) => {
+                let (m, r) = scan_accept_new_child(v, dep_cpn, new_child);
+                matched |= m;
+                rejected |= r;
+            }
+            GroundedExpr::AnyOf(branches) => {
+                let mut any_branch_matched = false;
+                let mut all_branches_rejected = !branches.is_empty();
+                for br in branches {
+                    let (m, r) =
+                        scan_accept_new_child(std::slice::from_ref(br), dep_cpn, new_child);
+                    if m && !r {
+                        any_branch_matched = true;
+                    }
+                    if !r {
+                        all_branches_rejected = false;
+                    }
+                }
+                if any_branch_matched {
+                    matched = true;
+                } else if all_branches_rejected {
+                    rejected = true;
+                }
+            }
+        }
+    }
+    (matched, rejected)
+}
+
+fn exprs_pin_old_slot(
+    exprs: &[GroundedExpr],
+    dep_cpn: &Cpn,
+    child_vdb_meta: &CandidateMeta,
+    new_child: &CandidateMeta,
+) -> (bool, bool) {
+    let mut hard_pin = false;
+    let mut relaxed_slot_op = false;
+    for expr in exprs {
+        match expr {
+            GroundedExpr::Atom(a) if !a.blocker.is_blocker() && a.cpn == *dep_cpn => {
+                if !child_vdb_meta.matches_atom(a) {
+                    continue;
+                }
+                if matches!(a.slot, Some(SlotDep::SlotSubslotEqual(_, _))) {
+                    let mut stripped = a.as_ref().clone();
+                    stripped.slot = Some(SlotDep::Equal);
+                    if new_child.matches_atom(&stripped) {
+                        relaxed_slot_op = true;
+                    } else {
+                        hard_pin = true;
+                    }
+                } else if !new_child.matches_atom(a) {
+                    hard_pin = true;
+                }
+            }
+            GroundedExpr::Atom(_) => {}
+            GroundedExpr::AllOf(v) => {
+                let (h, r) = exprs_pin_old_slot(v, dep_cpn, child_vdb_meta, new_child);
+                hard_pin |= h;
+                relaxed_slot_op |= r;
+            }
+            GroundedExpr::AnyOf(branches) => {
+                let mut all_pin = !branches.is_empty();
+                let mut any_relaxed = false;
+                for br in branches {
+                    let (h, r) = exprs_pin_old_slot(
+                        std::slice::from_ref(br),
+                        dep_cpn,
+                        child_vdb_meta,
+                        new_child,
+                    );
+                    if !h {
+                        all_pin = false;
+                    }
+                    any_relaxed |= r;
+                }
+                if all_pin {
+                    hard_pin = true;
+                }
+                relaxed_slot_op |= any_relaxed;
+            }
+        }
+    }
+    (hard_pin, relaxed_slot_op)
+}
+
+fn exprs_match_meta(exprs: &[GroundedExpr], target_cpn: &Cpn, target: &CandidateMeta) -> bool {
+    exprs.iter().any(|g| match g {
+        GroundedExpr::Atom(a) => {
+            !a.blocker.is_blocker() && a.cpn == *target_cpn && target.matches_atom(a)
+        }
+        GroundedExpr::AllOf(v) | GroundedExpr::AnyOf(v) => exprs_match_meta(v, target_cpn, target),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use mortis_plan::ResolveRequest;
+    use mortis_store::cache::load_repos;
+    use mortis_store::config::{PortageConfig, PortageSetExpander, ProfileNode, RepoConfig};
+    use mortis_store::packages::BinpkgIndex;
+    use mortis_store::vdb::load_vdb;
+
+    use crate::SolverData;
+    use crate::provider::PortageProvider;
+    use crate::provider::exclude::ResolveFilters;
+    use crate::provider::subslot::built_vdb_use_sets;
+    use crate::sets::SetExpansionCache;
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, Ordering::Relaxed);
+            let p = std::env::temp_dir().join(format!(
+                "mortis-new-slot-test-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_vdb_entry(
+        root: &Path,
+        cat: &str,
+        pf: &str,
+        eapi: &str,
+        slot: &str,
+        iuse: &str,
+        iuse_eff: Option<&str>,
+        use_str: &str,
+        rdepend: &str,
+    ) {
+        let dir = root.join("var/db/pkg").join(cat).join(pf);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("EAPI"), format!("{eapi}\n")).unwrap();
+        fs::write(dir.join("SLOT"), format!("{slot}\n")).unwrap();
+        fs::write(dir.join("repository"), "gentoo\n").unwrap();
+        fs::write(dir.join("KEYWORDS"), "amd64\n").unwrap();
+        fs::write(dir.join("IUSE"), format!("{iuse}\n")).unwrap();
+        if let Some(eff) = iuse_eff {
+            fs::write(dir.join("IUSE_EFFECTIVE"), format!("{eff}\n")).unwrap();
+        }
+        fs::write(dir.join("USE"), format!("{use_str}\n")).unwrap();
+        fs::write(dir.join("RDEPEND"), format!("{rdepend}\n")).unwrap();
+        fs::write(dir.join("COUNTER"), "1\n").unwrap();
+    }
+
+    fn write_md5_entry(repo: &Path, cat: &str, pf: &str, slot: &str, rdepend: &str) {
+        let path = repo.join("metadata/md5-cache").join(cat).join(pf);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(
+            path,
+            format!("EAPI=8\nSLOT={slot}\nKEYWORDS=amd64\nLICENSE=MIT\nRDEPEND={rdepend}\n"),
+        )
+        .unwrap();
+    }
+
+    fn minimal_config(repo_dir: &Path, world: &[&str]) -> PortageConfig {
+        let mut p = ProfileNode {
+            eapi: "8".into(),
+            ..Default::default()
+        };
+        p.make_defaults.insert("ARCH".into(), "amd64".into());
+        p.make_defaults
+            .insert("ACCEPT_KEYWORDS".into(), "amd64".into());
+        let mut cfg = PortageConfig {
+            main_repo: "gentoo".into(),
+            repos: vec![RepoConfig {
+                name: "gentoo".into(),
+                location: repo_dir.to_path_buf(),
+                priority: -1000,
+                ..RepoConfig::default()
+            }],
+            vars: BTreeMap::from([
+                ("ARCH".into(), "amd64".into()),
+                ("ACCEPT_KEYWORDS".into(), "amd64".into()),
+                ("ACCEPT_LICENSE".into(), "*".into()),
+                ("ACCEPT_PROPERTIES".into(), "*".into()),
+                ("ACCEPT_RESTRICT".into(), "*".into()),
+            ]),
+            profiles: vec![p],
+            ..Default::default()
+        };
+        cfg.sets.selected = world.iter().map(|s| (*s).to_owned()).collect();
+        cfg
+    }
+
+    #[test]
+    fn h3_rebuild_if_new_slot_false_hook_disables_new_slot_rebuild() {
+        let tmp = TempDir::new("h3-hook");
+        let root = tmp.0.join("root");
+        let repo = tmp.0.join("gentoo");
+        write_vdb_entry(&root, "dev-libs", "foo-1.0", "8", "1/1", "", None, "", "");
+        write_vdb_entry(
+            &root,
+            "app-misc",
+            "bar-1.0",
+            "8",
+            "0",
+            "",
+            None,
+            "",
+            "dev-libs/foo:1/1=",
+        );
+        write_md5_entry(&repo, "dev-libs", "foo-1.0", "1/1", "");
+        write_md5_entry(&repo, "dev-libs", "foo-2.0", "2/2", "");
+        write_md5_entry(&repo, "app-misc", "bar-1.0", "0", "dev-libs/foo:=");
+
+        let cfg = minimal_config(&repo, &["app-misc/bar"]);
+        let vdb = load_vdb(&root).unwrap();
+        let repos = load_repos(&cfg).unwrap();
+        let data = SolverData {
+            config: cfg,
+            vdb,
+            repos,
+            binpkgs: BinpkgIndex::default(),
+        };
+        let req = ResolveRequest {
+            targets: vec!["@world".into()],
+            update: true,
+            deep: true,
+            ..Default::default()
+        };
+        let (filters, _) = ResolveFilters::from_request(&req).unwrap();
+        let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
+
+        // Default `rebuild_if_new_slot == true`: rebuilds bar onto foo:2.
+        let p_on = PortageProvider::new(&data, &req, filters.clone(), None, &mut set_cache);
+        assert!(p_on.rebuild_if_new_slot);
+        let (res_on, _) = p_on.solve_and_order(&mut set_cache);
+        let cpvs_on: Vec<String> = res_on
+            .unwrap()
+            .0
+            .actions
+            .into_iter()
+            .map(|a| a.cpv)
+            .collect();
+        assert_eq!(cpvs_on, ["dev-libs/foo-2.0", "app-misc/bar-1.0"]);
+
+        // Toggling `rebuild_if_new_slot = false` suppresses the rebuild cleanly.
+        let mut p_off = PortageProvider::new(&data, &req, filters, None, &mut set_cache);
+        p_off.rebuild_if_new_slot = false;
+        let (res_off, _) = p_off.solve_and_order(&mut set_cache);
+        assert!(
+            res_off.unwrap().0.actions.is_empty(),
+            "rebuild_if_new_slot=false must not rebuild onto new slot"
+        );
+    }
+
+    #[test]
+    fn m1_built_vdb_use_sets_ignores_stale_iuse_effective_and_gates_eapi5() {
+        let tmp = TempDir::new("m1-iuse");
+        let root = tmp.0.join("root");
+        write_vdb_entry(
+            &root,
+            "app-misc",
+            "e8-1.0",
+            "8",
+            "0",
+            "ssl",
+            Some("stale_flag"),
+            "ssl new_implicit built_implicit",
+            "",
+        );
+        write_vdb_entry(
+            &root,
+            "app-misc",
+            "e4-1.0",
+            "4",
+            "0",
+            "ssl",
+            None,
+            "ssl undeclared_e4",
+            "",
+        );
+        let vdb = load_vdb(&root).unwrap();
+        let profile_iuse = BTreeSet::from(["amd64".to_owned(), "new_implicit".to_owned()]);
+
+        let vdb8 = vdb.packages.iter().find(|p| p.cpv.package == "e8").unwrap();
+        let (eff8, en8) = built_vdb_use_sets(vdb8, &profile_iuse);
+        assert!(
+            !eff8.contains("stale_flag"),
+            "must ignore stale IUSE_EFFECTIVE"
+        );
+        assert!(eff8.contains("new_implicit") && eff8.contains("built_implicit"));
+        assert!(
+            en8.contains("ssl") && en8.contains("new_implicit") && en8.contains("built_implicit")
+        );
+
+        let vdb4 = vdb.packages.iter().find(|p| p.cpv.package == "e4").unwrap();
+        let (eff4, en4) = built_vdb_use_sets(vdb4, &profile_iuse);
+        assert!(!eff4.contains("undeclared_e4"));
+        assert!(!en4.contains("undeclared_e4"));
+        assert!(en4.contains("ssl"));
+    }
+}

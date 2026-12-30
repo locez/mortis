@@ -1,7 +1,7 @@
 //! Cross-root (`ROOT != /`) build-host `BROOT` VDB loader and
 //! `BDEPEND`/`IDEPEND` satisfaction checks (D-03).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
@@ -9,8 +9,9 @@ use mortis_plan::PlanError;
 use mortis_pms::Cpn;
 use mortis_store::config::PortageConfig;
 use mortis_store::use_eval::UseEvaluator;
-use mortis_store::vdb::{VdbIndex, VdbPkg, load_vdb};
+use mortis_store::vdb::{VdbIndex, load_vdb};
 
+use super::subslot::built_vdb_use_sets;
 use crate::model::{GroundedAtom, GroundedExpr};
 use crate::updates::{ScopedUpdates, build_effective_vdb_index, vdb_indices_for_effective_cpn};
 
@@ -83,6 +84,19 @@ pub(crate) fn is_cross_root(config: &PortageConfig) -> bool {
         return false;
     }
     broot_eroot(config) != eroot
+}
+
+/// Returns `true` when build-time `DEPEND` for an `eapi` package targets host
+/// `BROOT` rather than target `ROOT` under cross-root (`ROOT != /`).
+///
+/// - Single-root (`!is_cross_root(config)`): always `false`.
+/// - Cross-root EAPI 0–6 (no `BDEPEND` in PMS; Portage `_emerge/depgraph.py:4238-4241`):
+///   `DEPEND` always targets host `BROOT` regardless of `SYSROOT`.
+/// - Cross-root EAPI 7+: kept on target `ROOT` until full `--sysroot` / `ESYSROOT`
+///   and multi-root `BROOT`/`SYSROOT` merge planning lands (`docs/COMPATIBILITY.md` §5;
+///   see `crates/mortis-solver/tests/binpkg_parity.rs`).
+pub(crate) fn depend_targets_broot(config: &PortageConfig, eapi: &str) -> bool {
+    is_cross_root(config) && eapi.parse::<u32>().unwrap_or(0) < 7
 }
 
 /// Loads a fresh host `BROOT` VDB snapshot for `config` when cross-root is
@@ -182,7 +196,7 @@ impl BrootResolver {
             .any(|&vi| {
                 let pkg = &self.vdb.packages[vi];
                 let (eff_cpv, eff_slot) = updates.effective_vdb_cpv_slot(pkg);
-                let (eff_iuse, enabled) = broot_vdb_use_sets(pkg, profile_iuse);
+                let (eff_iuse, enabled) = built_vdb_use_sets(pkg, profile_iuse);
                 atom.matches_full(
                     &eff_cpv,
                     &eff_slot,
@@ -192,29 +206,6 @@ impl BrootResolver {
                 )
             })
     }
-}
-
-fn broot_vdb_use_sets(
-    vdb: &VdbPkg,
-    profile_iuse: &BTreeSet<String>,
-) -> (BTreeSet<String>, BTreeSet<String>) {
-    let explicit: BTreeSet<String> = vdb.iuse.iter().map(|e| e.flag.clone()).collect();
-    let mut eff_iuse = vdb.iuse_effective.clone().unwrap_or_else(|| {
-        let mut s = explicit.clone();
-        s.extend(profile_iuse.iter().cloned());
-        if vdb.eapi.parse::<u32>().unwrap_or(0) >= 5 {
-            s.extend(vdb.use_enabled.iter().cloned());
-        }
-        s
-    });
-    eff_iuse.extend(explicit);
-    let enabled: BTreeSet<String> = vdb
-        .use_enabled
-        .iter()
-        .filter(|f| eff_iuse.contains(*f))
-        .cloned()
-        .collect();
-    (eff_iuse, enabled)
 }
 
 fn format_grounded_expr(expr: &GroundedExpr) -> String {

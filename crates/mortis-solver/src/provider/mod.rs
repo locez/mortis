@@ -8,6 +8,7 @@ mod candidates;
 mod encode;
 pub(crate) mod exclude;
 mod graph_bfs;
+mod new_slot;
 mod rdep_guard;
 mod resolvo_impl;
 mod solve;
@@ -173,6 +174,10 @@ pub(super) struct ProviderState {
         HashMap<usize, Vec<(usize, Vec<crate::model::GroundedExpr>)>>,
     /// Memoized `--dynamic-deps` live substitutions keyed by `vdb_idx`.
     pub(super) dynamic_vdb_deps_cache: HashMap<usize, Option<Rc<SubstitutedDeps>>>,
+    /// Memoized `--rebuild-if-new-slot` reverse-dependency pin checks keyed by
+    /// `(dep_cpn, old_slot, new_slot)` (`true` = an in-scope installed consumer
+    /// pins `old_slot`, suppressing speculative new-slot rebuilds).
+    pub(super) new_slot_pinned_cache: HashMap<(Cpn, String, String), bool>,
 }
 
 /// Result of Stage A + Stage B resolution (`OrderedPlan` or `ConflictReport` plus timings).
@@ -233,6 +238,10 @@ pub(crate) struct PortageProvider<'a> {
     /// that were selected only by atoms with visible repo ebuilds and banned
     /// for re-solve so CDCL picks a valid fallback or emits the real conflict.
     pub(super) banned_unequiv_binpkg_idxs: HashSet<usize>,
+    /// Whether `--rebuild-if-new-slot` is active (Portage default `true`:
+    /// `_emerge/create_depgraph_params.py:131-133`).
+    /// Wave 2 hook: initialize from `request.rebuild_if_new_slot.unwrap_or(true)`.
+    pub(crate) rebuild_if_new_slot: bool,
     /// Interior-mutable interning and evaluation caches (single-threaded solver).
     pub(super) state: RefCell<ProviderState>,
 }
@@ -305,6 +314,9 @@ impl<'a> PortageProvider<'a> {
             || data.config.features.contains("getbinpkg");
         let include_vdb_bdeps = request.with_bdeps.unwrap_or(!binpkgs_on);
         let cross_root = broot_vdb.is_some();
+        // Wave 2 hook: wire `request.rebuild_if_new_slot.unwrap_or(true)`.
+        let rebuild_if_new_slot = true;
+        let track_new_slots = rebuild_if_new_slot && request.update && request.deep;
         let (subslot_bindings, vdb_bindings_by_idx) = collect_subslot_bindings(
             data,
             &updates,
@@ -313,6 +325,7 @@ impl<'a> PortageProvider<'a> {
             vdb_effective_by_cpn.as_ref(),
             include_vdb_bdeps,
             cross_root,
+            track_new_slots,
         );
         let world = WorldMatcher::from_config(
             &data.config,
@@ -362,6 +375,7 @@ impl<'a> PortageProvider<'a> {
             complete_graph_vdb_idxs: HashSet::new(),
             complete_graph_guard_exprs: HashMap::new(),
             banned_unequiv_binpkg_idxs: HashSet::new(),
+            rebuild_if_new_slot,
             state: RefCell::new(ProviderState {
                 arena,
                 slot_candidates: HashMap::new(),
@@ -378,6 +392,7 @@ impl<'a> PortageProvider<'a> {
                 required_graph_slots: None,
                 vdb_kept_dependents_cache: HashMap::new(),
                 dynamic_vdb_deps_cache: HashMap::new(),
+                new_slot_pinned_cache: HashMap::new(),
             }),
         }
     }
@@ -407,6 +422,12 @@ impl<'a> PortageProvider<'a> {
         self.broot.is_some()
     }
 
+    /// Returns `true` when build-time `DEPEND` for an `eapi` package targets
+    /// host `BROOT` (`ESYSROOT == BROOT` or EAPI 0–6 under cross-root).
+    pub(crate) fn depend_targets_broot(&self, eapi: &str) -> bool {
+        self.broot.is_some() && broot::depend_targets_broot(&self.data.config, eapi)
+    }
+
     /// Accesses the active host `BROOT` resolver when cross-root mode is enabled.
     pub(crate) fn broot(&self) -> Option<&BrootResolver> {
         self.broot.as_ref()
@@ -434,6 +455,7 @@ impl<'a> PortageProvider<'a> {
         next.complete_graph_vdb_idxs = complete_graph_vdb_idxs;
         next.complete_graph_guard_exprs = complete_graph_guard_exprs;
         next.banned_unequiv_binpkg_idxs = banned_unequiv_binpkg_idxs;
+        next.rebuild_if_new_slot = self.rebuild_if_new_slot;
         next
     }
 
@@ -464,6 +486,44 @@ impl<'a> PortageProvider<'a> {
             || self.request.changed_deps
     }
 
+    /// Returns `true` if `atom` matches at least one installed VDB package,
+    /// repository ebuild (when not `--usepkgonly`), enabled binary package, or
+    /// uncached overlay CPN. Used for `@world`/`@selected` stale-atom skipping
+    /// so genuinely missing atoms warn & continue while existing masked,
+    /// unkeyworded, USE-conflicting, or `--exclude`d atoms still enter SAT.
+    fn has_any_matching_root_candidate(&self, atom: &GroundedAtom) -> bool {
+        self.record_missed_uncached(&atom.cpn);
+        if self.data.repos.has_uncached(&atom.cpn) {
+            return true;
+        }
+        if self
+            .vdb_indices_for_cpn(&atom.cpn)
+            .iter()
+            .any(|&vi| self.cached_vdb_meta(vi).matches_atom(atom))
+        {
+            return true;
+        }
+        if !self.request.usepkgonly
+            && self.data.repos.get(&atom.cpn).any(|p| {
+                atom.matches_cpv(&p.cpv)
+                    && atom.matches_slot(&p.slot)
+                    && atom.matches_repo(Some(p.repo.as_str()))
+            })
+        {
+            return true;
+        }
+        if self.binpkgs_enabled()
+            && self.binpkg_indices_for_cpn(&atom.cpn).iter().any(|&bi| {
+                let p = &self.data.binpkgs.packages[bi];
+                (!p.is_remote || self.remote_binpkgs_enabled())
+                    && self.cached_binpkg_meta(bi).matches_atom_ignoring_use(atom)
+            })
+        {
+            return true;
+        }
+        false
+    }
+
     /// Expands `request.targets` into root `resolvo` requirements + soft slot
     /// requirements (for multi-slot unslotted `@world` targets) + lazy
     /// sub-slot `:=` rebuild triggers + complete-graph kept-VDB guards.
@@ -471,7 +531,7 @@ impl<'a> PortageProvider<'a> {
         &mut self,
         set_cache: &mut SetExpansionCache<'_>,
     ) -> Result<(Vec<ConditionalRequirement>, Vec<SolvableId>), TargetError> {
-        let mut root_atoms: Vec<(DepAtom, bool)> = Vec::new();
+        let mut root_atoms: Vec<(DepAtom, bool, Option<&'static str>)> = Vec::new();
         let mut seen_warnings: HashSet<String> = HashSet::new();
 
         for raw in &self.request.targets {
@@ -498,20 +558,51 @@ impl<'a> PortageProvider<'a> {
                     }
                 }
                 let reinstall = set_reinstalls_when_unselective(set_name);
+                let soft_missing_set = match set_name.trim() {
+                    "world" => Some("@world"),
+                    "selected" => Some("@selected"),
+                    _ => None,
+                };
                 for atom in expanded.atoms {
-                    root_atoms.push((atom, reinstall));
+                    root_atoms.push((atom, reinstall, soft_missing_set));
                 }
             } else {
                 let atom = self.parse_target_atom(trimmed)?;
                 self.world.push_explicit(atom.clone());
-                root_atoms.push((atom, true));
+                root_atoms.push((atom, true, None));
             }
         }
 
-        for (atom, reinstall) in &root_atoms {
-            if atom.blocker.is_blocker() || self.is_provided(atom) {
+        // Portage `_emerge/depgraph.py:5559-5625, 11306-11386`: stale / missing
+        // atoms in `@world` / `@selected` that match no VDB, repo, binpkg, or
+        // uncached overlay emit a warning and are skipped instead of failing
+        // the entire solve with UNSAT. Explicit CLI targets and other sets
+        // remain hard requirements.
+        let empty_use = BTreeSet::new();
+        let mut active_root_atoms: Vec<(DepAtom, GroundedAtom, bool)> =
+            Vec::with_capacity(root_atoms.len());
+        for (atom, reinstall, soft_missing_set) in root_atoms {
+            if atom.blocker.is_blocker() || self.is_provided(&atom) {
                 continue;
             }
+            let grounded = GroundedAtom::from_dep_atom(&atom, &empty_use);
+            if let Some(set_label) = soft_missing_set
+                && !self.has_any_matching_root_candidate(&grounded)
+            {
+                let warn = format!(
+                    "ignoring missing/stale package '{grounded}' in {set_label} \
+                     (no matching installed or available package; run 'mortis doctor' \
+                     or 'emaint --check world' to clean /var/lib/portage/world)"
+                );
+                if seen_warnings.insert(warn.clone()) {
+                    self.state.borrow_mut().warnings.push(warn);
+                }
+                continue;
+            }
+            active_root_atoms.push((atom, grounded, reinstall));
+        }
+
+        for (atom, _, reinstall) in &active_root_atoms {
             let slots = self.matching_slots_for_atom(atom);
             for s in slots {
                 if self.request.changed_slot
@@ -537,15 +628,7 @@ impl<'a> PortageProvider<'a> {
         self.root_positive_atoms.clear();
         let mut reqs = Vec::new();
         let mut soft_reqs = Vec::new();
-        let empty_use = BTreeSet::new();
-        for (atom, _) in &root_atoms {
-            if self.is_provided(atom) {
-                continue;
-            }
-            let grounded = GroundedAtom::from_dep_atom(atom, &empty_use);
-            if grounded.blocker.is_blocker() {
-                continue;
-            }
+        for (_, grounded, _) in &active_root_atoms {
             self.root_positive_atoms.push(grounded.clone());
             if grounded.slot.as_ref().and_then(SlotDep::slot).is_none()
                 && self
@@ -557,7 +640,7 @@ impl<'a> PortageProvider<'a> {
             {
                 self.root_unslotted_atoms.push(grounded.clone());
             }
-            self.encode_root_positive_atom(&grounded, &mut reqs, &mut soft_reqs);
+            self.encode_root_positive_atom(grounded, &mut reqs, &mut soft_reqs);
         }
 
         // Pull kept installed VDB packages discovered by the reverse-dependency

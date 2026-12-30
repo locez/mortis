@@ -337,6 +337,7 @@ impl DependencyProvider for PortageProvider<'_> {
                 let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
                 let vdb_updates = self.updates.for_repo(vdb_repo);
                 let cross_root = self.is_cross_root();
+                let dep_is_broot = self.depend_targets_broot(&vdb.eapi);
                 let mut typed = Vec::new();
                 if self.request.empty_tree
                     && let Some(guard_exprs) = self.complete_graph_guard_exprs.get(&vdb_idx)
@@ -354,141 +355,175 @@ impl DependencyProvider for PortageProvider<'_> {
                             Some((*class, &mut typed)),
                         );
                     }
-                } else if !self.request.deep {
+                } else if !self.request.deep && !self.request.empty_tree {
                     // Non-deep cutoff: never expand transitive VDB RDEPEND/IDEPEND/PDEPEND
                     // or VDB DEPEND/BDEPEND unless this VDB package was pulled in by
                     // the kept-VDB reverse-dependency integrity guard (`complete_if_new_ver`/
                     // `complete_if_new_use` / `--complete-graph`). Otherwise keep only tracked
                     // VDB-satisfied bound `:=` sub-slot constraints (respecting `include_vdb_bdeps`)
-                    // and unconditional runtime blockers (`constrains` only).
+                    // and unconditional runtime blockers (`constrains` only), while still
+                    // validating effective `*DEPEND` syntax lazily on touched VDB solvables
+                    // (Portage `_emerge/Package.py:345-359, 447-448, 503-504`).
                     let expand_runtime = self.complete_graph_vdb_idxs.contains(&vdb_idx);
                     let binding_idxs = self.vdb_bindings_by_idx.get(&vdb_idx);
                     let include_bdeps = self.include_vdb_bdeps();
-                    let mut fields: Vec<(DepClass, &str, bool, bool)> = vec![
-                        (DepClass::Rdepend, rdepend, true, expand_runtime),
-                        (DepClass::Pdepend, pdepend, true, expand_runtime),
+                    let fields: [(DepClass, &str, bool, bool, bool); 5] = [
+                        (DepClass::Rdepend, rdepend, true, expand_runtime, true),
+                        (DepClass::Pdepend, pdepend, true, expand_runtime, true),
+                        (
+                            DepClass::Idepend,
+                            idepend,
+                            !cross_root,
+                            !cross_root && expand_runtime,
+                            !cross_root,
+                        ),
+                        (
+                            DepClass::Depend,
+                            depend,
+                            false,
+                            false,
+                            include_bdeps && !dep_is_broot,
+                        ),
+                        (
+                            DepClass::Bdepend,
+                            bdepend,
+                            false,
+                            false,
+                            include_bdeps && !cross_root,
+                        ),
                     ];
-                    if !cross_root {
-                        fields.push((DepClass::Idepend, idepend, true, expand_runtime));
-                    }
-                    if include_bdeps {
-                        fields.push((DepClass::Depend, depend, false, false));
-                        if !cross_root {
-                            fields.push((DepClass::Bdepend, bdepend, false, false));
-                        }
-                    }
-                    for (class, raw, check_blockers, full_vdb_sat) in fields {
+                    for (class, raw, check_blockers, full_vdb_sat, track_bindings) in fields {
                         if raw.trim().is_empty() {
                             continue;
                         }
-                        let want_bindings =
-                            binding_idxs.is_some() && raw.contains('=') && raw.contains('/');
+                        let mut expr = match parse_dep_expr(raw) {
+                            Ok(expr) => expr,
+                            Err(e) => {
+                                let sid = self.state.borrow_mut().arena.intern_exclusion(
+                                    ExclusionTag::InvalidMetadata {
+                                        detail: format!(
+                                            "VDB {} {} deps: {e}",
+                                            vdb.cpv,
+                                            class.as_str()
+                                        ),
+                                    },
+                                );
+                                return Dependencies::Unknown(sid);
+                            }
+                        };
+                        let want_bindings = track_bindings
+                            && binding_idxs.is_some()
+                            && raw.contains('=')
+                            && raw.contains('/');
                         let want_blockers = check_blockers && raw.contains('!');
                         if !full_vdb_sat && !want_bindings && !want_blockers {
                             continue;
                         }
-                        match parse_dep_expr(raw) {
-                            Ok(mut expr) => {
-                                rewrite_dep_expr(vdb_updates, &mut expr);
-                                let grounded = ground_dep_expr(&expr, &enabled);
-                                if full_vdb_sat {
-                                    let filtered = if self.request.complete_graph == Some(true) {
-                                        grounded
-                                    } else {
-                                        self.filter_vdb_satisfied_exprs(&grounded)
-                                    };
-                                    self.encode_grounded_exprs(
-                                        &filtered,
+                        rewrite_dep_expr(vdb_updates, &mut expr);
+                        let grounded = ground_dep_expr(&expr, &enabled);
+                        if full_vdb_sat {
+                            let filtered = if self.request.complete_graph == Some(true) {
+                                grounded
+                            } else {
+                                self.filter_vdb_satisfied_exprs(&grounded)
+                            };
+                            self.encode_grounded_exprs(
+                                &filtered,
+                                solvable,
+                                meta.as_deref(),
+                                &mut reqs,
+                                &mut constrains,
+                                Some((class, &mut typed)),
+                            );
+                        } else {
+                            if let Some(bidxs) = binding_idxs.filter(|_| want_bindings) {
+                                self.encode_non_deep_vdb_subslot_constraints(
+                                    &grounded,
+                                    solvable,
+                                    meta.as_deref(),
+                                    bidxs,
+                                    &mut reqs,
+                                    &mut constrains,
+                                );
+                            }
+                            if want_blockers {
+                                collect_unconditional_blockers(&grounded, &mut |atom| {
+                                    constrains.extend(self.encode_blocker_atom(
+                                        atom,
                                         solvable,
                                         meta.as_deref(),
-                                        &mut reqs,
-                                        &mut constrains,
-                                        Some((class, &mut typed)),
-                                    );
-                                } else {
-                                    if let Some(bidxs) = binding_idxs.filter(|_| want_bindings) {
-                                        self.encode_non_deep_vdb_subslot_constraints(
-                                            &grounded,
-                                            solvable,
-                                            meta.as_deref(),
-                                            bidxs,
-                                            &mut reqs,
-                                            &mut constrains,
-                                        );
-                                    }
-                                    if want_blockers {
-                                        collect_unconditional_blockers(&grounded, &mut |atom| {
-                                            constrains.extend(self.encode_blocker_atom(
-                                                atom,
-                                                solvable,
-                                                meta.as_deref(),
-                                            ));
-                                        });
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                self.state.borrow_mut().warnings.push(format!(
-                                    "VDB {} has unparseable dep string: {e}",
-                                    vdb.cpv
-                                ));
+                                    ));
+                                });
                             }
                         }
                     }
                 } else {
-                    let mut dep_strings: Vec<(DepClass, &str, bool)> = vec![
-                        (DepClass::Rdepend, rdepend, false),
-                        (DepClass::Pdepend, pdepend, false),
+                    let include_bdeps = self.include_vdb_bdeps();
+                    // Portage marks VDB DEPEND/BDEPEND `optional=True` under both
+                    // `bdeps="auto"` and `bdeps="y"` (`_emerge/depgraph.py:4211,4292,4302`):
+                    // resolve against VDB/visible repos/binpkgs, ignore build-time blockers,
+                    // and skip unresolvable historical build deps without failing UNSAT.
+                    let dep_strings: [(DepClass, &str, bool, bool); 5] = [
+                        (DepClass::Rdepend, rdepend, false, true),
+                        (DepClass::Pdepend, pdepend, false, true),
+                        (DepClass::Idepend, idepend, false, !cross_root),
+                        (
+                            DepClass::Depend,
+                            depend,
+                            true,
+                            include_bdeps && !dep_is_broot,
+                        ),
+                        (
+                            DepClass::Bdepend,
+                            bdepend,
+                            true,
+                            include_bdeps && !cross_root,
+                        ),
                     ];
-                    if !cross_root {
-                        dep_strings.push((DepClass::Idepend, idepend, false));
-                    }
-                    if self.include_vdb_bdeps() {
-                        // Portage marks VDB DEPEND/BDEPEND `optional=True` under both
-                        // `bdeps="auto"` and `bdeps="y"` (`_emerge/depgraph.py:4211,4292,4302`):
-                        // resolve against VDB/visible repos/binpkgs, ignore build-time blockers,
-                        // and skip unresolvable historical build deps without failing UNSAT.
-                        dep_strings.push((DepClass::Depend, depend, true));
-                        if !cross_root {
-                            dep_strings.push((DepClass::Bdepend, bdepend, true));
-                        }
-                    }
 
-                    for (class, raw, optional_bdep) in dep_strings {
+                    for (class, raw, optional_bdep, active) in dep_strings {
                         if raw.trim().is_empty() {
                             continue;
                         }
-                        match parse_dep_expr(raw) {
-                            Ok(mut expr) => {
-                                rewrite_dep_expr(vdb_updates, &mut expr);
-                                let grounded = ground_dep_expr(&expr, &enabled);
-                                if optional_bdep {
-                                    let filtered = self.filter_satisfiable_bdep_exprs(&grounded);
-                                    self.encode_grounded_exprs(
-                                        &filtered,
-                                        solvable,
-                                        meta.as_deref(),
-                                        &mut reqs,
-                                        &mut constrains,
-                                        Some((class, &mut typed)),
-                                    );
-                                } else {
-                                    self.encode_grounded_exprs(
-                                        &grounded,
-                                        solvable,
-                                        meta.as_deref(),
-                                        &mut reqs,
-                                        &mut constrains,
-                                        Some((class, &mut typed)),
-                                    );
-                                }
-                            }
+                        let mut expr = match parse_dep_expr(raw) {
+                            Ok(expr) => expr,
                             Err(e) => {
-                                self.state.borrow_mut().warnings.push(format!(
-                                    "VDB {} has unparseable dep string: {e}",
-                                    vdb.cpv
-                                ));
+                                let sid = self.state.borrow_mut().arena.intern_exclusion(
+                                    ExclusionTag::InvalidMetadata {
+                                        detail: format!(
+                                            "VDB {} {} deps: {e}",
+                                            vdb.cpv,
+                                            class.as_str()
+                                        ),
+                                    },
+                                );
+                                return Dependencies::Unknown(sid);
                             }
+                        };
+                        if !active {
+                            continue;
+                        }
+                        rewrite_dep_expr(vdb_updates, &mut expr);
+                        let grounded = ground_dep_expr(&expr, &enabled);
+                        if optional_bdep {
+                            let filtered = self.filter_satisfiable_bdep_exprs(&grounded);
+                            self.encode_grounded_exprs(
+                                &filtered,
+                                solvable,
+                                meta.as_deref(),
+                                &mut reqs,
+                                &mut constrains,
+                                Some((class, &mut typed)),
+                            );
+                        } else {
+                            self.encode_grounded_exprs(
+                                &grounded,
+                                solvable,
+                                meta.as_deref(),
+                                &mut reqs,
+                                &mut constrains,
+                                Some((class, &mut typed)),
+                            );
                         }
                     }
                 }
@@ -512,13 +547,16 @@ impl DependencyProvider for PortageProvider<'_> {
                     .map(|m| m.eff_use.enabled.clone())
                     .unwrap_or_else(|| pkg.use_enabled.clone());
                 let cross_root = self.is_cross_root();
+                let dep_is_broot = self.depend_targets_broot(&pkg.eapi);
                 let mut dep_strings: Vec<(DepClass, &str, bool)> = vec![
                     (DepClass::Idepend, pkg.idepend.as_str(), false),
                     (DepClass::Rdepend, pkg.rdepend.as_str(), false),
                     (DepClass::Pdepend, pkg.pdepend.as_str(), false),
                 ];
                 if self.include_vdb_bdeps() {
-                    dep_strings.push((DepClass::Depend, pkg.depend.as_str(), true));
+                    if !dep_is_broot {
+                        dep_strings.push((DepClass::Depend, pkg.depend.as_str(), true));
+                    }
                     if !cross_root {
                         dep_strings.push((DepClass::Bdepend, pkg.bdepend.as_str(), true));
                     }
@@ -623,11 +661,14 @@ impl DependencyProvider for PortageProvider<'_> {
                         Ok(mut expr) => {
                             rewrite_dep_expr(pkg_updates, &mut expr);
                             let grounded = ground_dep_expr_for_eapi(&expr, &enabled, &pkg.eapi);
-                            // D-03: In cross-root mode, resolve BDEPEND/IDEPEND against host
-                            // BROOT VDB instead of merging build tools into target ROOT.
-                            if matches!(class, DepClass::Bdepend | DepClass::Idepend)
-                                && let Some(broot) = &self.broot
-                            {
+                            // D-03 / H13: In cross-root mode, resolve BDEPEND/IDEPEND
+                            // (and EAPI 0–6 DEPEND) against host BROOT VDB instead of
+                            // merging build tools into target ROOT.
+                            let route_to_broot =
+                                matches!(class, DepClass::Bdepend | DepClass::Idepend)
+                                    || (class == DepClass::Depend
+                                        && self.depend_targets_broot(&pkg.eapi));
+                            if route_to_broot && let Some(broot) = &self.broot {
                                 if let Some(missing) = broot.first_unsatisfied(
                                     &grounded,
                                     &self.updates,

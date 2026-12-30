@@ -4,14 +4,15 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use mortis_pms::{Blocker, Cpn, Cpv, SlotDep, parse_dep_expr};
+use mortis_pms::{Blocker, Cpn, Cpv, SlotDep, Version, parse_dep_expr};
 use mortis_store::use_eval::UseEvaluator;
-use mortis_store::vdb::VdbIndex;
+use mortis_store::vdb::{VdbIndex, VdbPkg};
 use resolvo::{
     Condition, ConditionId, ConditionalRequirement, Interner, LogicalOperator, Requirement,
     SolvableId, VersionSetId,
 };
 
+use super::broot::depend_targets_broot;
 use super::{CandidateMeta, PortageProvider, SolverData};
 use crate::intern::VersionSetKey;
 use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi};
@@ -25,6 +26,11 @@ pub(crate) struct BoundSubslotDep {
     pub(crate) dep_cpn: Cpn,
     pub(crate) dep_slot: String,
     pub(crate) bound_subslot: String,
+    /// True when another sub-slot exists within the same main slot `(dep_cpn, dep_slot)`.
+    pub(crate) has_other_subslot: bool,
+    /// Higher-version main slots of `dep_cpn` (other than `dep_slot`) eligible
+    /// under `--rebuild-if-new-slot=y` (populated only when active under `-uD`).
+    pub(crate) higher_slots: Vec<String>,
 }
 
 /// Bound sub-slot constraint extracted from an installed VDB package.
@@ -44,15 +50,21 @@ pub(crate) struct VdbSubslotBinding {
 
 impl VdbSubslotBinding {
     /// Returns `true` when every active branch has at least one bound dep whose
-    /// solved sub-slot differs from `bound_subslot`.
+    /// solved sub-slot differs from `bound_subslot` or moved to a higher-version
+    /// main slot under `--rebuild-if-new-slot=y`.
     pub(crate) fn is_broken(&self, solved_subslots: &HashMap<(Cpn, String), String>) -> bool {
         !self.branches.is_empty()
             && self.branches.iter().all(|br| {
                 !br.is_empty()
                     && br.iter().any(|d| {
-                        solved_subslots
-                            .get(&(d.dep_cpn.clone(), d.dep_slot.clone()))
-                            .is_some_and(|ss| ss != &d.bound_subslot)
+                        let same_slot_changed = d.has_other_subslot
+                            && solved_subslots
+                                .get(&(d.dep_cpn.clone(), d.dep_slot.clone()))
+                                .is_some_and(|ss| ss != &d.bound_subslot);
+                        let new_slot_selected = d.higher_slots.iter().any(|ns| {
+                            solved_subslots.contains_key(&(d.dep_cpn.clone(), ns.clone()))
+                        });
+                        same_slot_changed || new_slot_selected
                     })
             })
     }
@@ -70,6 +82,9 @@ struct BindingScanCtx<'a> {
     provided_cpvs: &'a [Cpv],
     vdb_effective_by_cpn: Option<&'a HashMap<Cpn, Vec<usize>>>,
     subslots_by_slot: &'a HashMap<(Cpn, String), HashSet<String>>,
+    vdb_ver_by_slot: &'a HashMap<(Cpn, String), Version>,
+    max_ver_by_cpn_slot: &'a HashMap<Cpn, HashMap<String, Version>>,
+    track_new_slots: bool,
 }
 
 impl BindingScanCtx<'_> {
@@ -77,6 +92,51 @@ impl BindingScanCtx<'_> {
         self.subslots_by_slot
             .get(&(cpn.clone(), dep_slot.to_owned()))
             .is_some_and(|set| set.iter().any(|s| s != bound_ss))
+    }
+
+    /// Returns main slots of `cpn` (other than `dep_slot`) whose maximum known
+    /// version strictly exceeds the installed VDB version in `(cpn, dep_slot)`.
+    fn higher_main_slots(&self, cpn: &Cpn, dep_slot: &str) -> Vec<String> {
+        if !self.track_new_slots {
+            return Vec::new();
+        }
+        let Some(slots) = self.max_ver_by_cpn_slot.get(cpn) else {
+            return Vec::new();
+        };
+        if slots.len() <= 1 {
+            return Vec::new();
+        }
+        let Some(inst_ver) = self
+            .vdb_ver_by_slot
+            .get(&(cpn.clone(), dep_slot.to_owned()))
+        else {
+            return Vec::new();
+        };
+        let mut higher: Vec<(String, &Version)> = slots
+            .iter()
+            .filter(|(s, v)| s.as_str() != dep_slot && *v > inst_ver)
+            .map(|(s, v)| (s.clone(), v))
+            .collect();
+        higher.sort_by(|a, b| b.1.cmp(a.1).then_with(|| b.0.cmp(&a.0)));
+        higher.into_iter().map(|(s, _)| s).collect()
+    }
+
+    fn bound_dep_for_atom(&self, a: &GroundedAtom) -> Option<BoundSubslotDep> {
+        if a.blocker != Blocker::None || self.is_provided(a) {
+            return None;
+        }
+        let Some(SlotDep::SlotSubslotEqual(dep_slot, bound_ss)) = &a.slot else {
+            return None;
+        };
+        let has_other_subslot = self.has_other_subslot(&a.cpn, dep_slot, bound_ss);
+        let higher_slots = self.higher_main_slots(&a.cpn, dep_slot);
+        (has_other_subslot || !higher_slots.is_empty()).then(|| BoundSubslotDep {
+            dep_cpn: a.cpn.clone(),
+            dep_slot: dep_slot.clone(),
+            bound_subslot: bound_ss.clone(),
+            has_other_subslot,
+            higher_slots,
+        })
     }
 
     fn is_provided(&self, atom: &GroundedAtom) -> bool {
@@ -92,7 +152,7 @@ impl BindingScanCtx<'_> {
             .any(|&vi| {
                 let p = &self.data.vdb.packages[vi];
                 let (cpv, slot) = self.updates.effective_vdb_cpv_slot(p);
-                let (eff_iuse, enabled) = vdb_use_sets(p, self.profile_iuse);
+                let (eff_iuse, enabled) = built_vdb_use_sets(p, self.profile_iuse);
                 atom.matches_full(
                     &cpv,
                     &slot,
@@ -112,16 +172,15 @@ impl BindingScanCtx<'_> {
     }
 
     /// Returns `true` when `expr` is satisfied in VDB WITHOUT depending on any
-    /// bound `:slot/subslot=` atom whose target slot has another sub-slot.
+    /// bound `:slot/subslot=` atom whose target slot has another sub-slot or
+    /// higher-version main slot.
     fn expr_satisfied_stably_in_vdb(&self, expr: &GroundedExpr) -> bool {
         match expr {
             GroundedExpr::Atom(a) => {
                 if a.blocker.is_blocker() || self.is_provided(a) {
                     return true;
                 }
-                if let Some(SlotDep::SlotSubslotEqual(dep_slot, bound_ss)) = &a.slot
-                    && self.has_other_subslot(&a.cpn, dep_slot, bound_ss)
-                {
+                if self.bound_dep_for_atom(a).is_some() {
                     return false;
                 }
                 self.atom_satisfied_in_vdb(a)
@@ -134,20 +193,11 @@ impl BindingScanCtx<'_> {
     fn collect_changing_deps_in_branch(&self, expr: &GroundedExpr, out: &mut Vec<BoundSubslotDep>) {
         match expr {
             GroundedExpr::Atom(a) => {
-                if a.blocker == Blocker::None
-                    && !self.is_provided(a)
-                    && let Some(SlotDep::SlotSubslotEqual(dep_slot, bound_ss)) = &a.slot
-                    && self.has_other_subslot(&a.cpn, dep_slot, bound_ss)
+                if let Some(dep) = self.bound_dep_for_atom(a)
                     && self.atom_satisfied_in_vdb(a)
+                    && !out.contains(&dep)
                 {
-                    let dep = BoundSubslotDep {
-                        dep_cpn: a.cpn.clone(),
-                        dep_slot: dep_slot.clone(),
-                        bound_subslot: bound_ss.clone(),
-                    };
-                    if !out.contains(&dep) {
-                        out.push(dep);
-                    }
+                    out.push(dep);
                 }
             }
             GroundedExpr::AllOf(items) => {
@@ -178,16 +228,8 @@ impl BindingScanCtx<'_> {
         for expr in exprs {
             match expr {
                 GroundedExpr::Atom(a) => {
-                    if a.blocker == Blocker::None
-                        && !self.is_provided(a)
-                        && let Some(SlotDep::SlotSubslotEqual(dep_slot, bound_ss)) = &a.slot
-                        && self.has_other_subslot(&a.cpn, dep_slot, bound_ss)
-                    {
-                        out.push(vec![vec![BoundSubslotDep {
-                            dep_cpn: a.cpn.clone(),
-                            dep_slot: dep_slot.clone(),
-                            bound_subslot: bound_ss.clone(),
-                        }]]);
+                    if let Some(dep) = self.bound_dep_for_atom(a) {
+                        out.push(vec![vec![dep]]);
                     }
                 }
                 GroundedExpr::AllOf(items) => self.collect_bindings_from_exprs(items, out),
@@ -230,9 +272,26 @@ impl BindingScanCtx<'_> {
     }
 }
 
+fn record_max_slot_ver(
+    map: &mut HashMap<Cpn, HashMap<String, Version>>,
+    cpn: Cpn,
+    slot: String,
+    ver: Version,
+) {
+    let entry = map.entry(cpn).or_default();
+    match entry.get_mut(&slot) {
+        Some(cur) if ver > *cur => *cur = ver,
+        Some(_) => {}
+        None => {
+            entry.insert(slot, ver);
+        }
+    }
+}
+
 /// Extracts active bound `:=` sub-slot dependencies from canonical installed
 /// VDB packages without flattening disjunctive `|| ( a:0/1= b )` expressions
 /// into unconditional conjunctions.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn collect_subslot_bindings(
     data: &SolverData,
     updates: &ScopedUpdates,
@@ -241,27 +300,57 @@ pub(super) fn collect_subslot_bindings(
     vdb_effective_by_cpn: Option<&HashMap<Cpn, Vec<usize>>>,
     include_vdb_bdeps: bool,
     cross_root: bool,
+    track_new_slots: bool,
 ) -> (Vec<VdbSubslotBinding>, HashMap<usize, Vec<usize>>) {
     let mut subslots_by_slot: HashMap<(Cpn, String), HashSet<String>> = HashMap::new();
-    for p in &data.vdb.packages {
+    let mut vdb_ver_by_slot: HashMap<(Cpn, String), Version> = HashMap::new();
+    let mut max_ver_by_cpn_slot: HashMap<Cpn, HashMap<String, Version>> = HashMap::new();
+
+    for (vdb_idx, p) in data.vdb.packages.iter().enumerate() {
         let (cpv, slot) = updates.effective_vdb_cpv_slot(p);
+        let cpn = cpv.cpn();
         subslots_by_slot
-            .entry((cpv.cpn(), slot.slot.clone()))
+            .entry((cpn.clone(), slot.slot.clone()))
             .or_default()
             .insert(slot.effective_subslot().to_owned());
+        if track_new_slots {
+            record_max_slot_ver(
+                &mut max_ver_by_cpn_slot,
+                cpn.clone(),
+                slot.slot.clone(),
+                cpv.version.clone(),
+            );
+            if canonical_vdb_idx(&data.vdb, updates, vdb_effective_by_cpn, &cpn, &slot.slot)
+                == Some(vdb_idx)
+            {
+                vdb_ver_by_slot.insert((cpn, slot.slot), cpv.version);
+            }
+        }
     }
     for p in &data.repos.packages {
         subslots_by_slot
             .entry((p.cpn.clone(), p.slot.slot.clone()))
             .or_default()
             .insert(p.slot.effective_subslot().to_owned());
+        if track_new_slots {
+            record_max_slot_ver(
+                &mut max_ver_by_cpn_slot,
+                p.cpn.clone(),
+                p.slot.slot.clone(),
+                p.cpv.version.clone(),
+            );
+        }
     }
     for p in &data.binpkgs.packages {
         let (cpv, slot) = updates.effective_binpkg_cpv_slot(p);
+        let cpn = cpv.cpn();
         subslots_by_slot
-            .entry((cpv.cpn(), slot.slot.clone()))
+            .entry((cpn.clone(), slot.slot.clone()))
             .or_default()
             .insert(slot.effective_subslot().to_owned());
+        if track_new_slots {
+            record_max_slot_ver(&mut max_ver_by_cpn_slot, cpn, slot.slot, cpv.version);
+        }
     }
 
     let profile_iuse = evaluator.profile_iuse_effective();
@@ -272,6 +361,9 @@ pub(super) fn collect_subslot_bindings(
         provided_cpvs,
         vdb_effective_by_cpn,
         subslots_by_slot: &subslots_by_slot,
+        vdb_ver_by_slot: &vdb_ver_by_slot,
+        max_ver_by_cpn_slot: &max_ver_by_cpn_slot,
+        track_new_slots,
     };
 
     let mut bindings = Vec::new();
@@ -292,14 +384,16 @@ pub(super) fn collect_subslot_bindings(
         }
         let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
         let vdb_updates = updates.for_repo(vdb_repo);
-        let (_, enabled) = vdb_use_sets(vdb, profile_iuse);
+        let (_, enabled) = built_vdb_use_sets(vdb, profile_iuse);
         let mut seen: HashSet<Vec<Vec<BoundSubslotDep>>> = HashSet::new();
         let mut raws = vec![&vdb.rdepend, &vdb.pdepend];
         if !cross_root {
             raws.push(&vdb.idepend);
         }
         if include_vdb_bdeps {
-            raws.push(&vdb.depend);
+            if !depend_targets_broot(&data.config, &vdb.eapi) {
+                raws.push(&vdb.depend);
+            }
             if !cross_root {
                 raws.push(&vdb.bdepend);
             }
@@ -333,17 +427,19 @@ pub(super) fn collect_subslot_bindings(
     (bindings, by_idx)
 }
 
-fn vdb_use_sets(
-    vdb: &mortis_store::vdb::VdbPkg,
+/// Computes `(iuse_effective, enabled)` for an installed VDB package matching
+/// Portage 3.0.83 (`portage/dbapi/vartree.py:80-105`, `dbapi/__init__.py:240-279`):
+/// ignores stale on-disk `IUSE_EFFECTIVE` and unions explicit `IUSE`, current
+/// profile `IUSE_EFFECTIVE`, and (for EAPI 5+) the built `USE` set.
+pub(super) fn built_vdb_use_sets(
+    vdb: &VdbPkg,
     profile_iuse: &BTreeSet<String>,
 ) -> (BTreeSet<String>, BTreeSet<String>) {
-    let explicit: BTreeSet<String> = vdb.iuse.iter().map(|e| e.flag.clone()).collect();
-    let mut eff_iuse = vdb.iuse_effective.clone().unwrap_or_else(|| {
-        let mut s = explicit.clone();
-        s.extend(profile_iuse.iter().cloned());
-        s
-    });
-    eff_iuse.extend(explicit);
+    let mut eff_iuse: BTreeSet<String> = vdb.iuse.iter().map(|e| e.flag.clone()).collect();
+    eff_iuse.extend(profile_iuse.iter().cloned());
+    if vdb.eapi.parse::<u32>().unwrap_or(0) >= 5 {
+        eff_iuse.extend(vdb.use_enabled.iter().cloned());
+    }
     let enabled: BTreeSet<String> = vdb
         .use_enabled
         .iter()
@@ -355,7 +451,7 @@ fn vdb_use_sets(
 
 impl PortageProvider<'_> {
     /// Builds a lazy `resolvo::ConditionId` that fires iff every active branch
-    /// of `binding` has at least one bound dep whose sub-slot changes.
+    /// of `binding` has at least one same-slot bound dep whose sub-slot changes.
     pub(super) fn build_binding_condition(
         &self,
         binding: &VdbSubslotBinding,
@@ -365,6 +461,9 @@ impl PortageProvider<'_> {
         for br in &binding.branches {
             let mut dep_cond: Option<ConditionId> = None;
             for dep in br {
+                if !dep.has_other_subslot {
+                    continue;
+                }
                 let dep_name = st
                     .arena
                     .intern_pkg_slot(dep.dep_cpn.clone(), dep.dep_slot.clone());
@@ -399,6 +498,7 @@ impl PortageProvider<'_> {
             return false;
         };
         let is_selective = self.is_selective();
+        let want_new_slot = self.rebuild_if_new_slot && self.request.update && self.request.deep;
         for &bi in binding_idxs {
             let b = &self.subslot_bindings[bi];
             if b.branches.is_empty() {
@@ -407,14 +507,21 @@ impl PortageProvider<'_> {
             let all_branches_pending = b.branches.iter().all(|br| {
                 br.iter().any(|dep| {
                     let dep_key = (dep.dep_cpn.clone(), dep.dep_slot.clone());
-                    let dep_will_upgrade = self.request.empty_tree
-                        || (!is_selective && self.reinstall_target_slots.contains(&dep_key))
-                        || ((self.request.update || self.request.newrepo)
-                            && (self.request.deep || self.root_target_slots.contains(&dep_key)));
-                    dep_will_upgrade
-                        && self
-                            .preferred_visible_subslot(&dep.dep_cpn, &dep.dep_slot)
-                            .is_some_and(|pref_ss| pref_ss != dep.bound_subslot)
+                    let same_slot_pending = dep.has_other_subslot && {
+                        let dep_will_upgrade = self.request.empty_tree
+                            || (!is_selective && self.reinstall_target_slots.contains(&dep_key))
+                            || ((self.request.update || self.request.newrepo)
+                                && (self.request.deep
+                                    || self.root_target_slots.contains(&dep_key)));
+                        dep_will_upgrade
+                            && self
+                                .preferred_visible_subslot(&dep.dep_cpn, &dep.dep_slot)
+                                .is_some_and(|pref_ss| pref_ss != dep.bound_subslot)
+                    };
+                    same_slot_pending
+                        || (want_new_slot
+                            && !dep.higher_slots.is_empty()
+                            && self.vdb_can_rebuild_onto_new_slot(vdb_idx, dep))
                 })
             });
             if all_branches_pending {
@@ -432,12 +539,13 @@ impl PortageProvider<'_> {
             && binding.branches.iter().all(|br| {
                 !br.is_empty()
                     && br.iter().all(|d| {
-                        self.dep_blocks_vdb(
-                            &d.dep_cpn,
-                            &d.dep_slot,
-                            &d.bound_subslot,
-                            binding.vdb_idx,
-                        )
+                        d.has_other_subslot
+                            && self.dep_blocks_vdb(
+                                &d.dep_cpn,
+                                &d.dep_slot,
+                                &d.bound_subslot,
+                                binding.vdb_idx,
+                            )
                     })
             })
     }
@@ -517,7 +625,10 @@ impl PortageProvider<'_> {
         };
         bidxs.iter().any(|&bi| {
             self.subslot_bindings[bi].all_deps().any(|d| {
-                d.dep_cpn == atom.cpn && d.dep_slot == *dep_slot && d.bound_subslot == *bound_ss
+                d.has_other_subslot
+                    && d.dep_cpn == atom.cpn
+                    && d.dep_slot == *dep_slot
+                    && d.bound_subslot == *bound_ss
             })
         })
     }
