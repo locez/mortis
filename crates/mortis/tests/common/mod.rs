@@ -80,6 +80,26 @@ pub(crate) fn scrub_portage_env(cmd: &mut Command) {
     }
 }
 
+/// Ensures `cat` is listed in `<repo_dir>/profiles/categories` so Portage-aligned
+/// category filtering includes packages written into synthetic test repos.
+pub(crate) fn ensure_repo_category(repo_dir: &Path, cat: &str) {
+    let path = repo_dir.join("profiles/categories");
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    let existing = fs::read_to_string(&path).unwrap_or_default();
+    if existing.lines().any(|line| line.trim() == cat) {
+        return;
+    }
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(cat);
+    updated.push('\n');
+    fs::write(&path, updated).unwrap();
+}
+
 pub(crate) struct CliFixture {
     pub(crate) dir: PathBuf,
     pub(crate) repo_dir: PathBuf,
@@ -188,6 +208,7 @@ impl CliFixture {
         iuse: &str,
         rdepend: &str,
     ) {
+        ensure_repo_category(&self.repo_dir, cat);
         let dir = self.repo_dir.join("metadata/md5-cache").join(cat);
         fs::create_dir_all(&dir).unwrap();
         let content = format!(

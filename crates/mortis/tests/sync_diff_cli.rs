@@ -76,6 +76,7 @@ impl SyncDiffHarness {
     }
 
     fn write_upstream_md5(&self, cat: &str, pf: &str, slot: &str, keywords: &str) {
+        common::ensure_repo_category(&self.work_dir, cat);
         let dir = self.work_dir.join("metadata/md5-cache").join(cat);
         fs::create_dir_all(&dir).unwrap();
         fs::write(

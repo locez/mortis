@@ -32,6 +32,7 @@ fn write_file(root: &Path, rel: &str, content: &str) {
 }
 
 fn add_repo_pkg_slot(fx: &CliFixture, cat: &str, pf: &str, slot: &str, keywords: &str, iuse: &str) {
+    common::ensure_repo_category(&fx.repo_dir, cat);
     let dir = fx.repo_dir.join("metadata/md5-cache").join(cat);
     fs::create_dir_all(&dir).unwrap();
     let content = format!(

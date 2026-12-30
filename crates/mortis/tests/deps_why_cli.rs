@@ -37,6 +37,7 @@ impl<'a> RepoPkgSpec<'a> {
 }
 
 fn write_repo_pkg(repo_dir: &Path, spec: &RepoPkgSpec<'_>) {
+    common::ensure_repo_category(repo_dir, spec.cat);
     let dir = repo_dir.join("metadata/md5-cache").join(spec.cat);
     fs::create_dir_all(&dir).unwrap();
     let content = format!(
