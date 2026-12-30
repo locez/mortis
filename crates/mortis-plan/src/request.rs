@@ -57,6 +57,11 @@ pub struct ResolveRequest {
     /// `--with-bdeps=y|n` (`None` = Portage default).
     #[serde(default)]
     pub with_bdeps: Option<bool>,
+    /// `--with-bdeps-auto=y|n` (`None` = Portage default `y`; when `Some(false)`
+    /// and `with_bdeps` is `None`, disables automatic `bdeps="auto"` on install/
+    /// upgrade while leaving `depclean` unaffected).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with_bdeps_auto: Option<bool>,
     /// `--noreplace`.
     #[serde(default)]
     pub noreplace: bool,
@@ -142,6 +147,11 @@ pub struct ResolveRequest {
     /// local `$PKGDIR` binary packages remain eligible).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub getbinpkg_include: Vec<String>,
+    /// `--buildpkg-exclude <ATOM>` package atoms for which no binary packages
+    /// should be built (also suppresses proactive `FEATURES="buildpkg-proactive"`
+    /// rebuilds in SAT).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buildpkg_exclude: Vec<String>,
     /// `--usepkg-exclude-live[=y|n]`: exclude binary packages with `PROPERTIES=live`
     /// (`None` = Portage default: disabled).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -166,6 +176,7 @@ impl Default for ResolveRequest {
             complete_graph: None,
             selective: None,
             with_bdeps: None,
+            with_bdeps_auto: None,
             noreplace: false,
             changed_slot: false,
             usepkg: false,
@@ -189,6 +200,7 @@ impl Default for ResolveRequest {
             usepkg_include: Vec::new(),
             getbinpkg_exclude: Vec::new(),
             getbinpkg_include: Vec::new(),
+            buildpkg_exclude: Vec::new(),
             usepkg_exclude_live: None,
             verbose_conflicts: false,
         }
@@ -220,10 +232,12 @@ mod tests {
         for key in [
             "no_getbinpkg",
             "deep_limit",
+            "with_bdeps_auto",
             "rebuilt_binaries_timestamp",
             "binpkg_respect_user_patches",
             "rebuild_if_new_slot",
             "ignore_built_slot_operator_deps",
+            "buildpkg_exclude",
         ] {
             assert!(
                 default_json.get(key).is_none(),
@@ -234,10 +248,12 @@ mod tests {
             deep: true,
             deep_limit: Some(2),
             no_getbinpkg: true,
+            with_bdeps_auto: Some(false),
             rebuilt_binaries_timestamp: Some(7),
             binpkg_respect_user_patches: Some(false),
             rebuild_if_new_slot: Some(false),
             ignore_built_slot_operator_deps: true,
+            buildpkg_exclude: vec!["sys-kernel/*".into()],
             ..ResolveRequest::default()
         };
         let again: ResolveRequest =

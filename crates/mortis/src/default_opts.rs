@@ -340,6 +340,7 @@ struct InheritedFilters {
     usepkg_include: Vec<String>,
     getbinpkg_exclude: Vec<String>,
     getbinpkg_include: Vec<String>,
+    buildpkg_exclude: Vec<String>,
 }
 
 fn next_non_flag_val<'a>(
@@ -410,6 +411,7 @@ fn apply_tokens(
     prepend_vec(&mut dst.req.usepkg_include, inherited.usepkg_include);
     prepend_vec(&mut dst.req.getbinpkg_exclude, inherited.getbinpkg_exclude);
     prepend_vec(&mut dst.req.getbinpkg_include, inherited.getbinpkg_include);
+    prepend_vec(&mut dst.req.buildpkg_exclude, inherited.buildpkg_exclude);
     if dst.autounmask_disabled
         && !explicit.autounmask_write
         && let Some(au) = dst.autounmask.as_deref_mut()
@@ -561,15 +563,22 @@ fn apply_long(
             }
         }
         "getbinpkg" => {
-            if locks.no_usepkg || locks.no_getbinpkgonly {
-                return;
-            }
             if let Some(on) = next_opt_bool(inline, tokens, idx) {
-                if !explicit.getbinpkg && !explicit.getbinpkgonly {
-                    dst.req.getbinpkg = on;
-                    dst.req.no_getbinpkg = !on;
+                if !on {
+                    if !explicit.getbinpkg && !explicit.getbinpkgonly {
+                        dst.req.getbinpkg = false;
+                        dst.req.no_getbinpkg = true;
+                    }
+                    return;
                 }
-                if on && !explicit.usepkg && !explicit.getbinpkgonly {
+                if locks.no_usepkg || locks.no_getbinpkgonly {
+                    return;
+                }
+                if !explicit.getbinpkg && !explicit.getbinpkgonly {
+                    dst.req.getbinpkg = true;
+                    dst.req.no_getbinpkg = false;
+                }
+                if !explicit.usepkg && !explicit.getbinpkgonly {
                     dst.req.usepkg = true;
                 }
             }
@@ -601,6 +610,9 @@ fn apply_long(
                 }
                 if !explicit.getbinpkg && !explicit.getbinpkgonly {
                     dst.req.getbinpkg = on;
+                    if on {
+                        dst.req.no_getbinpkg = false;
+                    }
                 }
                 if on && !explicit.usepkg && !explicit.getbinpkgonly {
                     dst.req.usepkg = true;
@@ -610,6 +622,11 @@ fn apply_long(
         "with-bdeps" if !explicit.with_bdeps => {
             if let Some(b) = next_non_flag_val(inline, tokens, idx).and_then(parse_bool) {
                 dst.req.with_bdeps = Some(b);
+            }
+        }
+        "with-bdeps-auto" if !explicit.with_bdeps_auto => {
+            if let Some(b) = next_non_flag_val(inline, tokens, idx).and_then(parse_bool) {
+                dst.req.with_bdeps_auto = Some(b);
             }
         }
         "dynamic-deps" => {
@@ -675,6 +692,7 @@ fn apply_long(
         "getbinpkg-include" => {
             push_opt_atoms(&mut inherited.getbinpkg_include, inline, tokens, idx);
         }
+        "buildpkg-exclude" => push_opt_atoms(&mut inherited.buildpkg_exclude, inline, tokens, idx),
         "usepkg-exclude-live" => {
             if let Some(on) = next_opt_bool(inline, tokens, idx)
                 && !explicit.usepkg_exclude_live
@@ -805,9 +823,27 @@ fn apply_short_cluster(
     while let Some((pos, ch)) = chars.next() {
         match ch {
             'u' if !explicit.update => dst.req.update = true,
-            'D' if !explicit.deep => {
-                dst.req.deep = true;
-                dst.req.deep_limit = None;
+            'D' => {
+                let rest = &cluster[pos + 1..];
+                let parsed = if !rest.is_empty() && rest.as_bytes()[0].is_ascii_digit() {
+                    while chars.next().is_some() {}
+                    rest.parse::<usize>()
+                        .ok()
+                        .map(|n| (n > 0, (n > 0).then_some(n)))
+                } else if !rest.is_empty() {
+                    Some((true, None))
+                } else if let Some(n) = tokens.get(*idx).and_then(|t| t.parse::<usize>().ok()) {
+                    *idx += 1;
+                    Some((n > 0, (n > 0).then_some(n)))
+                } else {
+                    Some((true, None))
+                };
+                if let Some((on, limit)) = parsed
+                    && !explicit.deep
+                {
+                    dst.req.deep = on;
+                    dst.req.deep_limit = limit;
+                }
             }
             'e' if !explicit.empty_tree => dst.req.empty_tree = true,
             'N' if !explicit.newuse => dst.req.newuse = true,
@@ -851,6 +887,7 @@ fn apply_short_cluster(
                 }
                 if !explicit.getbinpkg && !explicit.getbinpkgonly {
                     dst.req.getbinpkg = true;
+                    dst.req.no_getbinpkg = false;
                 }
                 if !explicit.usepkg && !explicit.getbinpkgonly {
                     dst.req.usepkg = true;

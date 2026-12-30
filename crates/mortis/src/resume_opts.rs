@@ -41,6 +41,7 @@ pub(super) const MANAGED_MYOPT_KEYS: &[&str] = &[
     "--getbinpkgonly",
     "--keep-going",
     "--with-bdeps",
+    "--with-bdeps-auto",
     "--dynamic-deps",
     "--rebuilt-binaries",
     "--binpkg-changed-deps",
@@ -55,6 +56,7 @@ pub(super) const MANAGED_MYOPT_KEYS: &[&str] = &[
     "--usepkg-include",
     "--getbinpkg-exclude",
     "--getbinpkg-include",
+    "--buildpkg-exclude",
     "--ask",
     "--color",
     "--skipfirst",
@@ -155,6 +157,9 @@ pub(super) fn myopts_from_weave_args(
     if let Some(b) = req.with_bdeps {
         map.insert("--with-bdeps".to_owned(), yn_val(b));
     }
+    if let Some(b) = req.with_bdeps_auto {
+        map.insert("--with-bdeps-auto".to_owned(), yn_val(b));
+    }
     map.insert("--dynamic-deps".to_owned(), yn_val(req.dynamic_deps));
     if let Some(b) = req.rebuilt_binaries {
         map.insert("--rebuilt-binaries".to_owned(), opt_bool_portage_val(b));
@@ -173,6 +178,7 @@ pub(super) fn myopts_from_weave_args(
     insert_atom_list(&mut map, "--usepkg-include", &req.usepkg_include);
     insert_atom_list(&mut map, "--getbinpkg-exclude", &req.getbinpkg_exclude);
     insert_atom_list(&mut map, "--getbinpkg-include", &req.getbinpkg_include);
+    insert_atom_list(&mut map, "--buildpkg-exclude", &req.buildpkg_exclude);
     map
 }
 
@@ -244,6 +250,11 @@ pub(super) fn restore_myopts(args: &mut WeaveArgs, myopts: &BTreeMap<String, Val
                     args.request.oneshot = b;
                 }
             }
+            "--select" if !explicit.oneshot => {
+                if let Some(b) = parse_opt_bool(val) {
+                    args.request.oneshot = !b;
+                }
+            }
             "--emptytree" if !explicit.empty_tree => {
                 if let Some(b) = parse_opt_bool(val) {
                     args.request.empty_tree = b;
@@ -273,15 +284,22 @@ pub(super) fn restore_myopts(args: &mut WeaveArgs, myopts: &BTreeMap<String, Val
                 }
             }
             "--getbinpkg" => {
-                if locks.no_usepkg || locks.no_getbinpkgonly {
-                    continue;
-                }
                 if let Some(on) = parse_opt_bool(val) {
-                    if !explicit.getbinpkg && !explicit.getbinpkgonly {
-                        args.request.getbinpkg = on;
-                        args.request.no_getbinpkg = !on;
+                    if !on {
+                        if !explicit.getbinpkg && !explicit.getbinpkgonly {
+                            args.request.getbinpkg = false;
+                            args.request.no_getbinpkg = true;
+                        }
+                        continue;
                     }
-                    if on && !explicit.usepkg && !explicit.getbinpkgonly {
+                    if locks.no_usepkg || locks.no_getbinpkgonly {
+                        continue;
+                    }
+                    if !explicit.getbinpkg && !explicit.getbinpkgonly {
+                        args.request.getbinpkg = true;
+                        args.request.no_getbinpkg = false;
+                    }
+                    if !explicit.usepkg && !explicit.getbinpkgonly {
                         args.request.usepkg = true;
                     }
                 }
@@ -313,6 +331,9 @@ pub(super) fn restore_myopts(args: &mut WeaveArgs, myopts: &BTreeMap<String, Val
                     }
                     if !explicit.getbinpkg && !explicit.getbinpkgonly {
                         args.request.getbinpkg = on;
+                        if on {
+                            args.request.no_getbinpkg = false;
+                        }
                     }
                     if on && !explicit.usepkg && !explicit.getbinpkgonly {
                         args.request.usepkg = true;
@@ -327,6 +348,11 @@ pub(super) fn restore_myopts(args: &mut WeaveArgs, myopts: &BTreeMap<String, Val
             "--with-bdeps" if !explicit.with_bdeps => {
                 if let Some(b) = parse_opt_bool(val) {
                     args.request.with_bdeps = Some(b);
+                }
+            }
+            "--with-bdeps-auto" if !explicit.with_bdeps_auto => {
+                if let Some(b) = parse_opt_bool(val) {
+                    args.request.with_bdeps_auto = Some(b);
                 }
             }
             "--dynamic-deps" if !explicit.dynamic_deps => {
@@ -386,6 +412,9 @@ pub(super) fn restore_myopts(args: &mut WeaveArgs, myopts: &BTreeMap<String, Val
             }
             "--getbinpkg-include" if !explicit.getbinpkg_include => {
                 args.request.getbinpkg_include = parse_opt_atoms(val);
+            }
+            "--buildpkg-exclude" if !explicit.buildpkg_exclude => {
+                args.request.buildpkg_exclude = parse_opt_atoms(val);
             }
             _ => {}
         }

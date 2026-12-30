@@ -382,15 +382,18 @@ fn w2_myopts_round_trip_finite_deep_getbinpkg_n_and_new_solver_flags() {
         "weave",
         "--deep=2",
         "--getbinpkg=n",
+        "--with-bdeps-auto=n",
         "--rebuild-if-new-slot=n",
         "--binpkg-respect-user-patches=n",
         "--ignore-built-slot-operator-deps=y",
         "--rebuilt-binaries-timestamp=42",
+        "--buildpkg-exclude=sys-kernel/*",
         "@world",
     ]);
     let opts = myopts_from_weave_args(&args.request, &args.exec, &args.explicit);
     assert_eq!(opts.get("--deep"), Some(&json!(2)));
     assert_eq!(opts.get("--getbinpkg"), Some(&json!("n")));
+    assert_eq!(opts.get("--with-bdeps-auto"), Some(&json!("n")));
     assert_eq!(opts.get("--rebuild-if-new-slot"), Some(&json!("n")));
     assert_eq!(opts.get("--binpkg-respect-user-patches"), Some(&json!("n")));
     assert_eq!(
@@ -398,6 +401,10 @@ fn w2_myopts_round_trip_finite_deep_getbinpkg_n_and_new_solver_flags() {
         Some(&json!(true))
     );
     assert_eq!(opts.get("--rebuilt-binaries-timestamp"), Some(&json!(42)));
+    assert_eq!(
+        opts.get("--buildpkg-exclude"),
+        Some(&json!(["sys-kernel/*"]))
+    );
     for k in opts.keys() {
         assert!(MANAGED_MYOPT_KEYS.contains(&k.as_str()), "unmanaged {k}");
     }
@@ -416,13 +423,18 @@ fn w2_myopts_round_trip_finite_deep_getbinpkg_n_and_new_solver_flags() {
     let r = &resumed.request;
     assert!(r.deep && r.deep_limit == Some(2));
     assert!(r.no_getbinpkg && !r.getbinpkg);
+    assert_eq!(r.with_bdeps_auto, Some(false));
     assert_eq!(r.rebuild_if_new_slot, Some(false));
     assert_eq!(r.binpkg_respect_user_patches, Some(false));
     assert!(r.ignore_built_slot_operator_deps);
     assert_eq!(r.rebuilt_binaries_timestamp, Some(42));
+    assert_eq!(r.buildpkg_exclude, vec!["sys-kernel/*"]);
 
-    // Explicit `--resume -D` keeps unlimited deep over a saved finite depth.
+    // Explicit `--resume -D` keeps unlimited deep over a saved finite depth;
+    // `--select: "n"` in Portage myopts maps to oneshot.
     let mut cli = parse_weave(&["--resume", "-D"]);
-    restore_myopts(&mut cli, &opts);
-    assert!(cli.request.deep && cli.request.deep_limit.is_none());
+    let mut with_select = opts.clone();
+    with_select.insert("--select".to_owned(), json!("n"));
+    restore_myopts(&mut cli, &with_select);
+    assert!(cli.request.deep && cli.request.deep_limit.is_none() && cli.request.oneshot);
 }

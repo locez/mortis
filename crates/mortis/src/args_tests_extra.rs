@@ -834,6 +834,10 @@ fn w2_finite_deep_select_getbinpkg_n_and_new_solver_flags_parse() {
     // Finite `--deep=<N>` (Portage `valid_integers`): `=N`, ` N`, `0` = off, bare = unlimited.
     let r = weave_req("weave --deep=2 @world");
     assert!(r.deep && r.deep_limit == Some(2));
+    let r = weave_req("weave -uD 3 @world");
+    assert!(r.update && r.deep && r.deep_limit == Some(3) && r.targets == ["@world"]);
+    let r = weave_req("weave -uDN @world");
+    assert!(r.update && r.deep && r.deep_limit.is_none() && r.newuse);
     let r = weave_req("weave --deep 3 @world");
     assert!(r.deep && r.deep_limit == Some(3) && r.targets == ["@world"]);
     let r = weave_req("weave --deep=0 @world");
@@ -868,13 +872,16 @@ fn w2_finite_deep_select_getbinpkg_n_and_new_solver_flags_parse() {
 
     // H3 / H7 / M7 solver flags.
     let r = weave_req(
-        "weave --rebuild-if-new-slot=n --binpkg-respect-user-patches=n \
-         --ignore-built-slot-operator-deps=y --rebuilt-binaries-timestamp=1700000000 @world",
+        "weave --with-bdeps-auto=n --rebuild-if-new-slot=n --binpkg-respect-user-patches=n \
+         --ignore-built-slot-operator-deps=y --rebuilt-binaries-timestamp=1700000000 \
+         --buildpkg-exclude=sys-kernel/* @world",
     );
+    assert_eq!(r.with_bdeps_auto, Some(false));
     assert_eq!(r.rebuild_if_new_slot, Some(false));
     assert_eq!(r.binpkg_respect_user_patches, Some(false));
     assert!(r.ignore_built_slot_operator_deps);
     assert_eq!(r.rebuilt_binaries_timestamp, Some(1_700_000_000));
+    assert_eq!(r.buildpkg_exclude, vec!["sys-kernel/*"]);
     let r = weave_req("weave --rebuild-if-new-slot --binpkg-respect-user-patches @world");
     assert_eq!(r.rebuild_if_new_slot, Some(true));
     assert_eq!(r.binpkg_respect_user_patches, Some(true));
@@ -889,4 +896,86 @@ fn w2_finite_deep_select_getbinpkg_n_and_new_solver_flags_parse() {
     };
     assert_eq!(res.request.deep_limit, Some(4));
     assert_eq!(res.request.rebuild_if_new_slot, Some(false));
+}
+
+#[test]
+fn w2_default_opts_emptytree_select_finite_deep_getbinpkg_n_and_solver_flags() {
+    use crate::default_opts::{
+        replay_prune_defaults, replay_resolve_defaults, replay_weave_defaults,
+    };
+    use mortis_store::config::PortageConfig;
+
+    let cfg_with = |raw: &str| {
+        let mut c = PortageConfig::default();
+        c.vars.insert("EMERGE_DEFAULT_OPTS".into(), raw.to_owned());
+        c
+    };
+    let weave_of = |line: &str| match parse_line(line).unwrap() {
+        Command::Weave(w) => w,
+        other => panic!("expected Weave, got {other:?}"),
+    };
+    let resolve_of = |line: &str| match parse_line(line).unwrap() {
+        Command::Resolve(r) => r,
+        other => panic!("expected Resolve, got {other:?}"),
+    };
+    let prune_of = |line: &str| match parse_line(line).unwrap() {
+        Command::Prune(p) => p,
+        other => panic!("expected Prune, got {other:?}"),
+    };
+
+    let all = cfg_with(
+        "--emptytree --select=n --deep=2 --getbinpkg=n --with-bdeps-auto=n \
+         --rebuild-if-new-slot=n --binpkg-respect-user-patches=n \
+         --ignore-built-slot-operator-deps=y --rebuilt-binaries-timestamp=123 \
+         --buildpkg-exclude=virtual/*",
+    );
+    let w = replay_weave_defaults(&weave_of("weave @world"), &all, false);
+    let r = &w.request;
+    assert!(r.empty_tree && r.oneshot && w.exec.oneshot && r.deep && r.deep_limit == Some(2));
+    assert!(r.no_getbinpkg && !r.getbinpkg && !r.remote_binpkgs_enabled(true));
+    assert_eq!(
+        (
+            r.with_bdeps_auto,
+            r.rebuild_if_new_slot,
+            r.binpkg_respect_user_patches
+        ),
+        (Some(false), Some(false), Some(false))
+    );
+    assert!(r.ignore_built_slot_operator_deps && r.rebuilt_binaries_timestamp == Some(123));
+    assert_eq!(r.buildpkg_exclude, vec!["virtual/*"]);
+    assert!(
+        replay_prune_defaults(&prune_of("prune"), &all, false)
+            .request
+            .with_bdeps
+            .is_none()
+    );
+
+    let res = |raw| replay_resolve_defaults(&resolve_of("resolve @world"), &cfg_with(raw)).request;
+    let r = res("-e1 --select -D2");
+    assert!(r.empty_tree && !r.oneshot && r.deep && r.deep_limit == Some(2));
+    let r = res("-uD 3");
+    assert!(r.update && r.deep && r.deep_limit == Some(3));
+    assert!(!res("--deep=0").deep && res("--deep=2 -D").deep_limit.is_none());
+    assert!(!res("--usepkg=n").no_getbinpkg && res("--usepkg=n").remote_binpkgs_enabled(true));
+    let r = res("--getbinpkg=n -G");
+    assert!(!r.no_getbinpkg && r.getbinpkg && r.usepkgonly);
+    let r = replay_resolve_defaults(
+        &resolve_of("resolve --usepkg=n @world"),
+        &cfg_with("--getbinpkg=n"),
+    )
+    .request;
+    assert!(r.no_getbinpkg && !r.remote_binpkgs_enabled(true));
+
+    // Explicit CLI flags win over every inherited value.
+    let cli = weave_of(
+        "weave -Dg --select --with-bdeps-auto=y --rebuild-if-new-slot=y \
+         --binpkg-respect-user-patches=y --ignore-built-slot-operator-deps=n \
+         --rebuilt-binaries-timestamp=9 @world",
+    );
+    let r = &replay_weave_defaults(&cli, &all, false).request;
+    assert!(r.deep && r.deep_limit.is_none() && !r.oneshot && r.getbinpkg && !r.no_getbinpkg);
+    assert_eq!(r.with_bdeps_auto, Some(true));
+    assert_eq!(r.rebuild_if_new_slot, Some(true));
+    assert_eq!(r.binpkg_respect_user_patches, Some(true));
+    assert!(!r.ignore_built_slot_operator_deps && r.rebuilt_binaries_timestamp == Some(9));
 }

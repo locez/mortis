@@ -40,6 +40,8 @@ pub(crate) struct ExplicitFlags {
     pub(crate) changed_slot: bool,
     /// `--with-bdeps`
     pub(crate) with_bdeps: bool,
+    /// `--with-bdeps-auto`
+    pub(crate) with_bdeps_auto: bool,
     /// `--dynamic-deps`
     pub(crate) dynamic_deps: bool,
     /// `--binpkg-respect-use`
@@ -68,6 +70,8 @@ pub(crate) struct ExplicitFlags {
     pub(crate) getbinpkg_exclude: bool,
     /// `--getbinpkg-include`
     pub(crate) getbinpkg_include: bool,
+    /// `--buildpkg-exclude`
+    pub(crate) buildpkg_exclude: bool,
     /// `-j` / `--jobs`
     pub(crate) jobs: bool,
     /// `-l` / `--load-average`

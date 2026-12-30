@@ -97,12 +97,11 @@ pub(crate) fn parse_solver_tokens(
                 explicit.update = true;
             }
             Short('D') => {
-                req.deep = true;
-                req.deep_limit = None;
+                (req.deep, req.deep_limit) = opt_deep(&mut parser, false)?;
                 explicit.deep = true;
             }
             Long("deep") => {
-                (req.deep, req.deep_limit) = opt_deep(&mut parser)?;
+                (req.deep, req.deep_limit) = opt_deep(&mut parser, true)?;
                 explicit.deep = true;
             }
             Short('N') | Long("newuse") => {
@@ -199,6 +198,10 @@ pub(crate) fn parse_solver_tokens(
                 req.with_bdeps = Some(parse_yes_no(&parser.value()?, "with-bdeps")?);
                 explicit.with_bdeps = true;
             }
+            Long("with-bdeps-auto") => {
+                req.with_bdeps_auto = Some(parse_yes_no(&parser.value()?, "with-bdeps-auto")?);
+                explicit.with_bdeps_auto = true;
+            }
             Long("dynamic-deps") => {
                 req.dynamic_deps = parse_yes_no(&parser.value()?, "dynamic-deps")?;
                 explicit.dynamic_deps = true;
@@ -268,6 +271,14 @@ pub(crate) fn parse_solver_tokens(
                     "getbinpkg-include",
                 )?;
                 explicit.getbinpkg_include = true;
+            }
+            Long("buildpkg-exclude") => {
+                push_filter_atoms(
+                    &mut req.buildpkg_exclude,
+                    parser.value()?,
+                    "buildpkg-exclude",
+                )?;
+                explicit.buildpkg_exclude = true;
             }
             Long("usepkg-exclude-live") => {
                 req.usepkg_exclude_live = Some(opt_yes_no(&mut parser, "usepkg-exclude-live")?);
@@ -503,11 +514,15 @@ pub(crate) fn parse_solver_tokens(
     })))
 }
 
-/// Parses `--deep[=N]` / `--deep N` (Portage `valid_integers`,
+/// Parses `-D [N]` / `--deep[=N]` / `--deep N` (Portage `valid_integers`,
 /// `_emerge/main.py:1039-1054`): bare means unlimited, `0` disables deep
-/// traversal, and `N > 0` limits traversal depth to `N`.
-fn opt_deep(parser: &mut lexopt::Parser) -> Result<(bool, Option<usize>), lexopt::Error> {
-    let raw = match parser.optional_value() {
+/// traversal, and `N > 0` limits traversal depth to `N`. For short `-D`,
+/// `allow_inline` is `false` so clustered `-uDN` never mistakes `N` for a value.
+fn opt_deep(
+    parser: &mut lexopt::Parser,
+    allow_inline: bool,
+) -> Result<(bool, Option<usize>), lexopt::Error> {
+    let raw = match allow_inline.then(|| parser.optional_value()).flatten() {
         Some(v) => Some(v),
         None => parser.try_raw_args().and_then(|mut raw| {
             raw.peek()?
