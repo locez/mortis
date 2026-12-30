@@ -16,6 +16,26 @@ use crate::sys_unix::fnmatch_bytes;
 
 const XATTR_ERANGE_RETRIES: usize = 4;
 
+/// Linux `fchmodat2(2)` syscall number (Linux 6.6+, unified UAPI number 452).
+///
+/// `libc` 0.2.191 omits `SYS_fchmodat2` on several Linux targets (including
+/// `aarch64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `arm`, `riscv64`,
+/// and `powerpc64`), so we define the canonical kernel ABI number explicitly.
+#[cfg(all(target_arch = "x86_64", target_pointer_width = "32"))]
+const SYS_FCHMODAT2: libc::c_long = 0x4000_0000 + 452;
+#[cfg(target_arch = "mips")]
+const SYS_FCHMODAT2: libc::c_long = 4000 + 452;
+#[cfg(all(target_arch = "mips64", target_pointer_width = "64"))]
+const SYS_FCHMODAT2: libc::c_long = 5000 + 452;
+#[cfg(all(target_arch = "mips64", target_pointer_width = "32"))]
+const SYS_FCHMODAT2: libc::c_long = 6000 + 452;
+#[cfg(not(any(
+    all(target_arch = "x86_64", target_pointer_width = "32"),
+    target_arch = "mips",
+    target_arch = "mips64",
+)))]
+const SYS_FCHMODAT2: libc::c_long = 452;
+
 fn io_err(path: &Path, source: io::Error) -> MergeError {
     MergeError::Io {
         path: path.to_path_buf(),
@@ -180,13 +200,14 @@ pub(crate) fn fchmod_regular_at_nofollow(
         if next != cur {
             // SAFETY: `dir_fd` is open and `name` is NUL-terminated; Linux `fchmodat2`
             // supports `AT_SYMLINK_NOFOLLOW` atomically without symlink traversal.
+            // Integer args are widened to `libc::c_long` for musl/glibc variadic `syscall(2)`.
             let rc = unsafe {
                 libc::syscall(
-                    libc::SYS_fchmodat2,
-                    dir_fd,
+                    SYS_FCHMODAT2,
+                    dir_fd as libc::c_long,
                     name.as_ptr(),
-                    next as libc::mode_t,
-                    libc::AT_SYMLINK_NOFOLLOW,
+                    next as libc::c_long,
+                    libc::AT_SYMLINK_NOFOLLOW as libc::c_long,
                 )
             };
             if rc != 0 {
@@ -703,6 +724,47 @@ mod tests {
         f.set_len(1024 * 1024).unwrap();
         let err = read_regular_file_capped(&big, 1024).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sec4_fchmod_regular_at_nofollow_handles_unreadable_file_and_ignores_symlink() {
+        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+        assert_eq!(SYS_FCHMODAT2, libc::SYS_fchmodat2);
+
+        let tmp = mk_tmp("fchmod-unreadable");
+        let unreadable = tmp.join("unreadable");
+        let target = tmp.join("victim");
+        let link = tmp.join("link");
+        fs::write(&unreadable, b"x").unwrap();
+        fs::write(&target, b"y").unwrap();
+        fs::set_permissions(&unreadable, Permissions::from_mode(0o004)).unwrap();
+        fs::set_permissions(&target, Permissions::from_mode(0o004)).unwrap();
+        symlink(&target, &link).unwrap();
+
+        let dir_fd = open_dir_nofollow(&tmp).unwrap();
+        let res = fchmod_regular_at_nofollow(dir_fd.as_raw_fd(), c"unreadable", &unreadable, |m| {
+            m & !0o004
+        });
+        match res {
+            Ok(()) => {
+                assert_eq!(
+                    fs::symlink_metadata(&unreadable).unwrap().mode() & 0o777,
+                    0o000
+                );
+            }
+            Err(MergeError::Io { ref source, .. })
+                if source.raw_os_error() == Some(libc::ENOSYS) => {}
+            Err(err) => panic!("unexpected fchmod_regular_at_nofollow error: {err}"),
+        }
+
+        fchmod_regular_at_nofollow(dir_fd.as_raw_fd(), c"link", &link, |m| m & !0o004).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().mode() & 0o777,
+            0o004,
+            "symlink target must never be modified"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
