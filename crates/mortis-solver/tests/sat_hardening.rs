@@ -6,12 +6,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use common::{EcoBuilder, cpvs, req};
+use common::{EcoBuilder, TempFsRoot, cpvs, req};
 use mortis_plan::{
     ActionKind, ConfigChange, ConflictReason, DepEdgeKind, DepcleanRequest, ResolveStatus,
 };
 use mortis_solver::Engine;
-use mortis_store::config::{ConfiguredSet, UpdateEntry};
+use mortis_store::config::{ConfiguredSet, RepoConfig, UpdateEntry};
 
 // ---------------------------------------------------------------------------
 // SAT-1: Depclean fail-closed on unsatisfied deps + depclean-lib-check
@@ -315,45 +315,72 @@ fn sat_3_binpkg_chost_validation_and_non_autounmaskable() {
 }
 
 // ---------------------------------------------------------------------------
-// SAT-4: GroundedUseDep [!flag?] formatting & iuse_effective filtering
+// SAT-4: GroundedUseDep [!flag?] formatting & Portage EAPI <5 vs >=5 USE filtering
 // ---------------------------------------------------------------------------
 
 #[test]
 fn sat_4_dynamic_deps_negated_use_dep_and_iuse_effective_filtering() {
-    let mut eco = EcoBuilder::new();
-    // `app-1.0` was built with `ssl` enabled AND a stale `ghost` flag NOT in IUSE_EFFECTIVE.
-    // Its live ebuild has `dev-libs/foo:=[!ssl?] ghost? ( dev-libs/ghost )`.
-    // Because `ssl` IS enabled, `[!ssl?]` evaluates to unconstrained (`required: None`),
-    // NOT `[ssl?]`, so `dev-libs/foo` (which does NOT have `ssl` in IUSE) MUST still match!
-    // And `ghost` is NOT in `IUSE_EFFECTIVE`, so `dev-libs/ghost` must NOT be required!
-    eco.vdb("app-misc/app-1.0")
-        .iuse("ssl")
-        .iuse_effective(&["ssl", "amd64"])
-        .use_flags(&["ssl", "ghost"])
-        .rdepend("dev-libs/foo:0/1=");
-    eco.vdb("dev-libs/foo-1.0").slot("0/1");
-    eco.vdb("dev-libs/ghost-1.0");
-    eco.repo("app-misc/app-1.0")
-        .iuse("ssl")
-        .rdepend("dev-libs/foo:=[!ssl?] ghost? ( dev-libs/ghost )");
-    eco.world(&["app-misc/app"]);
-    let data = eco.build();
-
-    let plan = Engine::depclean_loaded(
-        &data.config,
-        &data.vdb,
-        &DepcleanRequest {
-            dynamic_deps: true,
+    let run_case = |tag: &str, eapi: &str, vdb_rdep: &str, live_rdep: &str, stale_eff: bool| {
+        let tmp = TempFsRoot::new(tag);
+        let repo_dir = tmp.0.join("repo");
+        tmp.write(
+            "repo/metadata/md5-cache/app-misc/app-1.0",
+            &format!("EAPI={eapi}\nSLOT=0\nIUSE=ssl\nKEYWORDS=amd64\nLICENSE=MIT\nRDEPEND={live_rdep}\n_md5_=deadbeef\n"),
+        );
+        let mut eco = EcoBuilder::new();
+        eco.config.repos.push(RepoConfig {
+            name: "gentoo".into(),
+            location: repo_dir,
             ..Default::default()
-        },
-    )
-    .expect("depclean --dynamic-deps must succeed with [!ssl?] and filtered ghost flag");
-    let removed: Vec<&str> = plan.remove.iter().map(|e| e.cpv.as_str()).collect();
-    assert_eq!(
-        removed,
-        ["dev-libs/ghost-1.0"],
-        "ghost must be unreferenced (filtered by iuse_effective) and foo must be kept"
+        });
+        let mut app = eco.vdb("app-misc/app-1.0");
+        app.eapi(eapi)
+            .iuse("ssl")
+            .use_flags(&["ssl", "ghost"])
+            .rdepend(vdb_rdep);
+        if stale_eff {
+            app.iuse_effective(&["ssl", "amd64"]);
+        }
+        eco.vdb("dev-libs/foo-1.0")
+            .eapi(eapi)
+            .slot("0/1")
+            .iuse("ssl");
+        eco.vdb("dev-libs/ghost-1.0").eapi(eapi);
+        eco.world(&["app-misc/app"]);
+        let data = eco.build();
+        Engine::depclean_loaded(
+            &data.config,
+            &data.vdb,
+            &DepcleanRequest {
+                dynamic_deps: true,
+                ..Default::default()
+            },
+        )
+        .expect("depclean --dynamic-deps must succeed")
+    };
+
+    // 1. EAPI 4 (< 5): built `USE=ghost` not in explicit IUSE or profile implicit
+    //    IUSE is filtered out (`dev-libs/ghost` removed), while `[!ssl?]` keeps `foo`.
+    let plan4 = run_case(
+        "sat4-eapi4",
+        "4",
+        "dev-libs/foo",
+        "dev-libs/foo[!ssl?] ghost? ( dev-libs/ghost )",
+        false,
     );
+    let removed4: Vec<&str> = plan4.remove.iter().map(|e| e.cpv.as_str()).collect();
+    assert_eq!(removed4, ["dev-libs/ghost-1.0"]);
+
+    // 2. EAPI 8 (>= 5): Portage bug #640318 ignores stale on-disk VDB `IUSE_EFFECTIVE`;
+    //    built `USE=ghost` stays valid (`dev-libs/ghost` kept) and `[!ssl?]` + `:0/1=` keep `foo`.
+    let plan8 = run_case(
+        "sat4-eapi8",
+        "8",
+        "dev-libs/foo:0/1=",
+        "dev-libs/foo:=[!ssl?] ghost? ( dev-libs/ghost )",
+        true,
+    );
+    assert!(plan8.remove.is_empty(), "got {:?}", plan8.remove);
 }
 
 // ---------------------------------------------------------------------------

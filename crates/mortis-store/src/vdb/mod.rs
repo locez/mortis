@@ -163,8 +163,17 @@ pub struct VdbPkg {
     pub use_enabled: BTreeSet<String>,
     /// Explicit `IUSE` entries at build time.
     pub iuse: Vec<IuseEntry>,
-    /// `IUSE_EFFECTIVE` file contents when present (for accurate `-N`/`--newuse`).
+    /// On-disk `IUSE_EFFECTIVE` file contents when present (for VDB inspection
+    /// and `doctor`; SAT and `depclean` derive implicit IUSE from the current
+    /// profile + EAPI 5+ `use_enabled` per Portage `vartree.py` / `dbapi/__init__.py`).
     pub iuse_effective: Option<BTreeSet<String>>,
+    /// Build target tuple (`CHOST`), retained from consolidated `metadata` or
+    /// individual VDB file with zero extra I/O on the consolidated fast path.
+    pub chost: String,
+    /// Shared-library `PROVIDES` (from consolidated `metadata` or individual file).
+    pub provides: String,
+    /// Shared-library `REQUIRES` (from consolidated `metadata` or individual file).
+    pub requires: String,
     /// VDB `COUNTER`.
     pub counter: u64,
     /// `BUILD_TIME` unix timestamp.
@@ -373,9 +382,9 @@ pub fn load_vdb_names(root: &Path) -> Result<VdbShallowIndex, StoreError> {
 /// `#dir_mtime=`) with automatic fallback to individual VDB files.
 ///
 /// Returns `Ok(None)` when the package directory does not exist (or is not a
-/// directory), `Err(StoreError::Io { .. })` on other filesystem errors, and
-/// `Err(StoreError::Parse { .. })` on malformed VDB metadata (e.g. invalid
-/// `SLOT`).
+/// directory), and `Err(StoreError::Io { .. })` on other filesystem errors.
+/// Empty or malformed `SLOT` values coerce to `"0"` matching Portage
+/// `portage/dbapi/vartree.py:964-968`.
 pub fn load_vdb_pkg(root: &Path, cpv: &Cpv) -> Result<Option<VdbPkg>, StoreError> {
     let pkg_dir = join_under(root, "var/db/pkg")
         .join(&cpv.category)
@@ -394,13 +403,12 @@ pub fn load_vdb_pkg(root: &Path, cpv: &Cpv) -> Result<Option<VdbPkg>, StoreError
         return Ok(None);
     }
     let mut warnings = Vec::new();
-    read_vdb_pkg_at(cpv, &pkg_dir, dir_mtime_ns(&dir_st), &mut warnings)
-        .map(Some)
-        .map_err(|reason| StoreError::Parse {
-            what: pkg_dir.display().to_string(),
-            line: None,
-            reason,
-        })
+    Ok(Some(read_vdb_pkg_at(
+        cpv,
+        &pkg_dir,
+        dir_mtime_ns(&dir_st),
+        &mut warnings,
+    )))
 }
 
 /// Loads all installed packages from `<root>/var/db/pkg` in parallel using
@@ -539,7 +547,12 @@ fn scan_vdb_category(category: &str, cat_dir: &Path) -> (Vec<VdbPkg>, Vec<String
 
 fn read_vdb_pkg(cpv: &Cpv, pkg_dir: &Path, warnings: &mut Vec<String>) -> Result<VdbPkg, String> {
     let dir_st = fs::metadata(pkg_dir).map_err(|e| format!("stat failed: {e}"))?;
-    read_vdb_pkg_at(cpv, pkg_dir, dir_mtime_ns(&dir_st), warnings)
+    Ok(read_vdb_pkg_at(
+        cpv,
+        pkg_dir,
+        dir_mtime_ns(&dir_st),
+        warnings,
+    ))
 }
 
 fn read_vdb_pkg_at(
@@ -547,25 +560,66 @@ fn read_vdb_pkg_at(
     pkg_dir: &Path,
     mtime_ns: i128,
     warnings: &mut Vec<String>,
-) -> Result<VdbPkg, String> {
-    let fields = read_consolidated_metadata(&pkg_dir.join("metadata"), mtime_ns)
+) -> VdbPkg {
+    let mut fields = read_consolidated_metadata(&pkg_dir.join("metadata"), mtime_ns)
         .unwrap_or_else(|| read_individual_fields(pkg_dir));
 
-    let get = |k: &str| fields.get(k).map(String::as_str).unwrap_or("");
-    let eapi = match get("EAPI").trim() {
+    let eapi = match fields.get("EAPI").map(|s| s.trim()).unwrap_or("") {
         "" => "0".to_owned(),
         s => s.to_owned(),
     };
-    let slot_raw = get("SLOT").trim();
+    let slot_raw = fields.get("SLOT").map(|s| s.trim()).unwrap_or("");
     let slot: Slot = if slot_raw.is_empty() {
         "0".parse().expect("slot 0 is valid")
     } else {
-        slot_raw.parse().map_err(|e| format!("bad SLOT: {e}"))?
+        match slot_raw.parse() {
+            Ok(s) => s,
+            Err(e) => {
+                // Match Portage `portage/dbapi/vartree.py:964-968`: coerce
+                // corrupt/invalid VDB SLOT to "0" instead of dropping the
+                // installed package.
+                warnings.push(format!(
+                    "VDB ({cpv}): invalid SLOT '{slot_raw}' ({e}); defaulting to '0'"
+                ));
+                "0".parse().expect("slot 0 is valid")
+            }
+        }
     };
     let ctx = format!("VDB ({cpv})");
-    let keywords = parse_keywords_lenient(get("KEYWORDS"), &ctx, warnings);
-    let iuse = parse_iuse_lenient(get("IUSE"), &ctx, warnings);
-    let use_enabled = get("USE").split_whitespace().map(str::to_owned).collect();
+    let keywords = parse_keywords_lenient(
+        fields.get("KEYWORDS").map(String::as_str).unwrap_or(""),
+        &ctx,
+        warnings,
+    );
+    let iuse = parse_iuse_lenient(
+        fields.get("IUSE").map(String::as_str).unwrap_or(""),
+        &ctx,
+        warnings,
+    );
+    let use_enabled = fields
+        .get("USE")
+        .map(String::as_str)
+        .unwrap_or("")
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect();
+    let counter = fields
+        .get("COUNTER")
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let build_time = fields
+        .get("BUILD_TIME")
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let build_id = fields.get("BUILD_ID").and_then(|s| s.trim().parse().ok());
+    let defined_phases = fields
+        .get("DEFINED_PHASES")
+        .map(String::as_str)
+        .unwrap_or("")
+        .split_whitespace()
+        .filter(|&p| p != "-")
+        .map(str::to_owned)
+        .collect();
 
     // Non-consolidated VDB files (Portage _METADATA_FILE_FIELDS intentionally omits these).
     let iuse_effective = read_opt_trimmed(&pkg_dir.join("IUSE_EFFECTIVE"))
@@ -575,37 +629,46 @@ fn read_vdb_pkg_at(
         .unwrap_or(0);
     let binpkg_md5 = read_opt_trimmed(&pkg_dir.join("BINPKGMD5")).filter(|s| !s.is_empty());
 
-    Ok(VdbPkg {
+    let take = |map: &mut BTreeMap<String, String>, k: &str| map.remove(k).unwrap_or_default();
+    let take_trimmed = |map: &mut BTreeMap<String, String>, k: &str| {
+        let mut s = map.remove(k).unwrap_or_default();
+        let trimmed = s.trim();
+        if trimmed.len() != s.len() {
+            s = trimmed.to_owned();
+        }
+        s
+    };
+
+    VdbPkg {
         cpn: cpv.cpn(),
         cpv: cpv.clone(),
         slot,
         eapi,
-        repo: get("repository").trim().to_owned(),
-        depend: get("DEPEND").to_owned(),
-        rdepend: get("RDEPEND").to_owned(),
-        bdepend: get("BDEPEND").to_owned(),
-        idepend: get("IDEPEND").to_owned(),
-        pdepend: get("PDEPEND").to_owned(),
-        license: get("LICENSE").to_owned(),
-        description: get("DESCRIPTION").trim().to_owned(),
-        homepage: get("HOMEPAGE").trim().to_owned(),
+        repo: take_trimmed(&mut fields, "repository"),
+        depend: take(&mut fields, "DEPEND"),
+        rdepend: take(&mut fields, "RDEPEND"),
+        bdepend: take(&mut fields, "BDEPEND"),
+        idepend: take(&mut fields, "IDEPEND"),
+        pdepend: take(&mut fields, "PDEPEND"),
+        license: take(&mut fields, "LICENSE"),
+        description: take_trimmed(&mut fields, "DESCRIPTION"),
+        homepage: take_trimmed(&mut fields, "HOMEPAGE"),
         keywords,
         use_enabled,
         iuse,
         iuse_effective,
-        counter: get("COUNTER").trim().parse().unwrap_or(0),
-        build_time: get("BUILD_TIME").trim().parse().unwrap_or(0),
-        build_id: get("BUILD_ID").trim().parse().ok(),
+        chost: take_trimmed(&mut fields, "CHOST"),
+        provides: take_trimmed(&mut fields, "PROVIDES"),
+        requires: take_trimmed(&mut fields, "REQUIRES"),
+        counter,
+        build_time,
+        build_id,
         binpkg_md5,
         size,
-        defined_phases: get("DEFINED_PHASES")
-            .split_whitespace()
-            .filter(|&p| p != "-")
-            .map(str::to_owned)
-            .collect(),
-        restrict: get("RESTRICT").to_owned(),
-        properties: get("PROPERTIES").trim().to_owned(),
-    })
+        defined_phases,
+        restrict: take(&mut fields, "RESTRICT"),
+        properties: take_trimmed(&mut fields, "PROPERTIES"),
+    }
 }
 
 /// Parses Portage 3.0.83 `metadata` file iff `#format=1` AND `#dir_mtime=`
@@ -674,230 +737,4 @@ fn read_opt_trimmed(path: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
-pub(super) mod tests {
-    use super::*;
-    use std::sync::atomic::AtomicU64;
-
-    pub(super) struct TempVdb(pub(super) PathBuf);
-
-    impl TempVdb {
-        pub(super) fn new(tag: &str) -> Self {
-            static N: AtomicU64 = AtomicU64::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "mortis-vdb-{tag}-{}-{}",
-                std::process::id(),
-                N.fetch_add(1, Ordering::Relaxed)
-            ));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-
-        pub(super) fn write(&self, rel: &str, content: &str) {
-            let p = self.0.join(rel);
-            if let Some(parent) = p.parent() {
-                fs::create_dir_all(parent).unwrap();
-            }
-            fs::write(p, content).unwrap();
-        }
-    }
-
-    impl Drop for TempVdb {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
-    #[test]
-    fn honors_fresh_metadata_and_falls_back_when_stale_or_absent() {
-        let tmp = TempVdb::new("mixed");
-
-        // 1. Fresh consolidated metadata (#format=1 + exact #dir_mtime)
-        let fresh_dir = tmp.0.join("var/db/pkg/sys-libs/pam-1.7.4");
-        fs::create_dir_all(&fresh_dir).unwrap();
-        tmp.write(
-            "var/db/pkg/sys-libs/pam-1.7.4/IUSE_EFFECTIVE",
-            "nls amd64\n",
-        );
-        tmp.write("var/db/pkg/sys-libs/pam-1.7.4/SIZE", "123456\n");
-        tmp.write("var/db/pkg/sys-libs/pam-1.7.4/BINPKGMD5", "deadbeef\n");
-        // Write individual SLOT that DIFFERS from metadata to prove fast path ran!
-        tmp.write("var/db/pkg/sys-libs/pam-1.7.4/SLOT", "99\n");
-        let meta_path = fresh_dir.join("metadata");
-        fs::write(
-            &meta_path,
-            "#format=1\nEAPI=8\nSLOT=0/2\nUSE=nls amd64\nIUSE=nls\nRDEPEND=sys-libs/gdbm:0/6=\nDESCRIPTION=Linux-PAM (Pluggable Authentication Modules)\nHOMEPAGE=https://github.com/linux-pam/linux-pam\nPROPERTIES=live interactive\nCOUNTER=42\nBUILD_TIME=1700000000\nBUILD_ID=3\nrepository=gentoo\n",
-        )
-        .unwrap();
-        // Stamp #dir_mtime AFTER all directory mutations (just like Portage!).
-        let st = fs::metadata(&fresh_dir).unwrap();
-        let mtime_ns = i128::from(st.mtime()) * 1_000_000_000 + i128::from(st.mtime_nsec());
-        let mut meta = fs::read_to_string(&meta_path).unwrap();
-        meta.push_str(&format!("#dir_mtime={mtime_ns}\n"));
-        fs::write(&meta_path, meta).unwrap();
-
-        // 2. Stale metadata (#dir_mtime mismatch -> falls back to individual files)
-        tmp.write(
-            "var/db/pkg/dev-libs/stale-1.0/metadata",
-            "#format=1\nSLOT=wrong\n#dir_mtime=1\n",
-        );
-        tmp.write("var/db/pkg/dev-libs/stale-1.0/SLOT", "0/5\n");
-        tmp.write("var/db/pkg/dev-libs/stale-1.0/EAPI", "8\n");
-        tmp.write("var/db/pkg/dev-libs/stale-1.0/USE", "ssl\n");
-        tmp.write("var/db/pkg/dev-libs/stale-1.0/repository", "overlay\n");
-        tmp.write(
-            "var/db/pkg/dev-libs/stale-1.0/DESCRIPTION",
-            "Legacy standalone description\n",
-        );
-        tmp.write(
-            "var/db/pkg/dev-libs/stale-1.0/HOMEPAGE",
-            "https://example.invalid/stale\n",
-        );
-        tmp.write("var/db/pkg/dev-libs/stale-1.0/PROPERTIES", "live\n");
-
-        // 3. Minimal entry with absent DESCRIPTION/HOMEPAGE/PROPERTIES defaults to empty strings
-        tmp.write("var/db/pkg/dev-libs/minimal-1.0/SLOT", "0\n");
-
-        // 4. -MERGING- directory must be skipped
-        tmp.write("var/db/pkg/dev-libs/-MERGING-tmp-1.0/SLOT", "0\n");
-
-        let idx = load_vdb(&tmp.0).unwrap();
-        assert_eq!(idx.len(), 3);
-
-        let pam = idx.find(&"sys-libs/pam-1.7.4".parse().unwrap()).unwrap();
-        assert_eq!(pam.slot.slot, "0");
-        assert_eq!(pam.slot.subslot.as_deref(), Some("2"));
-        assert_eq!(pam.counter, 42);
-        assert_eq!(pam.build_id, Some(3));
-        assert_eq!(pam.size, 123_456);
-        assert_eq!(pam.binpkg_md5.as_deref(), Some("deadbeef"));
-        assert_eq!(
-            pam.description,
-            "Linux-PAM (Pluggable Authentication Modules)"
-        );
-        assert_eq!(pam.homepage, "https://github.com/linux-pam/linux-pam");
-        assert_eq!(pam.properties, "live interactive");
-        assert!(pam.use_enabled.contains("nls"));
-        assert!(pam.iuse_effective.as_ref().unwrap().contains("amd64"));
-
-        let stale = idx.find(&"dev-libs/stale-1.0".parse().unwrap()).unwrap();
-        assert_eq!(stale.slot.subslot.as_deref(), Some("5"));
-        assert_eq!(stale.repo, "overlay");
-        assert_eq!(stale.description, "Legacy standalone description");
-        assert_eq!(stale.homepage, "https://example.invalid/stale");
-        assert_eq!(stale.properties, "live");
-        assert_eq!(stale.size, 0);
-
-        let minimal = idx.find(&"dev-libs/minimal-1.0".parse().unwrap()).unwrap();
-        assert!(minimal.description.is_empty());
-        assert!(minimal.homepage.is_empty());
-        assert!(minimal.properties.is_empty());
-    }
-
-    #[test]
-    fn load_vdb_names_handles_missing_dir_skips_merging_and_reads_lazy_metadata() {
-        // 1. Missing /var/db/pkg returns empty index cleanly.
-        let empty = TempVdb::new("shallow-missing");
-        let empty_idx = load_vdb_names(&empty.0).unwrap();
-        assert!(empty_idx.by_cpn.is_empty());
-        assert!(
-            empty_idx
-                .get(&"sys-apps/coreutils".parse().unwrap())
-                .is_empty()
-        );
-
-        // 2. Populated VDB with >4 categories (exercises parallel branch),
-        //    multi-version slot sorting, -MERGING- / hidden / non-CPV skips,
-        //    fresh #format=1 metadata, stale #format=1 fallback, and legacy files.
-        let tmp = TempVdb::new("shallow");
-
-        // Fresh #format=1 consolidated metadata (differs from individual files to prove fast path).
-        let fresh_dir = tmp.0.join("var/db/pkg/sys-libs/pam-1.7.4");
-        fs::create_dir_all(&fresh_dir).unwrap();
-        tmp.write("var/db/pkg/sys-libs/pam-1.7.4/repository", "wrong-repo\n");
-        tmp.write("var/db/pkg/sys-libs/pam-1.7.4/DESCRIPTION", "wrong desc\n");
-        let meta_path = fresh_dir.join("metadata");
-        fs::write(
-            &meta_path,
-            "#format=1\nrepository=gentoo\nDESCRIPTION=Linux-PAM modules\n",
-        )
-        .unwrap();
-        let st = fs::metadata(&fresh_dir).unwrap();
-        let mtime_ns = dir_mtime_ns(&st);
-        let mut meta = fs::read_to_string(&meta_path).unwrap();
-        meta.push_str(&format!("#dir_mtime={mtime_ns}\n"));
-        fs::write(&meta_path, meta).unwrap();
-
-        // Stale #format=1 metadata falls back to individual files.
-        tmp.write(
-            "var/db/pkg/dev-libs/stale-1.0/metadata",
-            "#format=1\nrepository=stale\nDESCRIPTION=stale\n#dir_mtime=1\n",
-        );
-        tmp.write("var/db/pkg/dev-libs/stale-1.0/repository", "overlay\n");
-        tmp.write(
-            "var/db/pkg/dev-libs/stale-1.0/DESCRIPTION",
-            "Legacy fallback description\n",
-        );
-
-        // Legacy individual files + multi-version sorting.
-        tmp.write("var/db/pkg/dev-lang/python-3.13.1/repository", "gentoo\n");
-        tmp.write(
-            "var/db/pkg/dev-lang/python-3.13.1/DESCRIPTION",
-            "Python 3.13\n",
-        );
-        tmp.write("var/db/pkg/dev-lang/python-3.12.8/repository", "gentoo\n");
-        tmp.write(
-            "var/db/pkg/dev-lang/python-3.12.8/DESCRIPTION",
-            "Python 3.12\n",
-        );
-
-        // Extra categories (>4 total) plus minimal entry with missing files.
-        fs::create_dir_all(tmp.0.join("var/db/pkg/app-misc/minimal-1.0")).unwrap();
-        fs::create_dir_all(tmp.0.join("var/db/pkg/sys-apps/coreutils-9.5")).unwrap();
-
-        // Entries that MUST be skipped.
-        fs::create_dir_all(tmp.0.join("var/db/pkg/sys-apps/-MERGING-coreutils-9.6")).unwrap();
-        fs::create_dir_all(tmp.0.join("var/db/pkg/sys-apps/.hidden-1.0")).unwrap();
-        fs::create_dir_all(tmp.0.join("var/db/pkg/sys-apps/not-a-cpv")).unwrap();
-        tmp.write("var/db/pkg/sys-apps/plain-file-1.0", "not a dir\n");
-        fs::create_dir_all(tmp.0.join("var/db/pkg/.hidden-cat/pkg-1.0")).unwrap();
-
-        let shallow = load_vdb_names(&tmp.0).unwrap();
-        assert_eq!(shallow.by_cpn.len(), 5);
-
-        let py_cpn: Cpn = "dev-lang/python".parse().unwrap();
-        let py_cpvs = shallow.get(&py_cpn);
-        assert_eq!(
-            py_cpvs.iter().map(ToString::to_string).collect::<Vec<_>>(),
-            vec!["dev-lang/python-3.12.8", "dev-lang/python-3.13.1"]
-        );
-
-        let core_cpn: Cpn = "sys-apps/coreutils".parse().unwrap();
-        assert_eq!(shallow.get(&core_cpn).len(), 1);
-        assert_eq!(
-            shallow.get(&core_cpn)[0].to_string(),
-            "sys-apps/coreutils-9.5"
-        );
-
-        // Lazy metadata reads match full VDB semantics.
-        assert_eq!(
-            shallow.read_repo_and_description(&"sys-libs/pam-1.7.4".parse().unwrap()),
-            ("gentoo".to_owned(), "Linux-PAM modules".to_owned())
-        );
-        assert_eq!(
-            shallow.read_repo_and_description(&"dev-libs/stale-1.0".parse().unwrap()),
-            (
-                "overlay".to_owned(),
-                "Legacy fallback description".to_owned()
-            )
-        );
-        assert_eq!(
-            shallow.read_repo_and_description(&"dev-lang/python-3.13.1".parse().unwrap()),
-            ("gentoo".to_owned(), "Python 3.13".to_owned())
-        );
-        assert_eq!(
-            shallow.read_repo_and_description(&"app-misc/minimal-1.0".parse().unwrap()),
-            (String::new(), String::new())
-        );
-    }
-}
+pub(super) mod tests;

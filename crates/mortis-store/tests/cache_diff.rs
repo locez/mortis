@@ -10,7 +10,6 @@ use std::path::PathBuf;
 
 use common::TempRoot;
 use mortis_pms::{Cpn, Cpv};
-use mortis_store::StoreError;
 use mortis_store::cache::{
     diff_repo_indexes, load_repos, load_repos_cached_summary, load_repos_for_cpns,
     load_repos_summary, warm_repo_snapshot,
@@ -420,7 +419,7 @@ fn load_vdb_pkg_honors_format1_fallback_missing_non_dir_and_parse_errors() {
     // 4. Plain file instead of directory -> Ok(None).
     tmp.write("var/db/pkg/app-misc/filepkg-1.0", "not a dir\n");
 
-    // 5. Malformed SLOT -> Err(StoreError::Parse { .. }).
+    // 5. Malformed SLOT -> coerces to "0" matching Portage `vartree.py:964-968`.
     tmp.write("var/db/pkg/app-misc/badslot-1.0/SLOT", "not/a/valid/slot\n");
 
     let full_vdb = load_vdb(&tmp.0).unwrap();
@@ -448,6 +447,19 @@ fn load_vdb_pkg_honors_format1_fallback_missing_non_dir_and_parse_errors() {
         None
     );
 
-    let err = load_vdb_pkg(&tmp.0, &"app-misc/badslot-1.0".parse().unwrap()).unwrap_err();
-    assert!(matches!(err, StoreError::Parse { .. }), "got {err:?}");
+    let badslot_cpv: Cpv = "app-misc/badslot-1.0".parse().unwrap();
+    let badslot = load_vdb_pkg(&tmp.0, &badslot_cpv)
+        .unwrap()
+        .expect("badslot coerces to slot 0");
+    assert_eq!(&badslot, full_vdb.find(&badslot_cpv).unwrap());
+    assert_eq!(badslot.slot.slot, "0");
+    assert_eq!(badslot.slot.subslot, None);
+    assert!(
+        full_vdb
+            .warnings
+            .iter()
+            .any(|w| w.contains("app-misc/badslot-1.0") && w.contains("defaulting to '0'")),
+        "expected corrupt SLOT warning, got {:?}",
+        full_vdb.warnings
+    );
 }

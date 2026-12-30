@@ -16,7 +16,9 @@ use mortis_store::use_eval::UseEvaluator;
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
 use crate::depclean_anyof::{all_selected_already_kept, format_any_of_expr, select_any_of_atoms};
-use crate::depclean_dynamic::{VdbVisibility, apply_dynamic_deps, evaluate_vdb_visibilities};
+use crate::depclean_dynamic::{
+    VdbMeta, VdbVisibility, apply_dynamic_deps, build_vdb_meta, evaluate_vdb_visibilities,
+};
 use crate::depclean_order::order_removals;
 use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::provider::broot::is_cross_root;
@@ -49,11 +51,6 @@ pub(crate) enum RevSource {
 pub(crate) struct RevEdge {
     pub(crate) source: RevSource,
     pub(crate) atom: String,
-}
-
-struct VdbMeta {
-    iuse_effective: BTreeSet<String>,
-    enabled: BTreeSet<String>,
 }
 
 struct PendingAnyOf {
@@ -343,12 +340,12 @@ impl<'a> DepcleanCtx<'a> {
     ) -> Self {
         let evaluator = UseEvaluator::new(config);
         let profile_iuse_eff = evaluator.profile_iuse_effective();
+        let updates = ScopedUpdates::from_config(config);
         let metas: Vec<VdbMeta> = vdb
             .packages
             .iter()
-            .map(|p| build_vdb_meta(p, profile_iuse_eff))
+            .map(|p| build_vdb_meta(config, &evaluator, &updates, p, profile_iuse_eff))
             .collect();
-        let updates = ScopedUpdates::from_config(config);
         let enabled_uses: Vec<BTreeSet<String>> = metas.iter().map(|m| m.enabled.clone()).collect();
         let visibilities = evaluate_vdb_visibilities(
             config,
@@ -843,30 +840,6 @@ const fn is_hard_unmerge_dep(class: DepClass) -> bool {
     )
 }
 
-fn build_vdb_meta(vdb: &VdbPkg, profile_iuse_eff: &BTreeSet<String>) -> VdbMeta {
-    let explicit: BTreeSet<String> = vdb.iuse.iter().map(|e| e.flag.clone()).collect();
-    let mut iuse_effective = match &vdb.iuse_effective {
-        Some(s) => s.clone(),
-        None => {
-            let mut s = explicit.clone();
-            s.extend(profile_iuse_eff.iter().cloned());
-            s.extend(vdb.use_enabled.iter().cloned());
-            s
-        }
-    };
-    iuse_effective.extend(explicit);
-    let enabled: BTreeSet<String> = vdb
-        .use_enabled
-        .iter()
-        .filter(|f| iuse_effective.contains(*f))
-        .cloned()
-        .collect();
-    VdbMeta {
-        iuse_effective,
-        enabled,
-    }
-}
-
 fn format_not_installed_warning(vdb: &VdbIndex, raw: &str) -> String {
     match format_did_you_mean(vdb.by_cpn.keys(), raw) {
         Some(dym) => format!("no installed package matching '{raw}' ({dym})"),
@@ -927,3 +900,7 @@ fn parse_atom_list(
     }
     Ok(out)
 }
+
+#[cfg(test)]
+#[path = "depclean_tests.rs"]
+mod tests;

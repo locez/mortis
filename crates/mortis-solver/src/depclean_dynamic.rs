@@ -11,14 +11,84 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use mortis_pms::{Cpn, Cpv, DepAtom, DepExpr, SlotDep, parse_dep_expr};
+use mortis_pms::{Cpn, Cpv, DepAtom, DepExpr, Keyword, SlotDep, parse_dep_expr};
 use mortis_store::cache::{EbuildHydrator, RepoPkg, load_repo_pkgs_for_vdb};
 use mortis_store::config::PortageConfig;
 use mortis_store::use_eval::{PkgMeta, UseEvaluator};
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
 use crate::model::{GroundedExpr, ground_dep_expr};
+use crate::provider::exclude::{accept_chosts_from_config, chost_matches_pattern};
 use crate::updates::{IndexedUpdates, ScopedUpdates, rewrite_dep_expr};
+
+/// Effective `IUSE_EFFECTIVE` and validated enabled `USE` flags for one
+/// installed VDB package (derived from current profile + EAPI 5+ built `USE`,
+/// never stale on-disk VDB `IUSE_EFFECTIVE`).
+pub(crate) struct VdbMeta {
+    pub(crate) iuse_effective: BTreeSet<String>,
+    pub(crate) enabled: BTreeSet<String>,
+}
+
+/// Computes Portage-aligned `iuse_effective` and `enabled` USE flags for an
+/// installed VDB package (`portage/dbapi/__init__.py:240-280`, bug #640318).
+pub(crate) fn build_vdb_meta(
+    config: &PortageConfig,
+    evaluator: &UseEvaluator,
+    updates: &ScopedUpdates,
+    vdb: &VdbPkg,
+    profile_iuse_eff: &BTreeSet<String>,
+) -> VdbMeta {
+    let explicit: BTreeSet<String> = vdb.iuse.iter().map(|e| e.flag.clone()).collect();
+    if vdb.eapi.trim().parse::<u32>().is_ok_and(|n| n >= 5) {
+        let mut iuse_effective = explicit;
+        iuse_effective.extend(profile_iuse_eff.iter().cloned());
+        iuse_effective.extend(vdb.use_enabled.iter().cloned());
+        VdbMeta {
+            iuse_effective,
+            enabled: vdb.use_enabled.clone(),
+        }
+    } else {
+        let (eff_cpv, eff_slot) = updates.effective_vdb_cpv_slot(vdb);
+        let pm = PkgMeta {
+            cpv: &eff_cpv,
+            slot: &eff_slot,
+            repo: (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
+            eapi: &vdb.eapi,
+            keywords: &vdb.keywords,
+            iuse: &vdb.iuse,
+            restrict: &vdb.restrict,
+            properties: &vdb.properties,
+            license: &vdb.license,
+            build_id: vdb.build_id,
+        };
+        let mut iuse_effective = evaluator.eval_use(&pm).iuse_effective;
+        let hidden_prefixes: Vec<String> = config
+            .var("USE_EXPAND_HIDDEN")
+            .map(|s| {
+                s.split_whitespace()
+                    .map(|v| format!("{}_", v.to_ascii_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !hidden_prefixes.is_empty() {
+            for f in &vdb.use_enabled {
+                if hidden_prefixes.iter().any(|p| f.starts_with(p)) {
+                    iuse_effective.insert(f.clone());
+                }
+            }
+        }
+        let enabled: BTreeSet<String> = vdb
+            .use_enabled
+            .iter()
+            .filter(|f| iuse_effective.contains(*f))
+            .cloned()
+            .collect();
+        VdbMeta {
+            iuse_effective,
+            enabled,
+        }
+    }
+}
 
 /// Precomputed Portage 3-tier installed-package visibility for VDB `depclean`
 /// (`_emerge/depgraph.py:8561-8595`, `_emerge/Package.py:498`,
@@ -155,11 +225,13 @@ pub(crate) fn evaluate_vdb_visibilities(
         let fb_map = load_repo_pkgs_for_vdb(config, &fallback_queries, Some(hydrator));
         for (q_idx, eb) in &fb_map {
             let vdb_idx = fallback_owners[*q_idx];
-            if !fallback_visible.contains(&vdb_idx) && repo_pkg_is_visible(config, evaluator, eb) {
+            if !fallback_visible.contains(&vdb_idx) && repo_pkg_is_visible(evaluator, eb) {
                 fallback_visible.insert(vdb_idx);
             }
         }
     }
+
+    let accept_chosts = accept_chosts_from_config(config);
 
     vdb.packages
         .iter()
@@ -182,13 +254,22 @@ pub(crate) fn evaluate_vdb_visibilities(
             let hard_visible = eapi_is_supported(&p.eapi)
                 && evaluator.check_mask(&pm).is_none()
                 && evaluator.check_license(&pm, enabled).is_ok();
+            // Portage `_emerge/Package.py:450-451, 506-518`: CHOST mismatch
+            // sets `masks["CHOST"]` (tier 2 `no_masks`), while installed
+            // `_eval_visibility` (`hard_visible`) ignores `CHOST`.
+            let chost_ok = accept_chosts.is_empty()
+                || p.chost.is_empty()
+                || accept_chosts
+                    .iter()
+                    .any(|pat| chost_matches_pattern(&p.chost, pat));
             let no_masks = hard_visible
+                && chost_ok
                 && evaluator.check_keywords(&pm).is_ok()
                 && evaluator.check_properties(&pm, enabled).is_ok()
                 && evaluator.check_restrict(&pm, enabled).is_ok();
             let equiv_ebuild_visible = live_map.and_then(|m| m.get(&idx)).map_or_else(
                 || fallback_visible.contains(&idx),
-                |eb| repo_pkg_is_visible(config, evaluator, eb),
+                |eb| repo_pkg_is_visible(evaluator, eb),
             );
             VdbVisibility {
                 hard_visible,
@@ -199,13 +280,10 @@ pub(crate) fn evaluate_vdb_visibilities(
         .collect()
 }
 
-fn repo_pkg_is_visible(config: &PortageConfig, evaluator: &UseEvaluator, eb: &RepoPkg) -> bool {
-    if !eapi_is_supported(&eb.eapi)
-        || config
-            .repos
-            .iter()
-            .any(|r| r.name == eb.repo && r.eapis_banned.contains(&eb.eapi))
-    {
+fn repo_pkg_is_visible(evaluator: &UseEvaluator, eb: &RepoPkg) -> bool {
+    // Portage treats `layout.conf` `eapis-banned` as QA-only (`RepoConfig.eapi_is_banned`
+    // has zero SAT/depclean callers), so only unsupported EAPIs hide an equivalent ebuild.
+    if !eapi_is_supported(&eb.eapi) {
         return false;
     }
     let pm = PkgMeta::from(eb);
@@ -218,11 +296,15 @@ fn repo_pkg_is_visible(config: &PortageConfig, evaluator: &UseEvaluator, eb: &Re
         && evaluator.check_restrict(&pm, &eff.enabled).is_ok()
 }
 
-/// Substituted dependency strings (`DEPEND`, `RDEPEND`, `BDEPEND`, `IDEPEND`,
-/// `PDEPEND`) computed from a live [`RepoPkg`] with built `:=` sub-slot atoms
-/// preserved from the installed [`VdbPkg`].
+/// Substituted live ebuild metadata (`EAPI`, `KEYWORDS`, `DEPEND`, `RDEPEND`,
+/// `BDEPEND`, `IDEPEND`, `PDEPEND`) computed from a live [`RepoPkg`] with built
+/// `:=` sub-slot atoms preserved from the installed [`VdbPkg`], matching
+/// Portage `_emerge/FakeVartree.py:114, 197` (`_portdb_keys = Package._dep_keys
+/// + ("EAPI", "KEYWORDS")`).
 #[derive(Debug, Clone)]
 pub(crate) struct SubstitutedDeps {
+    pub(crate) eapi: String,
+    pub(crate) keywords: Vec<Keyword>,
     pub(crate) depend: String,
     pub(crate) rdepend: String,
     pub(crate) bdepend: String,
@@ -230,9 +312,9 @@ pub(crate) struct SubstitutedDeps {
     pub(crate) pdepend: String,
 }
 
-/// Computes live dependency strings for `vdb_pkg` from `live` while preserving
-/// built `:=` sub-slot operator atoms in place (D-09), returning `None` if
-/// EAPI compatibility disallows substitution.
+/// Computes live dependency strings plus overlaid `EAPI`/`KEYWORDS` for
+/// `vdb_pkg` from `live` while preserving built `:=` sub-slot operator atoms in
+/// place (D-09), returning `None` if EAPI compatibility disallows substitution.
 pub(crate) fn substitute_live_pkg_deps(
     vdb_pkg: &VdbPkg,
     live: &RepoPkg,
@@ -242,9 +324,13 @@ pub(crate) fn substitute_live_pkg_deps(
         return None;
     }
 
-    let enabled = vdb_enabled_use(vdb_pkg);
+    // Built `:=` slot-operator deps only exist in EAPI 5+, where Portage
+    // (`portage/dbapi/__init__.py:261-278`, bug #640318) treats all built
+    // `USE` flags as valid `IUSE_EFFECTIVE` without reading stale on-disk
+    // `IUSE_EFFECTIVE`.
+    let enabled = &vdb_pkg.use_enabled;
     let preserved = if eapi_supports_slot_operator(&vdb_pkg.eapi) {
-        find_built_slot_operator_atoms(vdb_pkg, &enabled, updates)?
+        find_built_slot_operator_atoms(vdb_pkg, enabled, updates)?
     } else {
         Default::default()
     };
@@ -254,16 +340,20 @@ pub(crate) fn substitute_live_pkg_deps(
     }
 
     Some(SubstitutedDeps {
-        depend: merge_live_with_preserved(&live.depend, &preserved.depend, &enabled),
-        rdepend: merge_live_with_preserved(&live.rdepend, &preserved.rdepend, &enabled),
-        bdepend: merge_live_with_preserved(&live.bdepend, &preserved.bdepend, &enabled),
-        idepend: merge_live_with_preserved(&live.idepend, &preserved.idepend, &enabled),
-        pdepend: merge_live_with_preserved(&live.pdepend, &preserved.pdepend, &enabled),
+        eapi: live.eapi.clone(),
+        keywords: live.keywords.clone(),
+        depend: merge_live_with_preserved(&live.depend, &preserved.depend, enabled),
+        rdepend: merge_live_with_preserved(&live.rdepend, &preserved.rdepend, enabled),
+        bdepend: merge_live_with_preserved(&live.bdepend, &preserved.bdepend, enabled),
+        idepend: merge_live_with_preserved(&live.idepend, &preserved.idepend, enabled),
+        pdepend: merge_live_with_preserved(&live.pdepend, &preserved.pdepend, enabled),
     })
 }
 
 fn apply_live_pkg_deps(vdb_pkg: &mut VdbPkg, live: &RepoPkg, updates: &IndexedUpdates) {
     if let Some(sub) = substitute_live_pkg_deps(vdb_pkg, live, updates) {
+        vdb_pkg.eapi = sub.eapi;
+        vdb_pkg.keywords = sub.keywords;
         vdb_pkg.depend = sub.depend;
         vdb_pkg.rdepend = sub.rdepend;
         vdb_pkg.bdepend = sub.bdepend;
@@ -303,21 +393,6 @@ impl PreservedBuiltAtoms {
             || !self.bdepend.is_empty()
             || !self.idepend.is_empty()
             || !self.pdepend.is_empty()
-    }
-}
-
-fn vdb_enabled_use(vdb_pkg: &VdbPkg) -> BTreeSet<String> {
-    match &vdb_pkg.iuse_effective {
-        Some(eff) => {
-            let explicit: BTreeSet<&str> = vdb_pkg.iuse.iter().map(|e| e.flag.as_str()).collect();
-            vdb_pkg
-                .use_enabled
-                .iter()
-                .filter(|f| eff.contains(*f) || explicit.contains(f.as_str()))
-                .cloned()
-                .collect()
-        }
-        None => vdb_pkg.use_enabled.clone(),
     }
 }
 

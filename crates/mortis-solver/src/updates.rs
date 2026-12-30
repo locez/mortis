@@ -435,9 +435,11 @@ pub(crate) fn vdb_indices_for_effective_cpn<'a>(
     }
 }
 
-/// Selects the single canonical VDB index for `(cpn, slot)` (highest
-/// `(version, counter, vdb_idx)`), preventing duplicate same-slot VDB entries
-/// from creating ghost solvables or inconsistent slot lookups.
+/// Selects the single canonical VDB index for `(cpn, slot)` using strictly
+/// highest `COUNTER` (matching Portage `_emerge/FakeVartree.py:361-367` /
+/// `PackageVirtualDbapi.py:110-128`), with deterministic `(version, vdb_idx)`
+/// tie-breaking, preventing duplicate same-slot VDB entries from creating ghost
+/// solvables or inconsistent slot lookups.
 pub(crate) fn canonical_vdb_idx(
     vdb: &VdbIndex,
     updates: &ScopedUpdates,
@@ -459,10 +461,9 @@ pub(crate) fn canonical_vdb_idx(
         .max_by(|&a, &b| {
             let pa = &vdb.packages[a];
             let pb = &vdb.packages[b];
-            pa.cpv
-                .version
-                .cmp(&pb.cpv.version)
-                .then_with(|| pa.counter.cmp(&pb.counter))
+            pa.counter
+                .cmp(&pb.counter)
+                .then_with(|| pa.cpv.version.cmp(&pb.cpv.version))
                 .then_with(|| a.cmp(&b))
         })
 }

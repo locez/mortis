@@ -23,7 +23,7 @@ use mortis_store::elf::{
     NeededEntry, approx_multilib_category, normalize_elf_path, parse_needed_elf_2_lenient,
     scan_elf_file,
 };
-use mortis_store::vdb::VdbIndex;
+use mortis_store::vdb::{VdbIndex, VdbPkg};
 
 use crate::depclean::{DepcleanCtx, RevSource};
 use crate::model::{DepClass, eval_token_expr};
@@ -86,7 +86,7 @@ pub(crate) fn protect_elf_lib_consumers(
         .map(|idx| {
             let pkg = ctx.vdb_pkg(idx);
             let pkg_dir = vdb_root.join(&pkg.cpv.category).join(pkg.cpv.pf());
-            read_pkg_elf_objects(&pkg_dir)
+            read_pkg_elf_objects(&pkg_dir, pkg)
         })
         .collect();
 
@@ -278,14 +278,13 @@ pub(crate) fn preserved_rebuild_consumers(config: &PortageConfig, vdb: &VdbIndex
     let mut target_dirs: HashMap<(String, String), HashSet<DirKey>> = HashMap::new();
 
     for entry in &config.sets.preserved_rebuild {
-        for raw_path in &entry.paths {
-            let norm = normalize_elf_path(raw_path);
+        // Match Portage `PreservedLibsRegistry.pruneNonExisting` (bug #406837):
+        // classify preserved paths with `lstat` and only count symlinks whose
+        // target still resolves to a preserved regular file in this same entry,
+        // so symlinks redirected elsewhere (e.g. by eselect) never masquerade
+        // as preserved libraries or hide live providers.
+        for (norm, disk_path, dev_ino) in active_preserved_entry_paths(root, &entry.paths) {
             preserved_paths.insert(norm.clone());
-            let disk_path = resolve_in_root(root, &norm);
-            let Ok(meta) = fs::metadata(&disk_path) else {
-                continue;
-            };
-            let dev_ino = (meta.dev(), meta.ino());
             preserved_inodes.insert(dev_ino);
             let Ok(Some(ne)) = scan_elf_file(&disk_path, &norm) else {
                 continue;
@@ -415,6 +414,76 @@ pub(crate) fn preserved_rebuild_consumers(config: &PortageConfig, vdb: &VdbIndex
 enum DirKey {
     Inode(u64, u64),
     Path(String),
+}
+
+/// Classifies `entry_paths` with `lstat` and returns `(norm_path, disk_path,
+/// (dev, ino))` for preserved regular files plus symlinks whose target still
+/// resolves to a preserved regular file in the same entry (matching Portage
+/// `PreservedLibsRegistry.pruneNonExisting`, bug #406837).
+fn active_preserved_entry_paths(
+    root: &Path,
+    raw_paths: &[String],
+) -> Vec<(String, PathBuf, (u64, u64))> {
+    let mut regulars: HashMap<String, (PathBuf, (u64, u64))> = HashMap::new();
+    let mut ordered_regulars: Vec<String> = Vec::new();
+    let mut symlinks: Vec<(String, String)> = Vec::new();
+    let mut symlink_targets: HashMap<String, String> = HashMap::new();
+
+    for raw_path in raw_paths {
+        let norm = normalize_elf_path(raw_path);
+        let leaf_disk = if root == Path::new("/") {
+            PathBuf::from(&norm)
+        } else {
+            root.join(norm.trim_start_matches('/'))
+        };
+        let Ok(lst) = fs::symlink_metadata(&leaf_disk) else {
+            continue;
+        };
+        if lst.file_type().is_file() {
+            let dev_ino = (lst.dev(), lst.ino());
+            if regulars
+                .insert(norm.clone(), (leaf_disk, dev_ino))
+                .is_none()
+            {
+                ordered_regulars.push(norm);
+            }
+        } else if lst.file_type().is_symlink()
+            && let Ok(target) = fs::read_link(&leaf_disk)
+        {
+            let target_str = target.to_string_lossy();
+            let resolved = if target_str.starts_with('/') {
+                normalize_elf_path(&target_str)
+            } else {
+                let parent = Path::new(&norm)
+                    .parent()
+                    .map(|p| p.to_string_lossy())
+                    .unwrap_or(std::borrow::Cow::Borrowed("/"));
+                normalize_elf_path(&format!("{parent}/{target_str}"))
+            };
+            symlink_targets.insert(norm.clone(), resolved.clone());
+            symlinks.push((norm, resolved));
+        }
+    }
+
+    let mut out = Vec::with_capacity(ordered_regulars.len() + symlinks.len());
+    for norm in &ordered_regulars {
+        if let Some((disk_path, dev_ino)) = regulars.get(norm) {
+            out.push((norm.clone(), disk_path.clone(), *dev_ino));
+        }
+    }
+    for (link_norm, mut cur) in symlinks {
+        for _ in 0..8 {
+            if let Some((disk_path, dev_ino)) = regulars.get(&cur) {
+                out.push((link_norm, disk_path.clone(), *dev_ino));
+                break;
+            }
+            let Some(next) = symlink_targets.get(&cur) else {
+                break;
+            };
+            cur = next.clone();
+        }
+    }
+    out
 }
 
 fn resolve_in_root(root: &Path, norm_rel: &str) -> PathBuf {
@@ -632,16 +701,23 @@ fn consumer_search_keys(
     keys
 }
 
-fn read_pkg_elf_objects(pkg_dir: &Path) -> PkgElfObjects {
+fn read_pkg_elf_objects(pkg_dir: &Path, pkg: &VdbPkg) -> PkgElfObjects {
     let mut info = PkgElfObjects::default();
     if let Ok(raw) = fs::read_to_string(pkg_dir.join("NEEDED.ELF.2")) {
         info.needed_entries = parse_needed_elf_2_lenient(&raw);
         return info;
     }
-    if let Ok(raw) = fs::read_to_string(pkg_dir.join("PROVIDES")) {
+    // Prefer `PROVIDES`/`REQUIRES` already retained on `VdbPkg` (from consolidated
+    // `#format=1` `metadata` or legacy individual files) with zero extra I/O,
+    // falling back to individual files only when empty on synthetic VDB fixtures.
+    if !pkg.provides.is_empty() {
+        parse_soname_map(&pkg.provides, &mut info.fallback_provides);
+    } else if let Ok(raw) = fs::read_to_string(pkg_dir.join("PROVIDES")) {
         parse_soname_map(&raw, &mut info.fallback_provides);
     }
-    if let Ok(raw) = fs::read_to_string(pkg_dir.join("REQUIRES")) {
+    if !pkg.requires.is_empty() {
+        parse_soname_map(&pkg.requires, &mut info.fallback_needs);
+    } else if let Ok(raw) = fs::read_to_string(pkg_dir.join("REQUIRES")) {
         parse_soname_map(&raw, &mut info.fallback_needs);
     }
     info

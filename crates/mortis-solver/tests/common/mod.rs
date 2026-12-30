@@ -154,6 +154,9 @@ impl EcoBuilder {
             use_enabled,
             iuse: Vec::new(),
             iuse_effective: None,
+            chost: String::new(),
+            provides: String::new(),
+            requires: String::new(),
             counter: 1,
             build_time: 1_700_000_000,
             build_id: None,
@@ -241,6 +244,10 @@ impl EcoBuilder {
 
 pub(crate) struct PkgMut<'a>(pub(crate) &'a mut RepoPkg);
 impl PkgMut<'_> {
+    pub(crate) fn eapi(&mut self, e: &str) -> &mut Self {
+        self.0.eapi = e.into();
+        self
+    }
     pub(crate) fn slot(&mut self, s: &str) -> &mut Self {
         self.0.slot = s.parse().unwrap();
         self
@@ -309,6 +316,10 @@ impl PkgMut<'_> {
 
 pub(crate) struct VdbMut<'a>(pub(crate) &'a mut VdbPkg);
 impl VdbMut<'_> {
+    pub(crate) fn eapi(&mut self, e: &str) -> &mut Self {
+        self.0.eapi = e.into();
+        self
+    }
     pub(crate) fn slot(&mut self, s: &str) -> &mut Self {
         self.0.slot = s.parse().unwrap();
         self
