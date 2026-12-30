@@ -23,7 +23,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mortis_store::config::{BinrepoConfig, PortageConfig};
 use mortis_store::packages::{
-    MAX_PACKAGES_BYTES, edb_binhost_packages_path, is_clearsigned_packages, parse_packages_header,
+    MAX_PACKAGES_BYTES, edb_binhost_packages_path, is_clearsigned_packages,
+    is_packages_version_supported, parse_local_binhost_path, parse_packages_header,
 };
 
 use crate::auth::redact_url;
@@ -65,7 +66,7 @@ impl Default for BinhostRefreshOptions {
 pub enum BinhostRefreshOutcome {
     /// `BinrepoConfig.frozen` was `true`; skipped network completely.
     Frozen,
-    /// Non-HTTP(S) `sync-uri` (e.g. `file://` or `ssh://`); skipped HTTP refresh.
+    /// Unsupported non-HTTP(S)/non-local `sync-uri` (e.g. `ssh://` or `ftp://`); skipped refresh.
     SkippedNonHttp,
     /// Local cached `Packages` index was still within `TTL:`; no HTTP request sent.
     FreshTtl,
@@ -106,7 +107,10 @@ pub async fn refresh_binhost_indexes<T: Transport + 'static>(
         match refresh_binhost_index(transport, &config.root, &eroot, binrepo, opts.refresh, now)
             .await
         {
-            RefreshOne::Outcome(outcome) => {
+            RefreshOne::Outcome { outcome, warning } => {
+                if let Some(w) = warning {
+                    report.warnings.push(w);
+                }
                 if let BinhostRefreshOutcome::Failed(ref msg) = outcome {
                     report.warnings.push(format!(
                         "[{}] binhost Packages refresh failed: {msg}",
@@ -131,11 +135,27 @@ pub async fn refresh_binhost_indexes<T: Transport + 'static>(
 }
 
 enum RefreshOne {
-    Outcome(BinhostRefreshOutcome),
+    Outcome {
+        outcome: BinhostRefreshOutcome,
+        warning: Option<String>,
+    },
     InMemory {
         bytes: Vec<u8>,
         warning: Option<String>,
     },
+}
+
+impl RefreshOne {
+    fn outcome(outcome: BinhostRefreshOutcome) -> Self {
+        Self::Outcome {
+            outcome,
+            warning: None,
+        }
+    }
+
+    fn failed(msg: String) -> Self {
+        Self::outcome(BinhostRefreshOutcome::Failed(msg))
+    }
 }
 
 struct CachedIndexInfo {
@@ -157,11 +177,12 @@ async fn refresh_binhost_index<T: Transport + 'static>(
     now_secs: i64,
 ) -> RefreshOne {
     if binrepo.frozen {
-        return RefreshOne::Outcome(BinhostRefreshOutcome::Frozen);
+        return RefreshOne::outcome(BinhostRefreshOutcome::Frozen);
     }
     let sync_uri = binrepo.sync_uri.trim().trim_end_matches('/');
-    if !is_http_or_https(sync_uri) {
-        return RefreshOne::Outcome(BinhostRefreshOutcome::SkippedNonHttp);
+    let local_binhost_dir = parse_local_binhost_path(sync_uri);
+    if local_binhost_dir.is_none() && !is_http_or_https(sync_uri) {
+        return RefreshOne::outcome(BinhostRefreshOutcome::SkippedNonHttp);
     }
 
     let raw_cache_path = edb_binhost_packages_path(eroot, sync_uri);
@@ -172,37 +193,25 @@ async fn refresh_binhost_index<T: Transport + 'static>(
     .await
     {
         Ok(Ok(p)) => p,
-        Ok(Err(e)) => {
-            return RefreshOne::Outcome(BinhostRefreshOutcome::Failed(format!(
-                "cache path confinement failed: {e}"
-            )));
-        }
-        Err(e) => {
-            return RefreshOne::Outcome(BinhostRefreshOutcome::Failed(format!(
-                "cache confinement task panicked: {e}"
-            )));
-        }
+        Ok(Err(e)) => return RefreshOne::failed(format!("cache path confinement failed: {e}")),
+        Err(e) => return RefreshOne::failed(format!("cache confinement task panicked: {e}")),
     };
 
     let read_path = cache_path.clone();
     let cached = match tokio::task::spawn_blocking(move || read_cached_index(&read_path)).await {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => {
-            return RefreshOne::Outcome(BinhostRefreshOutcome::Failed(format!(
+            return RefreshOne::failed(format!(
                 "failed reading cached index {}: {e}",
                 cache_path.display()
-            )));
+            ));
         }
-        Err(e) => {
-            return RefreshOne::Outcome(BinhostRefreshOutcome::Failed(format!(
-                "cache read task panicked: {e}"
-            )));
-        }
+        Err(e) => return RefreshOne::failed(format!("cache read task panicked: {e}")),
     };
 
     if let Some(ref info) = cached {
         if !refresh {
-            return RefreshOne::Outcome(BinhostRefreshOutcome::Cached);
+            return RefreshOne::outcome(BinhostRefreshOutcome::Cached);
         }
         let freshness_ts = info.download_timestamp.unwrap_or(info.file_mtime);
         if let Some(ttl) = info.ttl
@@ -210,94 +219,118 @@ async fn refresh_binhost_index<T: Transport + 'static>(
             && ttl > 0.0
             && (freshness_ts as f64) + ttl > (now_secs as f64)
         {
-            return RefreshOne::Outcome(BinhostRefreshOutcome::FreshTtl);
+            return RefreshOne::outcome(BinhostRefreshOutcome::FreshTtl);
         }
     }
 
-    let url = format!("{sync_uri}/Packages");
-    let safe_url = redact_url(&url);
-    let mut req = Request::get(url);
-    if let Some(ref info) = cached {
-        let ims_ts = info
-            .local_timestamp
-            .map(|t| t.saturating_add(TIMESTAMP_TOLERANCE_SECS))
-            .unwrap_or(info.file_mtime);
-        req = req.with_if_modified_since(format_http_date(ims_ts));
-    }
-
-    let mut resp = match transport.get(&req).await {
-        Ok(r) => r,
-        Err(e) => {
-            return RefreshOne::Outcome(BinhostRefreshOutcome::Failed(format!("{safe_url}: {e}")));
+    let (body, safe_url) = if let Some(local_dir) = local_binhost_dir {
+        let src_path = local_dir.join("Packages");
+        let safe_label = src_path.display().to_string();
+        let src_read = src_path.clone();
+        match tokio::task::spawn_blocking(move || read_local_binhost_packages(&src_read)).await {
+            Ok(Ok(bytes)) => (bytes, safe_label),
+            Ok(Err(e)) => return RefreshOne::failed(format!("{safe_label}: {e}")),
+            Err(e) => return RefreshOne::failed(format!("local binhost read panicked: {e}")),
         }
-    };
+    } else {
+        let url = format!("{sync_uri}/Packages");
+        let safe_url = redact_url(&url);
+        let mut req = Request::get(url);
+        if let Some(ref info) = cached {
+            let ims_ts = info
+                .local_timestamp
+                .map(|t| t.saturating_add(TIMESTAMP_TOLERANCE_SECS))
+                .unwrap_or(info.file_mtime);
+            req = req.with_if_modified_since(format_http_date(ims_ts));
+        }
 
-    if resp.status == 304 {
-        if let Some(info) = cached {
-            let root_w = root.to_path_buf();
-            let path_w = cache_path.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if info.clearsigned {
-                    let _ = touch_packages_mtime(&path_w, info.id, unix_to_systime(now_secs));
-                } else {
-                    let updated = inject_download_timestamp(&info.bytes, now_secs);
-                    if land_packages_atomic(&root_w, &path_w, &updated, now_secs).is_err() {
-                        let _ = touch_packages_mtime(&path_w, info.id, unix_to_systime(now_secs));
+        let mut resp = match transport.get(&req).await {
+            Ok(r) => r,
+            Err(e) => return RefreshOne::failed(format!("{safe_url}: {e}")),
+        };
+
+        if resp.status == 304 {
+            if let Some(info) = cached {
+                renew_cached_freshness(root, &cache_path, info, now_secs).await;
+            }
+            return RefreshOne::outcome(BinhostRefreshOutcome::NotModified);
+        }
+
+        if resp.status != 200 {
+            return RefreshOne::failed(format!("{safe_url}: HTTP {}", resp.status));
+        }
+
+        if let Some(cl) = resp.content_length
+            && cl > MAX_PACKAGES_BYTES
+        {
+            return RefreshOne::failed(format!(
+                "{safe_url}: Packages index exceeds {MAX_PACKAGES_BYTES}-byte limit ({cl} bytes)"
+            ));
+        }
+
+        let mut body = Vec::new();
+        loop {
+            match resp.body.next_chunk().await {
+                Ok(Some(chunk)) => {
+                    if (body.len() as u64).saturating_add(chunk.len() as u64) > MAX_PACKAGES_BYTES {
+                        return RefreshOne::failed(format!(
+                            "{safe_url}: Packages index exceeds {MAX_PACKAGES_BYTES}-byte limit"
+                        ));
                     }
+                    body.extend_from_slice(&chunk);
                 }
-            })
-            .await;
-        }
-        return RefreshOne::Outcome(BinhostRefreshOutcome::NotModified);
-    }
-
-    if resp.status != 200 {
-        return RefreshOne::Outcome(BinhostRefreshOutcome::Failed(format!(
-            "{safe_url}: HTTP {}",
-            resp.status
-        )));
-    }
-
-    if let Some(cl) = resp.content_length
-        && cl > MAX_PACKAGES_BYTES
-    {
-        return RefreshOne::Outcome(BinhostRefreshOutcome::Failed(format!(
-            "{safe_url}: Packages index exceeds {MAX_PACKAGES_BYTES}-byte limit ({cl} bytes)"
-        )));
-    }
-
-    let mut body = Vec::new();
-    loop {
-        match resp.body.next_chunk().await {
-            Ok(Some(chunk)) => {
-                if (body.len() as u64).saturating_add(chunk.len() as u64) > MAX_PACKAGES_BYTES {
-                    return RefreshOne::Outcome(BinhostRefreshOutcome::Failed(format!(
-                        "{safe_url}: Packages index exceeds {MAX_PACKAGES_BYTES}-byte limit"
-                    )));
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            Err(e) => {
-                return RefreshOne::Outcome(BinhostRefreshOutcome::Failed(format!(
-                    "{safe_url}: {e}"
-                )));
+                Ok(None) => break,
+                Err(e) => return RefreshOne::failed(format!("{safe_url}: {e}")),
             }
         }
-    }
+        (body, safe_url)
+    };
 
     let header = match parse_packages_header(&body) {
         Ok(h) => h,
-        Err(e) => {
-            return RefreshOne::Outcome(BinhostRefreshOutcome::Failed(format!(
-                "{safe_url}: malformed Packages index: {e}"
-            )));
-        }
+        Err(e) => return RefreshOne::failed(format!("{safe_url}: malformed Packages index: {e}")),
     };
     if header.is_empty() && body.iter().all(|b| b.is_ascii_whitespace()) {
-        return RefreshOne::Outcome(BinhostRefreshOutcome::Failed(format!(
-            "{safe_url}: empty Packages index"
-        )));
+        return RefreshOne::failed(format!("{safe_url}: empty Packages index"));
+    }
+    if !is_packages_version_supported(&header) {
+        let ver = header.get("VERSION").map(String::as_str).unwrap_or("");
+        return RefreshOne::failed(format!("{safe_url}: unsupported Packages VERSION {ver:?}"));
+    }
+    let remote_ts = match header
+        .get("TIMESTAMP")
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(ts) => ts,
+            Err(_) => {
+                return RefreshOne::failed(format!(
+                    "{safe_url}: malformed Packages TIMESTAMP {raw:?}"
+                ));
+            }
+        },
+        None => {
+            return RefreshOne::failed(format!("{safe_url}: Packages index missing TIMESTAMP"));
+        }
+    };
+    if let Some(info) = cached
+        && let Some(local_ts) = info.local_timestamp
+    {
+        if remote_ts < local_ts {
+            return RefreshOne::Outcome {
+                outcome: BinhostRefreshOutcome::NotModified,
+                warning: Some(format!(
+                    "[{}] refusing older remote Packages TIMESTAMP ({remote_ts} < local {local_ts}); keeping cached index",
+                    binrepo.name
+                )),
+            };
+        }
+        if remote_ts == local_ts {
+            renew_cached_freshness(root, &cache_path, info, now_secs).await;
+            return RefreshOne::outcome(BinhostRefreshOutcome::NotModified);
+        }
     }
 
     let final_bytes = if is_clearsigned_packages(&body) {
@@ -314,7 +347,7 @@ async fn refresh_binhost_index<T: Transport + 'static>(
     })
     .await
     {
-        Ok(Ok(())) => RefreshOne::Outcome(BinhostRefreshOutcome::Refreshed),
+        Ok(Ok(())) => RefreshOne::outcome(BinhostRefreshOutcome::Refreshed),
         Ok(Err(e))
             if matches!(
                 e.kind(),
@@ -326,14 +359,58 @@ async fn refresh_binhost_index<T: Transport + 'static>(
                 warning: None,
             }
         }
-        Ok(Err(e)) => RefreshOne::Outcome(BinhostRefreshOutcome::Failed(format!(
+        Ok(Err(e)) => RefreshOne::failed(format!(
             "cannot write cached index {}: {e}",
             cache_path.display()
-        ))),
-        Err(e) => RefreshOne::Outcome(BinhostRefreshOutcome::Failed(format!(
-            "cache write task panicked: {e}"
-        ))),
+        )),
+        Err(e) => RefreshOne::failed(format!("cache write task panicked: {e}")),
     }
+}
+
+async fn renew_cached_freshness(root: &Path, cache_path: &Path, info: CachedIndexInfo, now: i64) {
+    let root_w = root.to_path_buf();
+    let path_w = cache_path.to_path_buf();
+    let _ = tokio::task::spawn_blocking(move || {
+        if info.clearsigned {
+            let _ = touch_packages_mtime(&path_w, info.id, unix_to_systime(now));
+        } else {
+            let updated = inject_download_timestamp(&info.bytes, now);
+            if land_packages_atomic(&root_w, &path_w, &updated, now).is_err() {
+                let _ = touch_packages_mtime(&path_w, info.id, unix_to_systime(now));
+            }
+        }
+    })
+    .await;
+}
+
+fn read_local_binhost_packages(path: &Path) -> io::Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NONBLOCK)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "local binhost Packages is not a regular file",
+        ));
+    }
+    if meta.len() > MAX_PACKAGES_BYTES {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("Packages index exceeds {MAX_PACKAGES_BYTES}-byte limit"),
+        ));
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(MAX_PACKAGES_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_PACKAGES_BYTES {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            format!("Packages index exceeds {MAX_PACKAGES_BYTES}-byte limit"),
+        ));
+    }
+    Ok(bytes)
 }
 
 fn is_http_or_https(uri: &str) -> bool {

@@ -194,13 +194,20 @@ fn s09_p15_packages_clearsign_binpkg_format_gpkg_only_and_lenient_tokens() {
         Err(StoreError::Signature(_))
     ));
 
-    // 3. Unsigned Packages under verify_signature = Some(true) fails closed.
+    // 3. Explicit `require_signature = true` on `load_packages_file_verified`
+    //    still fails closed on unsigned files, while `load_binpkgs` with
+    //    `verify_signature = Some(true)` matches Portage: it accepts unsigned
+    //    `Packages` indexes and enforces `gpkg_only` + `.gpkg.tar` verification.
     let unsigned_uri = "https://unsigned.example/amd64";
     let unsigned_path = edb_binhost_packages_path(&tmp.0, unsigned_uri);
     fs::create_dir_all(unsigned_path.parent().unwrap()).unwrap();
     fs::write(
         &unsigned_path,
-        "VERSION: 0\n\nCPV: app-misc/unsigned-1.0\nPATH: app-misc/unsigned-1.0.gpkg.tar\nSIZE: 10\nSHA512: aa\n",
+        concat!(
+            "VERSION: 0\n\n",
+            "CPV: app-misc/unsigned-1.0\nPATH: app-misc/unsigned-1.0.gpkg.tar\nSIZE: 10\nSHA512: aa\n\n",
+            "CPV: app-misc/unsigned-legacy-1.0\nSIZE: 10\nSHA512: bb\n",
+        ),
     )
     .unwrap();
     assert!(matches!(
@@ -208,14 +215,15 @@ fn s09_p15_packages_clearsign_binpkg_format_gpkg_only_and_lenient_tokens() {
         Err(StoreError::Unsigned(_))
     ));
 
-    // 4. Local $PKGDIR/Packages tests BINPKG_FORMAT=gpkg default path + per-token
-    //    KEYWORDS/IUSE parsing + stanza BINPKG_FORMAT override.
+    // 4. Local $PKGDIR/Packages tests explicit `.gpkg.tar` PATH + per-token
+    //    KEYWORDS/IUSE parsing + legacy PATH-less stanza defaulting to `.tbz2`
+    //    even when `BINPKG_FORMAT=gpkg` is set (M19).
     tmp.write(
         "pkgdir/Packages",
         concat!(
             "VERSION: 0\n\n",
-            "CPV: app-misc/gpkgdef-1.0\nSIZE: 10\nSHA512: aa\nKEYWORDS: amd64 ~~bad ~arm64\nIUSE: +ssl bad/flag wayland\n\n",
-            "CPV: app-misc/xpakovr-1.0\nBINPKG_FORMAT: xpak\nSIZE: 10\nSHA512: aa\n",
+            "CPV: app-misc/gpkgdef-1.0\nPATH: app-misc/gpkgdef-1.0.gpkg.tar\nSIZE: 10\nSHA512: aa\nKEYWORDS: amd64 ~~bad ~arm64\nIUSE: +ssl bad/flag wayland\n\n",
+            "CPV: app-misc/xpakovr-1.0\nSIZE: 10\nSHA512: aa\n",
         ),
     );
 
@@ -256,21 +264,29 @@ fn s09_p15_packages_clearsign_binpkg_format_gpkg_only_and_lenient_tokens() {
     };
 
     let idx = load_binpkgs_with_verifier(&cfg, Some(&verifier)).unwrap();
-    // Only the valid clearsigned remote binhost loaded (tampered & unsigned-req failed closed).
+    // Tampered clearsigned index still fails closed; valid clearsigned AND
+    // unsigned `verify_signature = Some(true)` indexes load their `.gpkg.tar`
+    // entries while dropping legacy PATH-less `.tbz2` entries (H1 + M19).
     let remote_hosts: BTreeSet<&str> = idx
         .packages
         .iter()
         .filter(|p| p.is_remote)
         .filter_map(|p| p.binhost.as_deref())
         .collect();
-    assert_eq!(remote_hosts, BTreeSet::from(["signed"]));
+    assert_eq!(remote_hosts, BTreeSet::from(["signed", "unsigned-req"]));
     assert_eq!(
         idx.packages.iter().filter(|p| p.is_remote).count(),
-        3,
-        "all 3 .gpkg.tar entries in signed Packages.asc should load"
+        4,
+        "3 .gpkg.tar entries in signed Packages.asc + 1 .gpkg.tar in unsigned-req should load"
+    );
+    assert!(
+        idx.get(&"app-misc/unsigned-legacy".parse().unwrap())
+            .next()
+            .is_none(),
+        "PATH-less stanza under verify_signature=true must default to .tbz2 and be skipped"
     );
 
-    // Local gpkgdef got `.gpkg.tar` via BINPKG_FORMAT=gpkg and kept valid KEYWORDS/IUSE tokens.
+    // Explicit .gpkg.tar local entry kept valid KEYWORDS/IUSE tokens.
     let gpkgdef = idx
         .get(&"app-misc/gpkgdef".parse().unwrap())
         .next()
@@ -279,7 +295,7 @@ fn s09_p15_packages_clearsign_binpkg_format_gpkg_only_and_lenient_tokens() {
     assert_eq!(gpkgdef.keywords, parse_keywords("amd64 ~arm64").unwrap());
     assert_eq!(gpkgdef.iuse, parse_iuse("+ssl wayland").unwrap());
 
-    // Stanza BINPKG_FORMAT: xpak overrode config BINPKG_FORMAT=gpkg -> .tbz2.
+    // PATH-less local stanza defaults to `.tbz2` regardless of BINPKG_FORMAT=gpkg (M19).
     let xpakovr = idx
         .get(&"app-misc/xpakovr".parse().unwrap())
         .next()

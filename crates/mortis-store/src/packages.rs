@@ -2,58 +2,41 @@
 //! `bintree.py` header inheritance), plus Portage's `BinpkgVerifier` digest
 //! presence rule.
 
+#[path = "packages_parse.rs"]
+mod parse;
+#[path = "packages_patches.rs"]
+mod patches;
+#[path = "packages_scan.rs"]
+mod scan;
 #[path = "packages_uri.rs"]
 mod uri;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use mortis_plan::Digests;
 use mortis_pms::{Cpn, Cpv, IuseEntry, Keyword, Slot};
 
-use crate::config::PortageConfig;
+use crate::config::{BinrepoConfig, PortageConfig};
 use crate::digest::HashAlgo;
 use crate::keyring::load_keyblocks;
 use crate::signature::{PgpVerifier, SignatureVerifier};
 use crate::{StoreError, parse_iuse_lenient, parse_keywords_lenient, read_file_capped};
 
+use parse::parse_packages_body;
+pub use parse::{
+    MAX_PACKAGES_BYTES, PackageDigests, PackagesIndex, is_clearsigned_packages,
+    is_packages_version_supported, merge_packages_header_iuse_vars, package_digests,
+    parse_packages, parse_packages_header, validate_binpkg_rel_path,
+};
+pub use patches::{UserPatchCache, user_patch_digest};
 use uri::BinrepoEntryFilter;
 pub(crate) use uri::is_valid_binrepo_filter_atom;
 pub use uri::{
-    edb_binhost_packages_path, parse_binrepo_filter_pattern, uris_same_origin,
-    validate_remote_packages_uri,
+    edb_binhost_packages_path, parse_binrepo_filter_pattern, parse_local_binhost_path,
+    uris_same_origin, validate_remote_packages_uri,
 };
-
-/// Maximum size of a `Packages` index file read from disk (64 MiB).
-pub const MAX_PACKAGES_BYTES: u64 = 64 * 1024 * 1024;
-
-const CLEARSIGN_BEGIN: &str = "-----BEGIN PGP SIGNED MESSAGE-----";
-const SIG_BEGIN: &str = "-----BEGIN PGP SIGNATURE-----";
-const SIG_END: &str = "-----END PGP SIGNATURE-----";
-
-/// Header keys inherited by package stanzas when omitted (`bintree.py`
-/// `_pkgindex_inherited_keys`: `CHOST` and `REPO` / `repository`).
-const INHERITED_KEYS: [&str; 3] = ["CHOST", "REPO", "repository"];
-
-/// Parsed `Packages` index; keys kept verbatim (`CPV`, `BUILD_ID`, `PATH`,
-/// `SIZE`, `MD5`, `SHA1`, `BLAKE2B`, `SHA512`, `MTIME`, `USE`, ...).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PackagesIndex {
-    /// Header block.
-    pub header: BTreeMap<String, String>,
-    /// Package blocks in file order.
-    pub packages: Vec<BTreeMap<String, String>>,
-}
-
-/// Verified size and cryptographic digests extracted from a `Packages` entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PackageDigests {
-    /// Package size in bytes (`SIZE`).
-    pub size: u64,
-    /// Supported cryptographic digests (`BLAKE2B`, `SHA512`, `SHA256`, `SHA1`, `MD5`).
-    pub digests: Digests,
-}
 
 /// Typed binary package entry loaded from local `$PKGDIR/Packages` or a cached
 /// `binrepos.conf` `Packages` index.
@@ -132,6 +115,13 @@ pub struct BinpkgIndex {
     pub packages: Vec<BinpkgEntry>,
     /// Fast `Cpn -> indices into packages` lookup.
     pub by_cpn: HashMap<Cpn, Vec<usize>>,
+    /// Sparse `packages` index -> `USER_PATCHES` SHA-256 digest (empty when no
+    /// binpkg carries user patches, keeping common-case memory overhead at 0).
+    pub user_patches: BTreeMap<usize, String>,
+    /// Merged `Packages` header implicit-IUSE / `USE_EXPAND*` / `ARCH` values
+    /// propagated across local and remote indexes for `--usepkgonly`
+    /// (`bintree.py:_merge_pkgindex_header`).
+    pub propagated_header: BTreeMap<String, String>,
     /// Non-fatal warnings encountered while reading `Packages` files.
     pub warnings: Vec<String>,
 }
@@ -146,6 +136,8 @@ impl BinpkgIndex {
         Self {
             packages,
             by_cpn,
+            user_patches: BTreeMap::new(),
+            propagated_header: BTreeMap::new(),
             warnings: Vec::new(),
         }
     }
@@ -156,6 +148,25 @@ impl BinpkgIndex {
             .get(cpn)
             .into_iter()
             .flat_map(|idxs| idxs.iter().map(|&i| &self.packages[i]))
+    }
+
+    /// Returns the recorded `USER_PATCHES` digest for `packages[idx]` (or `""`
+    /// when absent).
+    pub fn user_patches(&self, idx: usize) -> &str {
+        self.user_patches
+            .get(&idx)
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
+    /// Sets or clears the `USER_PATCHES` digest for `packages[idx]`.
+    pub fn set_user_patches(&mut self, idx: usize, digest: String) {
+        let trimmed = digest.trim();
+        if trimmed.is_empty() {
+            self.user_patches.remove(&idx);
+        } else {
+            self.user_patches.insert(idx, trimmed.to_owned());
+        }
     }
 
     /// Number of loaded binary packages.
@@ -169,74 +180,10 @@ impl BinpkgIndex {
     }
 }
 
-/// Validates that a `Packages` `PATH:` value is a strictly relative path
-/// consisting solely of normal path segments (rejecting empty paths, leading or
-/// trailing `/`, empty segments `//`, `.`, `..`, `\`, and NUL bytes).
-pub fn validate_binpkg_rel_path(raw: &str) -> Result<PathBuf, StoreError> {
-    let bad = |reason: &str| StoreError::Parse {
-        what: "Packages PATH".to_owned(),
-        line: None,
-        reason: format!("invalid binpkg relative path {raw:?}: {reason}"),
-    };
-    if raw.is_empty() {
-        return Err(bad("path is empty"));
-    }
-    if raw.contains('\0') {
-        return Err(bad("path contains NUL byte"));
-    }
-    if raw.contains('\\') {
-        return Err(bad("path contains backslash"));
-    }
-    if raw.starts_with('/') || raw.ends_with('/') {
-        return Err(bad("path must be relative without leading/trailing slash"));
-    }
-    for seg in raw.split('/') {
-        if seg.is_empty() || seg == "." || seg == ".." {
-            return Err(bad("path contains disallowed segment"));
-        }
-    }
-    let path = PathBuf::from(raw);
-    let mut has_any = false;
-    for comp in path.components() {
-        match comp {
-            Component::Normal(_) => has_any = true,
-            _ => return Err(bad("path contains non-normal component")),
-        }
-    }
-    if !has_any {
-        return Err(bad("path has no normal components"));
-    }
-    Ok(path)
-}
-
 fn is_gpkg_path(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.ends_with(".gpkg.tar"))
-}
-
-/// Returns `true` when `bytes` begins with an OpenPGP cleartext signature armor header.
-pub fn is_clearsigned_packages(bytes: &[u8]) -> bool {
-    let first_line = match bytes.iter().position(|&b| b == b'\n') {
-        Some(idx) => &bytes[..idx],
-        None => bytes,
-    };
-    let trimmed = first_line.strip_suffix(b"\r").unwrap_or(first_line);
-    trimmed == CLEARSIGN_BEGIN.as_bytes()
-}
-
-/// Parses ONLY the header stanza of a plain or PGP-clearsigned `Packages` index
-/// (without verifying the signature) for fast cache-freshness inspection (`TTL`,
-/// `TIMESTAMP`, `DOWNLOAD_TIMESTAMP`).
-pub fn parse_packages_header(bytes: &[u8]) -> Result<BTreeMap<String, String>, StoreError> {
-    let text = String::from_utf8_lossy(bytes);
-    if is_clearsigned_packages(bytes) {
-        let body = unwrap_clearsigned(&text)?;
-        let mut lines = body.lines();
-        return Ok(read_stanza(&mut lines));
-    }
-    let mut lines = text.lines();
-    Ok(read_stanza(&mut lines))
 }
 
 fn verify_and_parse_packages_bytes(
@@ -385,6 +332,26 @@ impl VerifierProvider for LazyPgpVerifier<'_> {
     }
 }
 
+type InstanceKey = (Cpv, Option<u64>, Option<u64>, u64, Option<i64>);
+
+fn is_pkgdir_index_trusted(config: &PortageConfig) -> bool {
+    if config.features.contains("pkgdir-index-trusted") {
+        return true;
+    }
+    if !config.make_globals.is_empty() {
+        return false;
+    }
+    let has_neg = |s: &str| s.split_whitespace().any(|t| t == "-pkgdir-index-trusted");
+    let negated = config.features.contains("-pkgdir-index-trusted")
+        || config.vars.get("FEATURES").is_some_and(|s| has_neg(s))
+        || config.make_conf.get("FEATURES").is_some_and(|s| has_neg(s))
+        || config
+            .env_overrides
+            .get("FEATURES")
+            .is_some_and(|s| has_neg(s));
+    !negated
+}
+
 fn load_binpkgs_inner(
     config: &PortageConfig,
     verifier: &mut dyn VerifierProvider,
@@ -392,33 +359,37 @@ fn load_binpkgs_inner(
     apply_binrepo_filters: bool,
 ) -> Result<BinpkgIndex, StoreError> {
     let mut entries = Vec::new();
+    let mut user_patches = BTreeMap::new();
+    let mut propagated_header = BTreeMap::new();
     let mut warnings = Vec::new();
 
     let global_req_sig = config.features.contains("binpkg-request-signature");
     let global_ign_sig = !global_req_sig && config.features.contains("binpkg-ignore-signature");
-    let default_binpkg_format = config.var("BINPKG_FORMAT");
 
-    load_packages_file(
-        &config.pkgdir.join("Packages"),
-        None,
-        PackagesLoadSpec {
-            binhost: None,
-            default_uri: None,
-            is_remote: false,
-            verify_signature: None,
-            require_index_sig: false,
-            ignore_index_sig: global_ign_sig,
-            gpkg_only: global_req_sig,
-            default_binpkg_format,
-            binrepo_filter: None,
-        },
+    load_local_pkgdir(
+        config,
+        global_req_sig,
+        global_ign_sig,
         verifier,
         &mut entries,
+        &mut user_patches,
+        &mut propagated_header,
         &mut warnings,
     )?;
 
     let eroot = config.eroot();
-    for binrepo in &config.binrepos {
+    // Order remote binrepos descending by `(priority, name)` matching Portage
+    // `bintree.py:1393` + `binrepo/config.py:175`.
+    let mut ordered_binrepos: Vec<&BinrepoConfig> = config.binrepos.iter().collect();
+    ordered_binrepos.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| b.name.cmp(&a.name))
+    });
+    let mut seen_remote: Option<HashSet<InstanceKey>> =
+        (ordered_binrepos.len() > 1).then(HashSet::new);
+
+    for binrepo in ordered_binrepos {
         let edb_cache = edb_binhost_packages_path(&eroot, &binrepo.sync_uri);
         let mem_bytes = in_memory_indexes.and_then(|m| m.get(&binrepo.name));
         let index_path = if mem_bytes.is_some() || edb_cache.is_file() {
@@ -429,14 +400,25 @@ fn load_binpkgs_inner(
                 .as_ref()
                 .map(|loc| loc.join("Packages"))
                 .filter(|p| p.is_file())
+                .or_else(|| {
+                    parse_local_binhost_path(&binrepo.sync_uri)
+                        .map(|d| d.join("Packages"))
+                        .filter(|p| p.is_file())
+                })
         };
         let Some(path) = index_path else {
             continue;
         };
+        // Per Portage `bintree.py:1396`, `verify-signature = true` and
+        // `FEATURES="binpkg-request-signature"` gate `gpkg_only` + `.gpkg.tar`
+        // OpenPGP verification, NEVER requiring clearsigned `Packages` indexes
+        // (H1). `binpkg-ignore-signature` does not disable `gpkg_only`.
         let ign_sig =
             !global_req_sig && (global_ign_sig || binrepo.verify_signature == Some(false));
-        let req_sig = global_req_sig || (!ign_sig && binrepo.verify_signature == Some(true));
-        let filter = apply_binrepo_filters.then(|| BinrepoEntryFilter::from_binrepo(binrepo));
+        let gpkg_only = global_req_sig || binrepo.verify_signature == Some(true);
+        let binrepo_filter = (!binrepo.getbinpkg_exclude.is_empty()
+            || !binrepo.getbinpkg_include.is_empty())
+        .then(|| BinrepoEntryFilter::from_binrepo(binrepo));
         load_packages_file(
             &path,
             mem_bytes.map(Vec::as_slice),
@@ -445,21 +427,114 @@ fn load_binpkgs_inner(
                 default_uri: Some(&binrepo.sync_uri),
                 is_remote: true,
                 verify_signature: binrepo.verify_signature,
-                require_index_sig: req_sig,
+                require_index_sig: false,
                 ignore_index_sig: ign_sig,
-                gpkg_only: req_sig,
-                default_binpkg_format,
-                binrepo_filter: filter.as_ref(),
+                gpkg_only,
+                binrepo_filter: apply_binrepo_filters
+                    .then_some(binrepo_filter.as_ref())
+                    .flatten(),
+                claim_filter: (!apply_binrepo_filters)
+                    .then_some(binrepo_filter.as_ref())
+                    .flatten(),
             },
             verifier,
+            seen_remote.as_mut(),
             &mut entries,
+            &mut user_patches,
+            &mut propagated_header,
             &mut warnings,
         )?;
     }
 
     let mut idx = BinpkgIndex::from_packages(entries);
+    idx.user_patches = user_patches;
+    idx.propagated_header = propagated_header;
     idx.warnings = warnings;
     Ok(idx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_local_pkgdir(
+    config: &PortageConfig,
+    gpkg_only: bool,
+    ignore_sig: bool,
+    verifier: &mut dyn VerifierProvider,
+    out: &mut Vec<BinpkgEntry>,
+    user_patches: &mut BTreeMap<usize, String>,
+    propagated_header: &mut BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) -> Result<(), StoreError> {
+    let packages_path = config.pkgdir.join("Packages");
+    let trusted = is_pkgdir_index_trusted(config);
+    let mut parsed_index: Option<PackagesIndex> = None;
+    let mut need_scan = !trusted;
+
+    match load_packages_file_verified_with(&packages_path, verifier, false, ignore_sig) {
+        Ok(parsed) => {
+            if is_packages_version_supported(&parsed.header) {
+                merge_packages_header_iuse_vars(&parsed.header, propagated_header);
+                parsed_index = Some(parsed);
+            } else {
+                let ver = parsed
+                    .header
+                    .get("VERSION")
+                    .map(String::as_str)
+                    .unwrap_or("");
+                warnings.push(format!(
+                    "ignoring {}: unsupported Packages VERSION {ver:?}; scanning local PKGDIR",
+                    packages_path.display()
+                ));
+                need_scan = true;
+            }
+        }
+        Err(StoreError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            need_scan = true;
+        }
+        Err(StoreError::Io { path, source }) => {
+            return Err(StoreError::Io { path, source });
+        }
+        Err(e) => {
+            warnings.push(format!("ignoring {}: {e}", packages_path.display()));
+            need_scan = true;
+        }
+    }
+
+    let stanzas = if need_scan {
+        let existing = parsed_index.map(|p| p.packages).unwrap_or_default();
+        scan::scan_local_pkgdir(
+            &config.pkgdir,
+            existing,
+            gpkg_only,
+            ignore_sig,
+            verifier,
+            warnings,
+        )
+    } else {
+        parsed_index.map(|p| p.packages).unwrap_or_default()
+    };
+
+    let spec = PackagesLoadSpec {
+        binhost: None,
+        default_uri: None,
+        is_remote: false,
+        verify_signature: None,
+        require_index_sig: false,
+        ignore_index_sig: ignore_sig,
+        gpkg_only,
+        binrepo_filter: None,
+        claim_filter: None,
+    };
+    ingest_stanzas(
+        stanzas,
+        &spec,
+        None,
+        false,
+        None,
+        out,
+        user_patches,
+        warnings,
+    );
+    Ok(())
 }
 
 struct PackagesLoadSpec<'a> {
@@ -470,16 +545,23 @@ struct PackagesLoadSpec<'a> {
     require_index_sig: bool,
     ignore_index_sig: bool,
     gpkg_only: bool,
-    default_binpkg_format: Option<&'a str>,
     binrepo_filter: Option<&'a BinrepoEntryFilter>,
+    /// When `apply_binrepo_filters` is `false`, still consult the binrepo's
+    /// own exclude/include list before claiming a 5-tuple in `seen_remote` so
+    /// an excluded high-priority binrepo never shadows a lower-priority one.
+    claim_filter: Option<&'a BinrepoEntryFilter>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_packages_file(
     path: &Path,
     override_bytes: Option<&[u8]>,
     spec: PackagesLoadSpec<'_>,
     verifier: &mut dyn VerifierProvider,
+    seen_remote: Option<&mut HashSet<InstanceKey>>,
     out: &mut Vec<BinpkgEntry>,
+    user_patches: &mut BTreeMap<usize, String>,
+    propagated_header: &mut BTreeMap<String, String>,
     warnings: &mut Vec<String>,
 ) -> Result<(), StoreError> {
     let load_res = match override_bytes {
@@ -510,6 +592,18 @@ fn load_packages_file(
             return Ok(());
         }
     };
+    if !is_packages_version_supported(&parsed.header) {
+        let ver = parsed
+            .header
+            .get("VERSION")
+            .map(String::as_str)
+            .unwrap_or("");
+        warnings.push(format!(
+            "ignoring {}: unsupported Packages VERSION {ver:?}",
+            path.display()
+        ));
+        return Ok(());
+    }
     let (base_uri, cross_origin_uri) = if spec.is_remote {
         if let Some(raw_uri) = parsed
             .header
@@ -533,13 +627,32 @@ fn load_packages_file(
     } else {
         (None, false)
     };
-    let header_binpkg_format = parsed
-        .header
-        .get("BINPKG_FORMAT")
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
+    merge_packages_header_iuse_vars(&parsed.header, propagated_header);
+    ingest_stanzas(
+        parsed.packages,
+        &spec,
+        base_uri,
+        cross_origin_uri,
+        seen_remote,
+        out,
+        user_patches,
+        warnings,
+    );
+    Ok(())
+}
 
-    for raw in parsed.packages {
+#[allow(clippy::too_many_arguments)]
+fn ingest_stanzas(
+    stanzas: Vec<BTreeMap<String, String>>,
+    spec: &PackagesLoadSpec<'_>,
+    base_uri: Option<String>,
+    cross_origin_uri: bool,
+    mut seen_remote: Option<&mut HashSet<InstanceKey>>,
+    out: &mut Vec<BinpkgEntry>,
+    user_patches: &mut BTreeMap<usize, String>,
+    warnings: &mut Vec<String>,
+) {
+    for raw in stanzas {
         let Some(cpv_str) = raw.get("CPV") else {
             continue;
         };
@@ -555,27 +668,17 @@ fn load_packages_file(
                 Err(_) => continue,
             },
         };
+        // Per Portage `bintree.py:1022-1037,1838-1863` (M19): legacy PATH-less
+        // stanzas ALWAYS default to `<cpv>.tbz2` (never `BINPKG_FORMAT=gpkg`),
+        // so they are properly rejected under `gpkg_only`.
         let rel_path = match get("PATH").trim() {
-            "" => {
-                let fmt = raw
-                    .get("BINPKG_FORMAT")
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .or(header_binpkg_format)
-                    .or(spec.default_binpkg_format);
-                let default_rel = if fmt.is_some_and(|f| f.trim().eq_ignore_ascii_case("gpkg")) {
-                    format!("{cpv_str}.gpkg.tar")
-                } else {
-                    format!("{cpv_str}.tbz2")
-                };
-                match validate_binpkg_rel_path(&default_rel) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        warnings.push(format!("skipping binpkg {cpv_str}: {e}"));
-                        continue;
-                    }
+            "" => match validate_binpkg_rel_path(&format!("{cpv_str}.tbz2")) {
+                Ok(p) => p,
+                Err(e) => {
+                    warnings.push(format!("skipping binpkg {cpv_str}: {e}"));
+                    continue;
                 }
-            }
+            },
             p => match validate_binpkg_rel_path(p) {
                 Ok(valid) => valid,
                 Err(e) => {
@@ -593,7 +696,8 @@ fn load_packages_file(
         }
         let repo_name = raw
             .get("REPO")
-            .or_else(|| raw.get("repository"))
+            .filter(|s| !s.is_empty())
+            .or_else(|| raw.get("repository").filter(|s| !s.is_empty()))
             .cloned()
             .unwrap_or_default();
         if let Some(filter) = spec.binrepo_filter
@@ -605,6 +709,30 @@ fn load_packages_file(
         {
             continue;
         }
+        let build_id = get("BUILD_ID").trim().parse().ok();
+        let build_time = get("BUILD_TIME").trim().parse().unwrap_or(0);
+        let mtime = get("MTIME").trim().parse().ok();
+        let size = get("SIZE").trim().parse().ok();
+
+        // Multi-binhost identical 5-tuple deduplication in descending priority
+        // order (M20, matching `bintree.py:1393,1835` + `virtual.py:55`).
+        if let Some(seen) = seen_remote.as_deref_mut() {
+            let key: InstanceKey = (cpv.clone(), build_id, size, build_time, mtime);
+            if seen.contains(&key) {
+                continue;
+            }
+            let claims = spec.claim_filter.is_none_or(|f| {
+                f.allows(
+                    &cpv,
+                    &slot,
+                    (!repo_name.is_empty()).then_some(repo_name.as_str()),
+                )
+            });
+            if claims {
+                seen.insert(key);
+            }
+        }
+
         let digests: Digests = raw
             .iter()
             .filter(|(k, v)| !v.is_empty() && HashAlgo::from_portage_name(k).is_some())
@@ -617,14 +745,19 @@ fn load_packages_file(
         let ctx = format!("Packages ({cpv_str})");
         let keywords = parse_keywords_lenient(get("KEYWORDS"), &ctx, warnings);
         let iuse = parse_iuse_lenient(get("IUSE"), &ctx, warnings);
+        let user_patch_val = get("USER_PATCHES").trim();
+        let entry_idx = out.len();
+        if !user_patch_val.is_empty() {
+            user_patches.insert(entry_idx, user_patch_val.to_owned());
+        }
         out.push(BinpkgEntry {
             cpn: cpv.cpn(),
             cpv,
             slot,
-            build_id: get("BUILD_ID").trim().parse().ok(),
-            build_time: get("BUILD_TIME").trim().parse().unwrap_or(0),
-            mtime: get("MTIME").trim().parse().ok(),
-            size: get("SIZE").trim().parse().ok(),
+            build_id,
+            build_time,
+            mtime,
+            size,
             digests,
             path: rel_path,
             base_uri: base_uri.clone(),
@@ -660,152 +793,6 @@ fn load_packages_file(
                 .collect(),
         });
     }
-    Ok(())
-}
-
-/// Parses a `Packages` index (plain text or PGP-clearsigned armor), applying
-/// header inheritance defaults (`CHOST`, `REPO`) like Portage.
-///
-/// When given a PGP-clearsigned index, this strips the armor envelope and
-/// undoes RFC 4880 §7.1 dash-escaping without verifying the signature; callers
-/// requiring cryptographic verification should use [`load_packages_file_verified`]
-/// or pass raw bytes through
-/// [`crate::signature::SignatureVerifier::verify_cleartext`].
-pub fn parse_packages(text: &str) -> Result<PackagesIndex, StoreError> {
-    let body = unwrap_clearsigned(text)?;
-    Ok(parse_packages_body(&body))
-}
-
-fn parse_packages_body(body: &str) -> PackagesIndex {
-    let mut lines = body.lines();
-    let header = read_stanza(&mut lines);
-    let mut packages = Vec::new();
-    loop {
-        let mut entry = read_stanza(&mut lines);
-        if entry.is_empty() {
-            // Skip consecutive blank lines; stop only once the iterator ends.
-            let mut next = None;
-            for line in lines.by_ref() {
-                if !line.is_empty() {
-                    next = Some(line);
-                    break;
-                }
-            }
-            let Some(first) = next else {
-                break;
-            };
-            parse_kv(first, &mut entry);
-            entry.extend(read_stanza(&mut lines));
-        }
-        if entry.get("CPV").is_none_or(String::is_empty) {
-            continue;
-        }
-        for key in INHERITED_KEYS {
-            if let Some(val) = header.get(key).filter(|v| !v.is_empty()) {
-                entry.entry(key.to_owned()).or_insert_with(|| val.clone());
-            }
-        }
-        packages.push(entry);
-    }
-    PackagesIndex { header, packages }
-}
-
-/// Extracts `SIZE` and cryptographic digests from a `Packages` stanza,
-/// enforcing Portage's `BinpkgVerifier` rule: remote binary packages must
-/// declare both a valid `SIZE` and at least one supported cryptographic
-/// digest (`BLAKE2B`, `SHA512`, `SHA256`, `SHA1`, or `MD5`).
-pub fn package_digests(entry: &BTreeMap<String, String>) -> Result<PackageDigests, StoreError> {
-    let cpv = entry.get("CPV").map(String::as_str).unwrap_or("<unknown>");
-    let err = |reason: String| StoreError::Parse {
-        what: format!("Packages ({cpv})"),
-        line: None,
-        reason,
-    };
-    let size_raw = entry
-        .get("SIZE")
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| err("missing SIZE field".to_owned()))?;
-    let size = size_raw
-        .parse::<u64>()
-        .map_err(|_| err(format!("malformed SIZE {size_raw:?}")))?;
-    let digests: Digests = entry
-        .iter()
-        .filter(|(k, v)| !v.is_empty() && HashAlgo::from_portage_name(k).is_some())
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-    if digests.is_empty() {
-        return Err(err(
-            "missing cryptographic digest (BinpkgVerifier rule)".to_owned()
-        ));
-    }
-    Ok(PackageDigests { size, digests })
-}
-
-fn read_stanza<'a>(lines: &mut impl Iterator<Item = &'a str>) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for line in lines {
-        if line.is_empty() {
-            break;
-        }
-        parse_kv(line, &mut map);
-    }
-    map
-}
-
-fn parse_kv(line: &str, out: &mut BTreeMap<String, String>) {
-    let Some((key, rest)) = line.split_once(':') else {
-        return;
-    };
-    if key.is_empty() {
-        return;
-    }
-    // Portage writes `KEY: value` and slices `v[1:]` on read.
-    let val = rest.strip_prefix(' ').unwrap_or(rest);
-    out.insert(key.to_owned(), val.to_owned());
-}
-
-fn unwrap_clearsigned(text: &str) -> Result<String, StoreError> {
-    let mut lines = text.lines().enumerate();
-    let Some((_, first)) = lines.next() else {
-        return Ok(String::new());
-    };
-    if first != CLEARSIGN_BEGIN {
-        return Ok(text.to_owned());
-    }
-    let err = |line, reason: &str| StoreError::Parse {
-        what: "Packages".to_owned(),
-        line,
-        reason: reason.to_owned(),
-    };
-    // Skip armor header lines up to the blank separator line.
-    let mut saw_blank = false;
-    for (_, line) in lines.by_ref() {
-        if line.is_empty() {
-            saw_blank = true;
-            break;
-        }
-    }
-    if !saw_blank {
-        return Err(err(None, "unterminated PGP clearsign header"));
-    }
-    let mut body = String::new();
-    let mut saw_sig_begin = false;
-    for (_, line) in lines.by_ref() {
-        if line == SIG_BEGIN {
-            saw_sig_begin = true;
-            break;
-        }
-        let unescaped = line.strip_prefix("- ").unwrap_or(line);
-        body.push_str(unescaped);
-        body.push('\n');
-    }
-    if !saw_sig_begin {
-        return Err(err(None, "missing PGP signature block"));
-    }
-    if !lines.any(|(_, line)| line == SIG_END) {
-        return Err(err(None, "missing PGP signature end marker"));
-    }
-    Ok(body)
 }
 
 #[cfg(test)]

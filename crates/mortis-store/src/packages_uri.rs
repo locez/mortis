@@ -128,12 +128,60 @@ pub fn uris_same_origin(a: &str, b: &str) -> bool {
     }
 }
 
+/// Parses a local filesystem binhost `sync-uri` (`file:///abs/path`,
+/// `file://localhost/abs/path`, or bare absolute path `/abs/path`) into its
+/// normalized [`PathBuf`].
+///
+/// Rejects non-local `file://remotehost/...` authorities, relative paths, and
+/// NUL/control characters so callers can safely read local/mounted binhosts
+/// without weakening `SEC-7` HTTP(S) origin validation.
+pub fn parse_local_binhost_path(uri: &str) -> Option<PathBuf> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f || b == b'\\') {
+        return None;
+    }
+    let raw_path = if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("file") {
+            return None;
+        }
+        if rest.starts_with('/') {
+            rest
+        } else if let Some(after_host) = rest.strip_prefix("localhost").or_else(|| {
+            rest.get(..9)
+                .filter(|p| p.eq_ignore_ascii_case("localhost"))
+                .map(|_| &rest[9..])
+        }) && after_host.starts_with('/')
+        {
+            after_host
+        } else {
+            return None;
+        }
+    } else if trimmed.starts_with('/') {
+        trimmed
+    } else {
+        return None;
+    };
+    let clean = if raw_path == "/" {
+        "/"
+    } else {
+        raw_path.trim_end_matches('/')
+    };
+    if clean.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(clean))
+}
+
 /// Validates a remote binhost `Packages` `URI:` header against the binhost's
 /// configured `sync-uri` (`SEC-7`):
-/// - Allows ONLY `http://` and `https://` schemes with a valid authority/host.
-/// - Forbids insecure `https -> http` downgrades when `sync_uri` is `https://`.
+/// - For HTTP(S) binhosts (or when `sync_uri` is `None`), allows ONLY `http://`
+///   and `https://` schemes with a valid authority/host and forbids insecure
+///   `https -> http` downgrades.
+/// - For local `file://` or bare-path binhosts (`parse_local_binhost_path`),
+///   also permits local `file://` or bare-path `URI:` headers (never allowing
+///   an HTTP(S) index to redirect to `file://`).
 /// - Returns `(normalized_uri, cross_origin)` where `cross_origin` is `true`
-///   whenever `URI:`'s `(scheme, host, port)` differs from `sync_uri`'s origin.
+///   whenever an HTTP(S) `URI:`'s `(scheme, host, port)` differs from `sync_uri`.
 pub fn validate_remote_packages_uri(
     header_uri: &str,
     sync_uri: Option<&str>,
@@ -144,6 +192,16 @@ pub fn validate_remote_packages_uri(
         line: None,
         reason,
     };
+    if sync_uri.and_then(parse_local_binhost_path).is_some()
+        && let Some(local_path) = parse_local_binhost_path(trimmed)
+    {
+        let normalized = if trimmed.contains("://") {
+            format!("file://{}", local_path.display())
+        } else {
+            local_path.to_string_lossy().into_owned()
+        };
+        return Ok((normalized, false));
+    }
     let Some(header_origin) = parse_http_origin(trimmed) else {
         return Err(bad(format!(
             "unsupported or malformed binhost URI {trimmed:?}: only http:// and https:// schemes are allowed"
