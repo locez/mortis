@@ -14,7 +14,11 @@ use std::collections::{HashMap, HashSet};
 
 use mortis_plan::ResolveRequest;
 use mortis_pms::{Cpn, Cpv, DepAtom, PackagePattern, Slot, VerOp, glob_match};
-use mortis_store::config::PortageConfig;
+use mortis_store::config::{PortageConfig, RepoConfig};
+
+#[path = "exclude_chost.rs"]
+mod chost;
+pub(crate) use self::chost::{accept_chosts_from_config, chost_matches_pattern};
 
 use super::PortageProvider;
 use crate::model::ExclusionTag;
@@ -176,6 +180,30 @@ impl FilterPattern {
         }
     }
 
+    /// Scopes an unscoped pattern to `::repo_name` (matching Portage
+    /// `_emerge/depgraph.py:386-394`: `str(a) + "::" + repo.name`).
+    pub(crate) fn with_repo(&self, repo_name: &str) -> Self {
+        let mut out = self.clone();
+        match &mut out {
+            Self::Pattern(PackagePattern::Exact(atom)) => {
+                if atom.repo.is_none() {
+                    atom.repo = Some(repo_name.to_owned());
+                }
+            }
+            Self::Pattern(PackagePattern::Wildcard { repo, .. }) => {
+                if repo.is_none() {
+                    *repo = Some(repo_name.to_owned());
+                }
+            }
+            Self::VersionedCatWildcard { template, .. } => {
+                if template.repo.is_none() {
+                    template.repo = Some(repo_name.to_owned());
+                }
+            }
+        }
+        out
+    }
+
     /// Returns `true` if a package with `(cpv, slot, repo)` matches this pattern.
     pub(crate) fn matches_pkg(&self, cpv: &Cpv, slot: Option<&Slot>, repo: Option<&str>) -> bool {
         match self {
@@ -291,13 +319,6 @@ impl FilterSet {
     }
 }
 
-/// Per-repository `repos.conf` `usepkg-exclude` / `usepkg-include` filter pair (P-07).
-#[derive(Debug, Default, Clone)]
-struct RepoBinpkgFilters {
-    usepkg_exclude: FilterSet,
-    usepkg_include: FilterSet,
-}
-
 /// Per-binrepo `binrepos.conf` `getbinpkg-exclude` / `getbinpkg-include`
 /// filter pair merged with CLI `--getbinpkg-*` overrides (`PAR-2`,
 /// matching Portage `portage/dbapi/bintree.py:1398-1433`).
@@ -316,7 +337,6 @@ pub(crate) struct ResolveFilters {
     getbinpkg_exclude: FilterSet,
     getbinpkg_include: FilterSet,
     usepkg_exclude_live: bool,
-    repo_binpkg: HashMap<String, RepoBinpkgFilters>,
     binrepo_filters: HashMap<String, BinrepoFilters>,
 }
 
@@ -364,7 +384,6 @@ impl ResolveFilters {
                 getbinpkg_exclude,
                 getbinpkg_include,
                 usepkg_exclude_live,
-                repo_binpkg: HashMap::new(),
                 binrepo_filters: HashMap::new(),
             },
             warnings,
@@ -372,14 +391,31 @@ impl ResolveFilters {
     }
 
     /// Attaches per-repository `repos.conf` `usepkg-exclude` / `usepkg-include`
-    /// rules (P-07) and per-binrepo `binrepos.conf` `getbinpkg-exclude` /
-    /// `getbinpkg-include` rules merged with CLI `--getbinpkg-*` overrides
-    /// (`PAR-2`, `portage/dbapi/bintree.py:1398-1433`).
+    /// rules (matching `_emerge/actions.py:3173-3200` CLI override cancellation
+    /// and `_emerge/depgraph.py:386-394` global `atom::repo` merge) and
+    /// per-binrepo `binrepos.conf` `getbinpkg-exclude` / `getbinpkg-include`
+    /// rules merged with CLI `--getbinpkg-*` overrides
+    /// (`portage/dbapi/bintree.py:1398-1433`).
     pub(crate) fn with_repo_config(
         mut self,
         config: &PortageConfig,
         warnings: &mut Vec<String>,
     ) -> Self {
+        let cli_usepkg_excl_pats: HashSet<FilterPattern> = self
+            .usepkg_exclude
+            .entries
+            .iter()
+            .map(|e| e.pattern.clone())
+            .collect();
+        let cli_usepkg_incl_pats: HashSet<FilterPattern> = self
+            .usepkg_include
+            .entries
+            .iter()
+            .map(|e| e.pattern.clone())
+            .collect();
+        let mut extra_usepkg_excl = Vec::new();
+        let mut extra_usepkg_incl = Vec::new();
+
         for repo in &config.repos {
             if repo.usepkg_exclude.is_empty() && repo.usepkg_include.is_empty() {
                 continue;
@@ -388,19 +424,40 @@ impl ResolveFilters {
             let incl_flag = format!("repos.conf [{}] usepkg-include", repo.name);
             let excl = parse_repo_filter_set(&repo.usepkg_exclude, &excl_flag, warnings);
             let incl = parse_repo_filter_set(&repo.usepkg_include, &incl_flag, warnings);
-            let (usepkg_exclude, usepkg_include) =
+            let (repo_excl, repo_incl) =
                 cancel_exact_overlaps(excl, incl, &excl_flag, &incl_flag, warnings);
-            if usepkg_exclude.is_empty() && usepkg_include.is_empty() {
-                continue;
-            }
-            let entry = RepoBinpkgFilters {
-                usepkg_exclude,
-                usepkg_include,
-            };
-            for alias in &repo.aliases {
-                self.repo_binpkg.insert(alias.clone(), entry.clone());
-            }
-            self.repo_binpkg.insert(repo.name.clone(), entry);
+
+            // Portage `_emerge/actions.py:3173-3200` + `depgraph.py:386-394`:
+            // CLI `--usepkg-{include,exclude}` overrides conflicting repo atoms;
+            // surviving repo atoms merge scoped by `::repo` into global sets.
+            merge_repo_usepkg_entries(
+                repo_excl.entries,
+                repo,
+                &excl_flag,
+                "--usepkg-include",
+                &cli_usepkg_incl_pats,
+                &mut extra_usepkg_excl,
+                warnings,
+            );
+            merge_repo_usepkg_entries(
+                repo_incl.entries,
+                repo,
+                &incl_flag,
+                "--usepkg-exclude",
+                &cli_usepkg_excl_pats,
+                &mut extra_usepkg_incl,
+                warnings,
+            );
+        }
+        if !extra_usepkg_excl.is_empty() {
+            let mut entries = std::mem::take(&mut self.usepkg_exclude.entries);
+            entries.extend(extra_usepkg_excl);
+            self.usepkg_exclude = FilterSet::from_entries(entries);
+        }
+        if !extra_usepkg_incl.is_empty() {
+            let mut entries = std::mem::take(&mut self.usepkg_include.entries);
+            entries.extend(extra_usepkg_incl);
+            self.usepkg_include = FilterSet::from_entries(entries);
         }
 
         let cli_excl_pats: HashSet<FilterPattern> = self
@@ -550,26 +607,6 @@ impl ResolveFilters {
                 reason: "binpkg not matched by --usepkg-include".to_owned(),
             });
         }
-        if let Some(repo_name) = repo.filter(|r| !r.is_empty())
-            && let Some(rf) = self.repo_binpkg.get(repo_name)
-        {
-            if let Some(pat) = rf.usepkg_exclude.matches(cpv, Some(slot), repo) {
-                return Some(ExclusionTag::BinpkgExcluded {
-                    reason: format!(
-                        "binpkg excluded by repos.conf [{repo_name}] usepkg-exclude '{pat}'"
-                    ),
-                });
-            }
-            if !rf.usepkg_include.is_empty()
-                && rf.usepkg_include.matches(cpv, Some(slot), repo).is_none()
-            {
-                return Some(ExclusionTag::BinpkgExcluded {
-                    reason: format!(
-                        "binpkg not matched by repos.conf [{repo_name}] usepkg-include"
-                    ),
-                });
-            }
-        }
         if self.usepkg_exclude_live && is_live {
             return Some(ExclusionTag::BinpkgExcluded {
                 reason: "live binary package excluded by --usepkg-exclude-live".to_owned(),
@@ -619,286 +656,35 @@ fn parse_repo_filter_set(raws: &[String], flag: &str, warnings: &mut Vec<String>
     FilterSet::from_entries(entries)
 }
 
-/// Extracts accepted `CHOST` regex patterns from `ACCEPT_CHOSTS`, falling back
-/// to `[CHOST]` when `ACCEPT_CHOSTS` is unset/empty (Portage `config.py:_accept_chost`).
-pub(crate) fn accept_chosts_from_config(config: &PortageConfig) -> Vec<String> {
-    if let Some(raw) = config.var("ACCEPT_CHOSTS") {
-        let toks: Vec<String> = raw.split_whitespace().map(str::to_owned).collect();
-        if !toks.is_empty() {
-            return toks;
-        }
-    }
-    if let Some(chost) = config.var("CHOST").map(str::trim).filter(|s| !s.is_empty()) {
-        return vec![chost.to_owned()];
-    }
-    Vec::new()
-}
-
-/// Anchored regex matcher for Portage `ACCEPT_CHOSTS` patterns (supporting
-/// literals, `.`, `*`, `+`, `?`, `[...]` classes/ranges/negation, `(a|b)`
-/// alternations, `\x` escapes, and optional leading `^` / trailing `$`).
-pub(crate) fn chost_matches_pattern(chost: &str, pattern: &str) -> bool {
-    let trimmed = pattern
-        .strip_prefix('^')
-        .unwrap_or(pattern)
-        .strip_suffix('$')
-        .unwrap_or_else(|| pattern.strip_prefix('^').unwrap_or(pattern));
-    if trimmed == chost {
-        return true;
-    }
-    let Some(alts) = parse_chost_alts(trimmed.as_bytes()) else {
-        return false;
-    };
-    let mut budget = 4096usize;
-    let bytes = chost.as_bytes();
-    alts.iter().any(|seq| {
-        let refs: Vec<&ChostNode> = seq.iter().collect();
-        match_chost_refs(&refs, bytes, &mut budget)
-    })
-}
-
-#[derive(Debug)]
-enum ChostNode {
-    Lit(u8),
-    Any,
-    Class {
-        neg: bool,
-        ranges: Vec<(u8, u8)>,
-    },
-    Group(Vec<Vec<ChostNode>>),
-    Rep {
-        inner: Box<ChostNode>,
-        min: usize,
-        max: Option<usize>,
-    },
-}
-
-fn parse_chost_alts(src: &[u8]) -> Option<Vec<Vec<ChostNode>>> {
-    let mut pos = 0;
-    let alts = parse_chost_alts_at(src, &mut pos, false)?;
-    (pos == src.len()).then_some(alts)
-}
-
-fn parse_chost_alts_at(src: &[u8], pos: &mut usize, in_group: bool) -> Option<Vec<Vec<ChostNode>>> {
-    let mut alts = Vec::new();
-    loop {
-        let mut seq = Vec::new();
-        while *pos < src.len() {
-            match src[*pos] {
-                b'|' => break,
-                b')' if in_group => break,
-                b')' => return None,
-                b'(' => {
-                    *pos += 1;
-                    let inner = parse_chost_alts_at(src, pos, true)?;
-                    if src.get(*pos) != Some(&b')') {
-                        return None;
-                    }
-                    *pos += 1;
-                    seq.push(apply_quantifier(src, pos, ChostNode::Group(inner)));
-                }
-                b'[' => {
-                    *pos += 1;
-                    let cls = parse_chost_class(src, pos)?;
-                    seq.push(apply_quantifier(src, pos, cls));
-                }
-                b'.' => {
-                    *pos += 1;
-                    seq.push(apply_quantifier(src, pos, ChostNode::Any));
-                }
-                b'\\' => {
-                    *pos += 1;
-                    let ch = *src.get(*pos)?;
-                    *pos += 1;
-                    seq.push(apply_quantifier(src, pos, ChostNode::Lit(ch)));
-                }
-                ch => {
-                    *pos += 1;
-                    seq.push(apply_quantifier(src, pos, ChostNode::Lit(ch)));
-                }
-            }
-        }
-        alts.push(seq);
-        if src.get(*pos) == Some(&b'|') {
-            *pos += 1;
+fn merge_repo_usepkg_entries(
+    entries: Vec<CompiledFilter>,
+    repo: &RepoConfig,
+    repo_flag: &str,
+    cli_override_flag: &str,
+    cli_override_pats: &HashSet<FilterPattern>,
+    out: &mut Vec<CompiledFilter>,
+    warnings: &mut Vec<String>,
+) {
+    for e in entries {
+        let scoped = e.pattern.with_repo(&repo.name);
+        if cli_override_pats.contains(&e.pattern) || cli_override_pats.contains(&scoped) {
+            warnings.push(format!(
+                "atom '{}' in {repo_flag} overridden by {cli_override_flag}",
+                e.raw
+            ));
             continue;
         }
-        break;
+        for alias in &repo.aliases {
+            out.push(CompiledFilter {
+                raw: format!("{}::{alias}", e.raw),
+                pattern: e.pattern.with_repo(alias),
+            });
+        }
+        out.push(CompiledFilter {
+            raw: format!("{}::{}", e.raw, repo.name),
+            pattern: scoped,
+        });
     }
-    Some(alts)
-}
-
-fn parse_chost_class(src: &[u8], pos: &mut usize) -> Option<ChostNode> {
-    let neg = src.get(*pos) == Some(&b'^');
-    if neg {
-        *pos += 1;
-    }
-    let mut ranges = Vec::new();
-    let mut first = true;
-    while *pos < src.len() {
-        let b = src[*pos];
-        if b == b']' && !first {
-            *pos += 1;
-            return Some(ChostNode::Class { neg, ranges });
-        }
-        first = false;
-        let start = if b == b'\\' {
-            *pos += 1;
-            let esc = *src.get(*pos)?;
-            *pos += 1;
-            esc
-        } else {
-            *pos += 1;
-            b
-        };
-        if src.get(*pos) == Some(&b'-') && src.get(*pos + 1).is_some_and(|&n| n != b']') {
-            *pos += 1;
-            let end = if src[*pos] == b'\\' {
-                *pos += 1;
-                let esc = *src.get(*pos)?;
-                *pos += 1;
-                esc
-            } else {
-                let c = src[*pos];
-                *pos += 1;
-                c
-            };
-            ranges.push((start.min(end), start.max(end)));
-        } else {
-            ranges.push((start, start));
-        }
-    }
-    None
-}
-
-fn apply_quantifier(src: &[u8], pos: &mut usize, node: ChostNode) -> ChostNode {
-    match src.get(*pos) {
-        Some(&b'*') => {
-            *pos += 1;
-            ChostNode::Rep {
-                inner: Box::new(node),
-                min: 0,
-                max: None,
-            }
-        }
-        Some(&b'+') => {
-            *pos += 1;
-            ChostNode::Rep {
-                inner: Box::new(node),
-                min: 1,
-                max: None,
-            }
-        }
-        Some(&b'?') => {
-            *pos += 1;
-            ChostNode::Rep {
-                inner: Box::new(node),
-                min: 0,
-                max: Some(1),
-            }
-        }
-        _ => node,
-    }
-}
-
-fn match_chost_refs(nodes: &[&ChostNode], s: &[u8], budget: &mut usize) -> bool {
-    if *budget == 0 {
-        return false;
-    }
-    *budget -= 1;
-    let Some((first, rest)) = nodes.split_first() else {
-        return s.is_empty();
-    };
-    match first {
-        ChostNode::Lit(ch) => s.first() == Some(ch) && match_chost_refs(rest, &s[1..], budget),
-        ChostNode::Any => !s.is_empty() && match_chost_refs(rest, &s[1..], budget),
-        ChostNode::Class { neg, ranges } => {
-            let Some(&b) = s.first() else {
-                return false;
-            };
-            let hit = ranges.iter().any(|&(lo, hi)| b >= lo && b <= hi);
-            (hit != *neg) && match_chost_refs(rest, &s[1..], budget)
-        }
-        ChostNode::Group(alts) => alts.iter().any(|alt| {
-            let mut combined: Vec<&ChostNode> = Vec::with_capacity(alt.len() + rest.len());
-            combined.extend(alt.iter());
-            combined.extend(rest.iter());
-            match_chost_refs(&combined, s, budget)
-        }),
-        ChostNode::Rep { inner, min, max } => {
-            match_chost_rep_refs(inner, *min, *max, rest, s, 0, budget)
-        }
-    }
-}
-
-fn match_chost_single(node: &ChostNode, s: &[u8], budget: &mut usize) -> Vec<usize> {
-    match node {
-        ChostNode::Lit(ch) => {
-            if s.first() == Some(ch) {
-                vec![1]
-            } else {
-                Vec::new()
-            }
-        }
-        ChostNode::Any => {
-            if !s.is_empty() {
-                vec![1]
-            } else {
-                Vec::new()
-            }
-        }
-        ChostNode::Class { neg, ranges } => {
-            if let Some(&b) = s.first()
-                && (ranges.iter().any(|&(lo, hi)| b >= lo && b <= hi) != *neg)
-            {
-                vec![1]
-            } else {
-                Vec::new()
-            }
-        }
-        ChostNode::Group(alts) => {
-            let mut consumed = Vec::new();
-            for end in 0..=s.len() {
-                if alts.iter().any(|alt| {
-                    let refs: Vec<&ChostNode> = alt.iter().collect();
-                    match_chost_refs(&refs, &s[..end], budget)
-                }) {
-                    consumed.push(end);
-                }
-            }
-            consumed
-        }
-        ChostNode::Rep { .. } => Vec::new(),
-    }
-}
-
-fn match_chost_rep_refs(
-    inner: &ChostNode,
-    min: usize,
-    max: Option<usize>,
-    rest: &[&ChostNode],
-    s: &[u8],
-    count: usize,
-    budget: &mut usize,
-) -> bool {
-    if *budget == 0 {
-        return false;
-    }
-    if count >= min && match_chost_refs(rest, s, budget) {
-        return true;
-    }
-    if max.is_some_and(|m| count >= m) {
-        return false;
-    }
-    for step in match_chost_single(inner, s, budget) {
-        if step == 0 {
-            continue;
-        }
-        if match_chost_rep_refs(inner, min, max, rest, &s[step..], count + 1, budget) {
-            return true;
-        }
-    }
-    false
 }
 
 fn cancel_exact_overlaps(
@@ -974,3 +760,7 @@ fn invalid_filter_err(flag: &str, raw: &str, hint: Option<String>) -> TargetErro
         hints: hint.into_iter().collect(),
     }
 }
+
+#[cfg(test)]
+#[path = "exclude_tests.rs"]
+mod tests;

@@ -427,9 +427,36 @@ fn p07_repo_usepkg_exclude_and_include_scoping() {
     );
     assert_eq!(
         kind_of("dev-libs/gentoo-pkg-1.0"),
-        ActionKind::Binpkg,
-        "overlay usepkg-include/exclude must NOT leak onto ::gentoo"
+        ActionKind::Ebuild,
+        "Portage M4: repo usepkg-include merges as atom::repo into global whitelist, restricting ::gentoo too"
     );
+
+    // Without `usepkg-include`, `[overlay] usepkg-exclude` stays scoped to `::overlay` and
+    // does NOT leak onto `::gentoo`.
+    let mut eco_ex = EcoBuilder::new();
+    eco_ex.config.repos.push(RepoConfig {
+        name: "overlay".into(),
+        location: "/nonexistent/overlay".into(),
+        priority: 10,
+        masters: vec!["gentoo".into()],
+        usepkg_exclude: vec!["app-misc/blocked".into()],
+        ..RepoConfig::default()
+    });
+    eco_ex.repo("app-misc/blocked-1.0").repo_name("overlay");
+    eco_ex
+        .binpkg("app-misc/blocked-1.0", 1)
+        .repo_name("overlay");
+    eco_ex.repo("dev-libs/gentoo-pkg-1.0").repo_name("gentoo");
+    eco_ex
+        .binpkg("dev-libs/gentoo-pkg-1.0", 1)
+        .repo_name("gentoo");
+    let mut r_ex = req(&["app-misc/blocked", "dev-libs/gentoo-pkg"]);
+    r_ex.usepkg = true;
+    let plan_ex = Engine::resolve_loaded(&eco_ex.build(), &r_ex);
+    assert!(plan_ex.is_resolved(), "{:?}", plan_ex.conflict);
+    let kind_ex = |cpv: &str| plan_ex.actions.iter().find(|a| a.cpv == cpv).unwrap().kind;
+    assert_eq!(kind_ex("app-misc/blocked-1.0"), ActionKind::Ebuild);
+    assert_eq!(kind_ex("dev-libs/gentoo-pkg-1.0"), ActionKind::Binpkg);
 }
 
 #[test]

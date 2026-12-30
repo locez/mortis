@@ -518,7 +518,8 @@ fn sat8_local_pkgdir_shadows_remote_and_build_time_beats_binrepo_priority() {
     assert_eq!(plan.actions[0].binhost, None);
     assert_eq!(plan.actions[0].build_id, Some(1));
 
-    // Same `(cpv, build_id)` deduplication: local $PKGDIR shadows remote even if remote has newer build_time.
+    // Portage H6 5-tuple deduplication `(cpv, build_id, size, build_time, mtime)`:
+    // identical 5-tuple local $PKGDIR shadows remote, while distinct `build_time` does NOT.
     let mut eco_dup = EcoBuilder::new();
     eco_dup.config.binrepos.push(BinrepoConfig {
         name: "remote-hi".into(),
@@ -535,12 +536,36 @@ fn sat8_local_pkgdir_shadows_remote_and_build_time_beats_binrepo_priority() {
         .build_time(1_700_000_100);
     eco_dup
         .binpkg("app-misc/foo-1.0", 1)
-        .build_time(1_700_000_900)
+        .build_time(1_700_000_100)
         .remote("remote-hi", "https://hi.example/bin", None);
     let p_dup = Engine::resolve_loaded(&eco_dup.build(), &r);
     assert!(p_dup.is_resolved(), "{:?}", p_dup.conflict);
     assert!(!p_dup.actions[0].is_remote_binpkg);
     assert_eq!(p_dup.actions[0].binhost, None);
+
+    // Distinct `build_time` (same cpv & build_id) is NOT shadowed -> newer remote wins.
+    let mut eco_newer = EcoBuilder::new();
+    eco_newer.config.binrepos.push(BinrepoConfig {
+        name: "remote-hi".into(),
+        sync_uri: "https://hi.example/bin".into(),
+        location: None,
+        priority: 50,
+        verify_signature: None,
+        frozen: false,
+        ..Default::default()
+    });
+    eco_newer.repo("app-misc/foo-1.0");
+    eco_newer
+        .binpkg("app-misc/foo-1.0", 1)
+        .build_time(1_700_000_100);
+    eco_newer
+        .binpkg("app-misc/foo-1.0", 1)
+        .build_time(1_700_000_900)
+        .remote("remote-hi", "https://hi.example/bin", None);
+    let p_newer = Engine::resolve_loaded(&eco_newer.build(), &r);
+    assert!(p_newer.is_resolved(), "{:?}", p_newer.conflict);
+    assert!(p_newer.actions[0].is_remote_binpkg);
+    assert_eq!(p_newer.actions[0].binhost.as_deref(), Some("remote-hi"));
 }
 
 #[test]

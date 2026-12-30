@@ -70,8 +70,7 @@ impl PortageProvider<'_> {
             let vdb_meta = self.cached_vdb_meta(vdb_idx);
             let changed = meta.cpv.version != vdb_meta.cpv.version
                 || !meta.slot.same_effective(&vdb_meta.slot)
-                || meta.eff_use.enabled != vdb_meta.eff_use.enabled
-                || meta.eff_use.iuse_effective != vdb_meta.eff_use.iuse_effective;
+                || explicit_use_changed(meta, &vdb_meta);
             if changed {
                 for alias in self.updates.reverse_move_aliases(&cpn) {
                     changed_pkgs.insert(alias.package);
@@ -303,5 +302,84 @@ impl PortageProvider<'_> {
                 .iter()
                 .any(|e| self.is_expr_satisfied_post_solve(e, merge_metas, replaced_slots)),
         }
+    }
+}
+
+/// Matches Portage `_emerge/depgraph.py:8667-8673` (`complete_if_new_use`):
+/// compares strictly explicit `IUSE` and `(USE & explicit IUSE)` so implicit
+/// profile flags never trigger spurious complete-graph scans.
+fn explicit_use_changed(a: &CandidateMeta, b: &CandidateMeta) -> bool {
+    a.eff_use.iuse != b.eff_use.iuse
+        || a.eff_use
+            .iuse
+            .iter()
+            .any(|f| a.eff_use.enabled.contains(f) != b.eff_use.enabled.contains(f))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use mortis_store::use_eval::EffectiveUse;
+
+    use super::*;
+
+    fn meta_with_use(explicit: &[&str], eff: &[&str], enabled: &[&str]) -> CandidateMeta {
+        let to_set = |items: &[&str]| {
+            items
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        CandidateMeta {
+            cpv: "app-misc/foo-1.0".parse().unwrap(),
+            slot: "0".parse().unwrap(),
+            repo: "gentoo".into(),
+            eff_use: EffectiveUse {
+                enabled: to_set(enabled),
+                iuse: to_set(explicit),
+                iuse_effective: to_set(eff),
+                forced: BTreeSet::new(),
+                masked: BTreeSet::new(),
+            },
+            norm_iuse: BTreeSet::new(),
+            excluded: None,
+            required_use_failure: None,
+            is_vdb: false,
+            is_binpkg: false,
+            binpkg_no_equiv_ebuild: false,
+            speculative_subslot_rebuild: false,
+            same_ver_rebuild_preferred: false,
+            repo_change_preferred: None,
+            rebuilt_binpkg_preferred: false,
+            upgrade_ver_preferred: false,
+            masked_downgrade_preferred: false,
+            repo_priority: 0,
+            build_time: 0,
+            build_id: None,
+            is_remote: false,
+            binpkg_use_mismatch: 0,
+        }
+    }
+
+    #[test]
+    fn m1_explicit_use_changed_ignores_implicit_profile_flags() {
+        let old = meta_with_use(
+            &["ssl"],
+            &["ssl", "amd64", "retired_implicit"],
+            &["ssl", "amd64", "retired_implicit"],
+        );
+        let new_same_explicit = meta_with_use(
+            &["ssl"],
+            &["ssl", "amd64", "new_implicit"],
+            &["ssl", "amd64", "new_implicit"],
+        );
+        assert!(!explicit_use_changed(&new_same_explicit, &old));
+
+        let new_flipped_explicit = meta_with_use(&["ssl"], &["ssl", "amd64"], &["amd64"]);
+        assert!(explicit_use_changed(&new_flipped_explicit, &old));
+
+        let new_added_iuse = meta_with_use(&["ssl", "doc"], &["ssl", "doc", "amd64"], &["ssl"]);
+        assert!(explicit_use_changed(&new_added_iuse, &old));
     }
 }

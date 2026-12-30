@@ -566,7 +566,8 @@ fn traversal_flags_with_bdeps_noreplace_emptytree_and_repo_affinity() {
 
     let p_reinstall = Engine::resolve_loaded(&data, &req(&["app-misc/top"]));
     assert_eq!(cpvs(&p_reinstall), ["app-misc/top-1.0"]);
-    assert_eq!(p_reinstall.actions[0].repo.as_deref(), Some("gentoo"));
+    // Portage 3.0.83 (H2): no installed-repo affinity; higher-priority overlay wins.
+    assert_eq!(p_reinstall.actions[0].repo.as_deref(), Some("overlay"));
 
     let mut r_nr = req(&["app-misc/top"]);
     r_nr.noreplace = true;
@@ -836,7 +837,8 @@ fn usepkgonly_newuse_respects_binpkg_use_and_avoids_mismatched_build_id() {
 
     // (3) Plain `-gG` (no `-N`/`-U`, `binpkg_respect_use: None`):
     //     - When only a mismatched BUILD_ID exists, still installs it (Portage `-gG`).
-    //     - When both matching and mismatched BUILD_IDs exist, prefers matching BUILD_ID=1.
+    //     - When multiple BUILD_IDs exist, Portage `-gG` ignores USE mismatch and
+    //       picks newest `BUILD_TIME` (BUILD_ID=2, bt=1_700_000_002 > BUILD_ID=1).
     let mut r_gg_only = req(&["app-misc/only-mismatch"]);
     r_gg_only.getbinpkg = true;
     r_gg_only.usepkgonly = true;
@@ -849,8 +851,12 @@ fn usepkgonly_newuse_respects_binpkg_use_and_avoids_mismatched_build_id() {
     r_gg_dbus.usepkgonly = true;
     let p_gg_dbus = Engine::resolve_loaded(&data, &r_gg_dbus);
     assert!(p_gg_dbus.is_resolved(), "{:?}", p_gg_dbus.conflict);
-    assert_eq!(cpvs(&p_gg_dbus), ["sys-apps/dbus-1.16.2"]);
-    assert_eq!(p_gg_dbus.actions[0].build_id, Some(1));
+    let dbus_act = p_gg_dbus
+        .actions
+        .iter()
+        .find(|a| a.cpv == "sys-apps/dbus-1.16.2")
+        .unwrap();
+    assert_eq!(dbus_act.build_id, Some(2));
 
     // (4) `-g` (without `-G`, `binpkg_respect_use: None` -> "auto"):
     //     rejects mismatched binpkg and falls back to source ebuild (no X11 pulled).
@@ -1545,8 +1551,7 @@ fn newrepo_binary_without_equivalent_requires_a_justifying_atom() {
     let mut eco = EcoBuilder::new();
     eco.repo("app-misc/pkg-1");
     eco.binpkg("app-misc/pkg-2", 1).repo_name("overlay");
-    eco.repo("app-misc/block-1")
-        .rdepend("!app-misc/pkg:0::gentoo");
+    eco.repo("app-misc/block-1").rdepend("!=app-misc/pkg-1");
     let data = eco.build();
     let mut r = req(&["app-misc/pkg", "app-misc/block"]);
     r.newrepo = true;
