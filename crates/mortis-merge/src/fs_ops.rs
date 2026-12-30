@@ -18,18 +18,19 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt}
 use std::path::{Component, Path, PathBuf};
 
 use md5::{Digest, Md5};
-
-use crate::protect::{ConfMem, ConfigProtect, ProtectDecision};
-use crate::root_path::{
+use mortis_store::sys::root_path::{
     ParentKey, join_logical_in_root, normalize_lexical, normalize_rel_path, parent_key_confined,
     parent_key_in_root, resolve_in_root_path_budget, resolve_in_root_rel, symlink_target_exists,
 };
-use crate::safe_fs::{
+use mortis_store::sys::safe_fs::{
     is_rename_source_path_trusted, is_staging_dir_trusted_for_rename, open_regular_verified,
+    random_u64,
 };
+
+use crate::protect::{ConfMem, ConfigProtect, ProtectDecision};
 #[cfg(test)]
 use crate::sys_unix::{copy_file_sparse, read_xattrs, set_xattr_entries};
-use crate::sys_unix::{mkfifo_path, random_u64, set_times_nofollow};
+use crate::sys_unix::{mkfifo_path, set_times_nofollow};
 use crate::vdb_write::{ContentsEntry, ContentsStream};
 use crate::{MergeConfig, MergeError};
 use attrs::*;
@@ -400,7 +401,8 @@ pub(crate) fn install_image_tree_with_xattrs(
             }
         } else if ft.is_file() {
             let dest = ctx.ensure_parent_dest(&rel)?;
-            let mut src_file = open_regular_verified(&src, meta.dev(), meta.ino())?;
+            let mut src_file =
+                open_regular_verified(&src, meta.dev(), meta.ino()).map_err(|e| io_err(&src, e))?;
             let md5 = compute_md5_fd(&mut src_file, &src, &mut ctx.copy_buf)?;
             let is_keep = meta.len() == 0
                 && dest
@@ -465,7 +467,8 @@ pub(crate) fn install_image_tree_with_xattrs(
             ctx.record(ContentsEntry::Fif { path: real_dest }, None)?;
         } else if ft.is_symlink() {
             let target = fs::read_link(&src).map_err(|e| io_err(&src, e))?;
-            let dest = resolve_in_root_rel(&root_norm, &real_dest, false)?;
+            let dest = resolve_in_root_rel(&root_norm, &real_dest, false)
+                .map_err(|e| io_err(&root_norm.join(real_dest.trim_start_matches('/')), e))?;
             if symlink_target_exists(&root_norm, &dest, &target) {
                 ctx.install_symlink_item(&src, &rel, &target, &meta, xattrs)?;
             } else {
@@ -495,7 +498,9 @@ pub(crate) fn install_image_tree_with_xattrs(
         last_len = deferred.len();
         let mut next = Vec::new();
         for (src, rel, target, meta, xattrs) in deferred {
-            let dest = resolve_in_root_rel(&root_norm, &rel_to_abs(&rel), false)?;
+            let abs_rel = rel_to_abs(&rel);
+            let dest = resolve_in_root_rel(&root_norm, &abs_rel, false)
+                .map_err(|e| io_err(&root_norm.join(abs_rel.trim_start_matches('/')), e))?;
             if symlink_target_exists(&root_norm, &dest, &target) {
                 ctx.install_symlink_item(&src, &rel, &target, &meta, xattrs)?;
             } else {
@@ -631,7 +636,8 @@ fn ensure_dest_dir(
                 // Blocking non-dir / dangling symlink / regular file / FIFO -> dir upgrade:
                 // move out of the way to `<path>.backup.0000` (matching Portage `vartree.py:5763`).
                 let kind = if m.file_type().is_symlink() {
-                    let resolved = resolve_in_root_path_budget(root_norm, &cand, true, &mut hops)?;
+                    let resolved = resolve_in_root_path_budget(root_norm, &cand, true, &mut hops)
+                        .map_err(|e| io_err(&cand, e))?;
                     if fs::symlink_metadata(&resolved).is_ok_and(|rm| rm.file_type().is_dir()) {
                         stack.clear();
                         if let Ok(rel) = resolved.strip_prefix(root_norm) {

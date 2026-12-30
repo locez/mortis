@@ -260,7 +260,7 @@ fn sync_cli_global_postsync_json_purity_and_non_root_preflight() {
     );
 
     // 3. Non-root unwritable repo fails preflight with exit 1 on non-TTY before spawning git.
-    if !mortis_store::hooks::is_effective_root() {
+    if !mortis_store::sys::safe_fs::is_effective_root() {
         let ro_parent = fx.dir.join("ro-parent");
         fs::create_dir_all(&ro_parent).unwrap();
         fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o555)).unwrap();

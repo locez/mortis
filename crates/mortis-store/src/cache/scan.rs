@@ -21,7 +21,7 @@ use mortis_pms::{Cpv, Slot, parse_iuse, parse_keywords};
 
 use crate::config::{PortageConfig, RepoConfig, join_under};
 use crate::digest::{HashAlgo, md5_digest};
-use crate::hooks::is_effective_root;
+use crate::sys::safe_fs::is_effective_root;
 use crate::{StoreError, read_file_capped};
 
 use super::{RepoPkg, UncachedEbuild};

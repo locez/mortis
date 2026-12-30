@@ -2,6 +2,8 @@ use std::ffi::OsStr;
 use std::os::unix::fs::symlink;
 use std::process::Command;
 
+use mortis_store::sys::env_scrub::{ScrubProfile, scrub_command_env_with_root};
+
 use crate::sys_unix::is_writable;
 
 use super::*;
@@ -340,7 +342,7 @@ fn sec6_install_info_scrubs_root_env_and_caps_runaway_pipe_output() {
         .env("EPYTHON", "python3.14")
         .env("PERL5OPT", "-Mstrict")
         .env("RUBYOPT", "-rfoo");
-    scrub_install_info_env(&mut cmd, true);
+    scrub_command_env_with_root(&mut cmd, ScrubProfile::HostTool, true);
 
     let envs: BTreeMap<_, _> = cmd
         .get_envs()

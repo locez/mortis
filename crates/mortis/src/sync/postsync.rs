@@ -10,9 +10,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use mortis_store::config::RepoConfig;
-use mortis_store::hooks::{
-    HookSecurityError, is_effective_root, verify_root_safe_dir, verify_root_safe_target,
-};
+use mortis_store::hooks::{HookSecurityError, verify_root_safe_dir, verify_root_safe_target};
+use mortis_store::sys::safe_fs::is_effective_root;
 
 use super::proc::{DEFAULT_HOOK_TIMEOUT, SyncCtx, ToolEnv};
 

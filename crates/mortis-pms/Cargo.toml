@@ -1,6 +1,6 @@
 [package]
 name = "mortis-pms"
-description = "Gentoo PMS EAPI 0-8 grammar, AST types, version ordering, and atom matching"
+description = "Gentoo PMS EAPI 0-9 grammar, AST types, version ordering, and atom matching"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

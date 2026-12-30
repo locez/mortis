@@ -16,8 +16,8 @@ use mortis_plan::{RepoSyncResult, RepoSyncStatus, SCHEMA_VERSION, SyncReport};
 use mortis_store::cache::warm_repo_snapshot;
 use mortis_store::config::{LoadOptions, PortageConfig, RepoConfig, load_sync_repos};
 use mortis_store::fuzzy::suggest;
-use mortis_store::hooks::is_effective_root;
 use mortis_store::lock::{LockGuard, is_path_writable};
+use mortis_store::sys::safe_fs::is_effective_root;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 use super::SyncOptions;

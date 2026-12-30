@@ -17,14 +17,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_store::StoreError;
 use mortis_store::lock::LockGuard;
+use mortis_store::sys::safe_fs::{random_u64, read_regular_file_capped};
 use serde::Serialize;
 use serde_json::ser::PrettyFormatter;
 use serde_json::{Map, Value};
 
 use crate::MergeError;
 use crate::root_path::resolve_state_path_in_root;
-use crate::safe_fs::read_regular_file_capped;
-use crate::sys_unix::{fsync_dir, portage_gid, random_u64};
+use crate::sys_unix::{fsync_dir, portage_gid};
 
 /// Preserved non-resume top-level keys in Portage's `_MTIMEDBKEYS`.
 const PRESERVED_KEYS: [&str; 5] = ["info", "ldpath", "starttime", "updates", "version"];

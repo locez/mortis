@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use mortis_exec::EmergeLog;
 use mortis_store::config::PortageConfig;
-use mortis_store::hooks::is_effective_root;
 use mortis_store::lock::LockGuard;
+use mortis_store::sys::safe_fs::is_effective_root;
 use mortis_store::user_db;
 
 /// Best-effort Portage-compatible `emerge.log` sync completion recorder

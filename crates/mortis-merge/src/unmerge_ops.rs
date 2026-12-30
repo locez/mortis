@@ -10,17 +10,18 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use mortis_store::sys::root_path::{
+    ParentKey, join_logical_in_root, normalize_lexical, normalize_rel_path, parent_key_confined,
+    parent_key_in_root, resolve_in_root_path, resolve_in_root_rel, strip_root_rel,
+};
+
 use crate::collision::glob_matches;
 use crate::fs_ops::{
     compute_md5, eprefix_for, is_env_d_path, is_eprefix_or_ancestor, is_ld_so_conf_path,
     is_shared_lib_path,
 };
 use crate::protect::{ConfMem, ConfigProtect, is_protected};
-use crate::root_path::{
-    ParentKey, is_info_dir_path_with, join_logical_in_root, normalize_lexical, normalize_rel_path,
-    parent_key_confined, parent_key_in_root, resolve_in_root_path, resolve_in_root_rel,
-    strip_root_rel,
-};
+use crate::root_path::is_info_dir_path_with;
 use crate::sys_unix::disarm_suid_nofollow;
 use crate::vdb_write::ContentsEntry;
 use crate::{MergeConfig, MergeError};
@@ -302,7 +303,8 @@ pub(crate) fn unmerge_contents_diff_with_owners(
         if is_dir_entry && is_eprefix_or_ancestor(&norm_rel, &eprefix) {
             continue;
         }
-        let live = resolve_in_root_rel(&root_norm, &norm_rel, false)?;
+        let live = resolve_in_root_rel(&root_norm, &norm_rel, false)
+            .map_err(|e| io_err(&root_norm.join(norm_rel.trim_start_matches('/')), e))?;
         if live == root_norm || live == eroot_norm {
             continue;
         }
@@ -516,7 +518,8 @@ fn prune_empty_dirs_bottom_up(
         if keep_paths.contains(dir_path) || is_eprefix_or_ancestor(dir_path, eprefix) {
             continue;
         }
-        let live = resolve_in_root_rel(root_norm, dir_path, false)?;
+        let live = resolve_in_root_rel(root_norm, dir_path, false)
+            .map_err(|e| io_err(&root_norm.join(dir_path.trim_start_matches('/')), e))?;
         let logical_live = join_logical_in_root(root_norm, dir_path);
         let eroot_rel = strip_root_rel(eroot_norm, &live);
         let logical_eroot_rel = strip_root_rel(eroot_norm, &logical_live);
@@ -609,14 +612,15 @@ pub(crate) fn security_check_replacing(
         if matches!(entry, ContentsEntry::Dir { .. }) {
             continue;
         }
-        let live = resolve_in_root_rel(&root_norm, entry.path(), false)?;
+        let live = resolve_in_root_rel(&root_norm, entry.path(), false)
+            .map_err(|e| io_err(&root_norm.join(entry.path().trim_start_matches('/')), e))?;
         let Ok(meta) = fs::symlink_metadata(&live) else {
             continue;
         };
         if !meta.file_type().is_file() {
             continue;
         }
-        let real = resolve_in_root_path(&root_norm, &live, true)?;
+        let real = resolve_in_root_path(&root_norm, &live, true).map_err(|e| io_err(&live, e))?;
         if !seen_real.insert(real.clone()) {
             continue;
         }

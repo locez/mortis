@@ -21,9 +21,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use mortis_merge::resolve_in_root_path;
 use mortis_plan::{ElogEntry, PreservedLib, ResolvePlan};
-use mortis_store::config::PortageConfig;
+#[cfg(test)]
+use mortis_store::config::resolve_system_python_with;
+use mortis_store::config::{PortageConfig, resolve_system_python};
+use mortis_store::sys::root_path::resolve_in_root_path;
 use tokio::sync::Mutex;
 
 use crate::native_finalize::{build_record_atoms, extract_wave_merge_context, merge_elogs};
@@ -32,14 +34,13 @@ use crate::seam::{
     MergedSummary, StagedBuild,
 };
 
-pub(crate) use worker::resolve_system_python;
+#[cfg(test)]
+use worker::MERGE_HELPER_PY;
+pub use worker::resolve_emerge;
 use worker::{
     HelperResponse, MAX_RPC_RESPONSE_BYTES, MergeWorker, ResponseLine, format_crash_error,
     parse_elogs_field, parse_helper_response,
 };
-#[cfg(test)]
-use worker::{MERGE_HELPER_PY, resolve_system_python_with};
-pub use worker::{resolve_emerge, scrub_portage_subprocess_env};
 
 /// Default per-RPC timeout protecting against a wedged Portage daemon while
 /// remaining generous for heavy `dblink.merge` / `pkg_postinst` hooks.

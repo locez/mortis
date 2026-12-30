@@ -11,9 +11,8 @@
 //!   timeouts, HTTPS->HTTP downgrade protection, and atomic private temp-file
 //!   landing (`uid == euid`, `0600` -> `rename` -> `0644`).
 
+use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
-use std::collections::{BTreeMap, VecDeque};
-use std::ffi::OsString;
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::hash::BuildHasher;
 use std::io::{self, ErrorKind, Read, Write};
@@ -26,19 +25,18 @@ use mortis_store::packages::{
     MAX_PACKAGES_BYTES, edb_binhost_packages_path, is_clearsigned_packages,
     is_packages_version_supported, parse_local_binhost_path, parse_packages_header,
 };
+use mortis_store::sys::root_path::{normalize_lexical, resolve_in_root_non_symlink};
+use mortis_store::sys::safe_fs::current_euid;
 
 use crate::auth::redact_url;
 use crate::land::{
-    FileId, O_NOFOLLOW, O_NONBLOCK, current_effective_uid, file_id, open_regular_readonly,
-    open_regular_write_matching,
+    FileId, O_NOFOLLOW, O_NONBLOCK, file_id, open_regular_readonly, open_regular_write_matching,
 };
 use crate::transport::{Body, Request, Transport};
 
 /// Portage `portage/util/_urlopen.py:14` tolerance added to `TIMESTAMP` when
 /// formatting `If-Modified-Since`.
 const TIMESTAMP_TOLERANCE_SECS: i64 = 5;
-/// Linux `MAXSYMLINKS` upper bound for confined `ROOT` path resolution.
-const MAX_SYMLINK_HOPS: usize = 40;
 /// `O_NOFOLLOW | O_NONBLOCK` flags for safe cache file opens.
 const SAFE_OPEN_FLAGS: i32 = O_NOFOLLOW | O_NONBLOCK;
 
@@ -188,7 +186,7 @@ async fn refresh_binhost_index<T: Transport + 'static>(
     let raw_cache_path = edb_binhost_packages_path(eroot, sync_uri);
     let root_owned = root.to_path_buf();
     let cache_path = match tokio::task::spawn_blocking(move || {
-        resolve_confined_in_root(&root_owned, &raw_cache_path)
+        resolve_in_root_non_symlink(&root_owned, &raw_cache_path)
     })
     .await
     {
@@ -592,7 +590,7 @@ fn land_packages_atomic(root: &Path, dest: &Path, data: &[u8], now_secs: i64) ->
             format!("Packages path has no parent: {}", dest.display()),
         )
     })?;
-    let euid = current_effective_uid();
+    let euid = current_euid();
     let (mut file, tmp_path, tmp_id) = create_unique_private_temp(parent)?;
     let write_res = (|| -> io::Result<()> {
         file.write_all(data)?;
@@ -684,76 +682,6 @@ fn create_unique_private_temp(parent: &Path) -> io::Result<(File, PathBuf, FileI
     ))
 }
 
-/// Resolves `path` strictly inside `root` (matching `mortis_merge::resolve_in_root_path`),
-/// confining intermediate symlinks inside `root` (absolute targets reset to `root`,
-/// `..` clamps at `root`, bounded by [`MAX_SYMLINK_HOPS`]) and rejecting symlink leaves.
-pub(crate) fn resolve_confined_in_root(root: &Path, path: &Path) -> io::Result<PathBuf> {
-    let root_norm = normalize_lexical(root);
-    let path_norm = normalize_lexical(path);
-    let rel = path_norm.strip_prefix(&root_norm).map_err(|_| {
-        io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!(
-                "path '{}' escapes root '{}'",
-                path_norm.display(),
-                root_norm.display()
-            ),
-        )
-    })?;
-    let mut pending = VecDeque::new();
-    push_comps_back(&mut pending, rel);
-    let mut stack: Vec<OsString> = Vec::new();
-    let mut hops = 0usize;
-    while let Some(comp) = pending.pop_front() {
-        match comp {
-            PendingComp::Parent => {
-                stack.pop();
-            }
-            PendingComp::Normal(seg) => {
-                if !pending.is_empty() {
-                    let cand = join_stack(&root_norm, &stack, Some(&seg));
-                    match fs::symlink_metadata(&cand) {
-                        Ok(meta) if meta.file_type().is_symlink() => {
-                            if hops >= MAX_SYMLINK_HOPS {
-                                return Err(io::Error::new(
-                                    ErrorKind::InvalidInput,
-                                    format!("too many symlink hops resolving {}", cand.display()),
-                                ));
-                            }
-                            let target = fs::read_link(&cand)?;
-                            hops += 1;
-                            if target.is_absolute() {
-                                stack.clear();
-                            }
-                            push_comps_front(&mut pending, &target);
-                            continue;
-                        }
-                        Ok(_) => {}
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                ErrorKind::NotFound | ErrorKind::NotADirectory
-                            ) => {}
-                        Err(e) => return Err(e),
-                    }
-                }
-                stack.push(seg);
-            }
-        }
-    }
-    let resolved = join_stack(&root_norm, &stack, None);
-    if fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(io::Error::new(
-            ErrorKind::PermissionDenied,
-            format!(
-                "refusing symlink Packages cache leaf: {}",
-                resolved.display()
-            ),
-        ));
-    }
-    Ok(resolved)
-}
-
 fn ensure_confined_parent_dirs(root: &Path, resolved_dest: &Path) -> io::Result<()> {
     let root_norm = normalize_lexical(root);
     let rel = resolved_dest.strip_prefix(&root_norm).map_err(|_| {
@@ -795,67 +723,6 @@ fn ensure_confined_parent_dirs(root: &Path, resolved_dest: &Path) -> io::Result<
         }
     }
     Ok(())
-}
-
-#[derive(Debug, Clone)]
-enum PendingComp {
-    Parent,
-    Normal(OsString),
-}
-
-fn push_comps_back(queue: &mut VecDeque<PendingComp>, path: &Path) {
-    for comp in path.components() {
-        match comp {
-            Component::Normal(s) => queue.push_back(PendingComp::Normal(s.to_os_string())),
-            Component::ParentDir => queue.push_back(PendingComp::Parent),
-            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-        }
-    }
-}
-
-fn push_comps_front(queue: &mut VecDeque<PendingComp>, path: &Path) {
-    let mut items = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::Normal(s) => items.push(PendingComp::Normal(s.to_os_string())),
-            Component::ParentDir => items.push(PendingComp::Parent),
-            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-        }
-    }
-    for item in items.into_iter().rev() {
-        queue.push_front(item);
-    }
-}
-
-fn normalize_lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push("/"),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(s) => out.push(s),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
-    }
-}
-
-fn join_stack(root_norm: &Path, stack: &[OsString], extra: Option<&OsString>) -> PathBuf {
-    let mut out = root_norm.to_path_buf();
-    for seg in stack {
-        out.push(seg);
-    }
-    if let Some(seg) = extra {
-        out.push(seg);
-    }
-    out
 }
 
 #[cfg(test)]

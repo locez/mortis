@@ -4,7 +4,6 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsStr;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -12,79 +11,17 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use mortis_plan::{ElogEntry, PreservedLib};
+use mortis_store::config::resolve_system_python;
+use mortis_store::sys::env_scrub::{ScrubProfile, scrub_command_env};
+use mortis_store::sys::pgrp::ProcessGroupGuard;
+use mortis_store::sys::safe_fs::{is_executable_file, is_root_slash};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
 use super::PortageMergeConfig;
 use crate::portage_runner::FAILURE_LOG_TAIL_LINES;
-use crate::safe_fs::{is_executable_file, is_root_slash};
 use crate::seam::ExecError;
-
-/// Ambient Python environment variables scrubbed before spawning Gentoo
-/// Python tools (`ebuild`) and the embedded `merge_helper.py` daemon (`E1-02`/`E3-02`).
-pub(crate) const PYTHON_ENV_SCRUB: &[&str] = &[
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "PYTHONUSERBASE",
-    "PYTHONSTARTUP",
-    "PYTHONINSPECT",
-    "PYTHONWARNINGS",
-    "PYTHONIOENCODING",
-    "PYTHONVERBOSE",
-    "PYTHONPROFILEIMPORTTIME",
-    "PYTHONDEVMODE",
-    "PYTHONBREAKPOINT",
-    "PYTHONSAFEPATH",
-];
-
-/// Ambient shell, sandbox, Make, and Portage CLI variables scrubbed before
-/// spawning Gentoo `ebuild` processes and the embedded `merge_helper.py` daemon.
-const PORTAGE_SHELL_SANDBOX_SCRUB: &[&str] = &[
-    "SANDBOX_ACTIVE",
-    "SANDBOX_ON",
-    "PORTAGE_QUIET",
-    "EBUILD_DEFAULT_OPTS",
-    "BASH_ENV",
-    "ENV",
-    "IFS",
-    "CDPATH",
-    "SHELLOPTS",
-    "BASHOPTS",
-    "MAKEFLAGS",
-    "GNUMAKEFLAGS",
-    "MFLAGS",
-];
-
-/// Scrubs ambient Python, shell, sandbox, Make, and `BASH_FUNC_*` variables
-/// from `cmd` before spawning Portage subprocesses (`MergeWorker`, `emerge --config` and
-/// `PortageBuildRunner`).
-pub fn scrub_portage_subprocess_env(cmd: &mut std::process::Command) {
-    for key in PYTHON_ENV_SCRUB {
-        cmd.env_remove(key);
-    }
-    for key in PORTAGE_SHELL_SANDBOX_SCRUB {
-        cmd.env_remove(key);
-    }
-    // Never export `PYTHONSAFEPATH=1` (it is inherited into descendant
-    // `python3 <script.py>` invocations inside ebuild phases / `doebuild` and
-    // strips `sys.path[0]`, breaking sibling-module imports like glibc's
-    // `gen-as-const.py -> glibcextract` and mesa's `marshal_generated_c.py ->
-    // gl_XML`). Likewise do not force `PYTHONDONTWRITEBYTECODE=1` in the
-    // process environment, which would override `make.conf`/`package.env`
-    // (Portage profiles set `PYTHONDONTWRITEBYTECODE="1"` in `make.defaults`,
-    // and our embedded Python helpers pass `-I -B`). Keep `PYTHONNOUSERSITE=1`
-    // to block `$HOME/.local` `.pth`/`usercustomize.py` hijacking of
-    // `python-exec2` wrappers (`/usr/bin/ebuild`, `/usr/bin/emerge`).
-    cmd.env("PYTHONNOUSERSITE", "1").env_remove("EPYTHON");
-    let root = crate::safe_fs::current_euid() == 0;
-    for (key, _) in std::env::vars_os() {
-        if key.as_bytes().starts_with(b"BASH_FUNC_") || (root && key.as_bytes().starts_with(b"LD_"))
-        {
-            cmd.env_remove(&key);
-        }
-    }
-}
 
 /// Embedded live Portage merge helper script (supports single-shot & `daemon`).
 pub(super) const MERGE_HELPER_PY: &str = include_str!("merge_helper.py");
@@ -103,39 +40,6 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Bounded wait for a child process to be reaped after `SIGKILL`.
 const POST_KILL_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
-
-/// Resolves the system Python 3 interpreter carrying `portage`, checking
-/// `${EPREFIX}/usr/bin/python3`, `/usr/bin/python3`, and `PATH` (skipping empty
-/// segments and any active `VIRTUAL_ENV/bin`) (`E1-02`).
-pub(crate) fn resolve_system_python(eprefix: &str) -> PathBuf {
-    let path_env = std::env::var_os("PATH");
-    let virtual_env = std::env::var_os("VIRTUAL_ENV");
-    resolve_system_python_with(
-        eprefix,
-        path_env.as_deref(),
-        virtual_env.as_deref(),
-        Path::new("/usr/bin/python3"),
-    )
-}
-
-pub(super) fn resolve_system_python_with(
-    eprefix: &str,
-    path_env: Option<&OsStr>,
-    virtual_env: Option<&OsStr>,
-    default_usr_bin: &Path,
-) -> PathBuf {
-    let ep = eprefix.trim().trim_matches('/');
-    if !ep.is_empty() {
-        let prefixed = PathBuf::from(format!("/{ep}/usr/bin/python3"));
-        if is_executable_file(&prefixed) {
-            return prefixed;
-        }
-    }
-    if is_executable_file(default_usr_bin) {
-        return default_usr_bin.to_path_buf();
-    }
-    find_portage_tool("python3", path_env, virtual_env).unwrap_or_else(|| PathBuf::from("python3"))
-}
 
 /// Prefer the Prefix installation. Never fall back to execvp's implicit CWD lookup.
 pub fn resolve_emerge() -> std::io::Result<PathBuf> {
@@ -327,7 +231,7 @@ async fn wait_leader_zombie_briefly(pgid: libc::pid_t) {
 
 pub(super) struct MergeWorker {
     child: Child,
-    pgid: Option<libc::pid_t>,
+    pgrp: Option<ProcessGroupGuard>,
     stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     stderr_buf: Arc<StdMutex<StderrRing>>,
@@ -338,7 +242,7 @@ impl std::fmt::Debug for MergeWorker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MergeWorker")
             .field("pid", &self.child.id())
-            .field("pgid", &self.pgid)
+            .field("pgrp", &self.pgrp)
             .finish()
     }
 }
@@ -349,35 +253,29 @@ impl Drop for MergeWorker {
         // group before `child` drops/reaps so no root hooks or extractors
         // survive timeout, cancellation, or drop.
         let _ = self.stdin.take();
-        self.kill_process_group();
+        if let Some(mut pgrp) = self.pgrp.take() {
+            pgrp.kill_now();
+            pgrp.disarm();
+        }
         self.stderr_task.abort();
     }
 }
 
 impl MergeWorker {
-    #[allow(unsafe_code)]
-    fn kill_process_group(&self) {
-        if let Some(pgid) = self.pgid
-            && pgid > 1
-        {
-            // SAFETY: `pgid > 1`, so `-pgid <= -2` targets strictly the
-            // `.process_group(0)` daemon process group while the direct child
-            // leader has not yet been reaped (disarmed immediately after
-            // `child.wait()` / `try_wait()` reaps the leader).
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
-            }
+    fn disarm_pgrp(&mut self) {
+        if let Some(mut pgrp) = self.pgrp.take() {
+            pgrp.disarm();
         }
     }
 
     async fn wait_and_disarm(&mut self, timeout: Duration) -> Option<ExitStatus> {
         match tokio::time::timeout(timeout, self.child.wait()).await {
             Ok(Ok(status)) => {
-                self.pgid = None;
+                self.disarm_pgrp();
                 Some(status)
             }
             Ok(Err(_)) => {
-                self.pgid = None;
+                self.disarm_pgrp();
                 None
             }
             Err(_) => None,
@@ -406,7 +304,7 @@ impl MergeWorker {
         };
 
         let mut cmd = Command::new(&python_bin);
-        scrub_portage_subprocess_env(cmd.as_std_mut());
+        scrub_command_env(cmd.as_std_mut(), ScrubProfile::PortageSubprocess);
         cmd.args(["-I", "-B", "-X", "utf8", "-c", MERGE_HELPER_PY, "daemon"])
             .current_dir("/")
             .env("PORTAGE_CONFIGROOT", eff_config_root)
@@ -445,10 +343,7 @@ impl MergeWorker {
             }
         };
 
-        let pgid = child
-            .id()
-            .and_then(|pid| libc::pid_t::try_from(pid).ok())
-            .filter(|&p| p > 1);
+        let pgrp = child.id().and_then(ProcessGroupGuard::new);
 
         let stdin = child.stdin.take().ok_or_else(|| ExecError::Merge {
             cpv: cpv_label.to_owned(),
@@ -489,7 +384,7 @@ impl MergeWorker {
 
         Ok(Self {
             child,
-            pgid,
+            pgrp,
             stdin: Some(stdin),
             stdout: BufReader::new(stdout),
             stderr_buf,
@@ -500,7 +395,7 @@ impl MergeWorker {
     pub(super) fn has_exited(&mut self) -> bool {
         match self.child.try_wait() {
             Ok(Some(_)) => {
-                self.pgid = None;
+                self.disarm_pgrp();
                 true
             }
             _ => false,
@@ -574,7 +469,9 @@ impl MergeWorker {
     /// misbehaving worker, draining trailing stderr.
     pub(super) async fn kill_and_reap(mut self) -> String {
         let _ = self.stdin.take();
-        self.kill_process_group();
+        if let Some(pgrp) = self.pgrp.as_ref() {
+            pgrp.kill_now();
+        }
         let _ = self.child.start_kill();
         let _ = self.wait_and_disarm(POST_KILL_WAIT_TIMEOUT).await;
         let _ = tokio::time::timeout(Duration::from_secs(1), &mut self.stderr_task).await;
@@ -585,12 +482,14 @@ impl MergeWorker {
     /// leader with a bounded wait, and awaits trailing stderr drain.
     pub(super) async fn reap_crashed(mut self) -> (Option<ExitStatus>, String) {
         let _ = self.stdin.take();
-        if let Some(pgid) = self.pgid {
+        if let Some(pgid) = self.pgrp.as_ref().map(|g| g.pgid() as libc::pid_t) {
             // Allow a crashing leader that already closed stdout to finish
             // `_exit(status)` into a zombie (without reaping) so its true exit
             // status is preserved while `-pgid` kills all surviving descendants.
             wait_leader_zombie_briefly(pgid).await;
-            self.kill_process_group();
+            if let Some(pgrp) = self.pgrp.as_ref() {
+                pgrp.kill_now();
+            }
             let _ = self.child.start_kill();
         }
         let status = self.wait_and_disarm(POST_KILL_WAIT_TIMEOUT).await;
@@ -605,7 +504,9 @@ impl MergeWorker {
         let _ = self.send_request_line(b"{\"cmd\":\"quit\"}\n").await;
         let _ = self.stdin.take();
         if self.wait_and_disarm(SHUTDOWN_TIMEOUT).await.is_none() {
-            self.kill_process_group();
+            if let Some(pgrp) = self.pgrp.as_ref() {
+                pgrp.kill_now();
+            }
             let _ = self.child.start_kill();
             let _ = self.wait_and_disarm(POST_KILL_WAIT_TIMEOUT).await;
         }

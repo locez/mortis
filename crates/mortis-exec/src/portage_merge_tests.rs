@@ -156,9 +156,11 @@ fn parse_helper_response_reads_structured_world_arrays_without_parsing_notices()
 fn scrub_portage_subprocess_env_removes_shell_sandbox_make_and_python_vars() {
     use std::collections::BTreeMap;
 
+    use mortis_store::sys::env_scrub::{ScrubProfile, scrub_command_env};
+
     let mut cmd = tokio::process::Command::new("/bin/true");
     cmd.env("PYTHONSAFEPATH", "1");
-    scrub_portage_subprocess_env(cmd.as_std_mut());
+    scrub_command_env(cmd.as_std_mut(), ScrubProfile::PortageSubprocess);
     let envs: BTreeMap<String, Option<String>> = cmd
         .as_std()
         .get_envs()
@@ -192,13 +194,13 @@ fn scrub_portage_subprocess_env_removes_shell_sandbox_make_and_python_vars() {
         assert_eq!(
             envs.get(expected),
             Some(&None),
-            "scrub_portage_subprocess_env must remove {expected}"
+            "ScrubProfile::PortageSubprocess must remove {expected}"
         );
     }
     assert_eq!(envs.get("PYTHONNOUSERSITE"), Some(&Some("1".into())));
     assert!(
         !envs.contains_key("PYTHONDONTWRITEBYTECODE"),
-        "scrub_portage_subprocess_env must not force PYTHONDONTWRITEBYTECODE"
+        "ScrubProfile::PortageSubprocess must not force PYTHONDONTWRITEBYTECODE"
     );
 }
 

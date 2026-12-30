@@ -12,13 +12,13 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use mortis_pms::Cpv;
+use mortis_store::sys::root_path::{
+    normalize_lexical, normalize_rel_path, resolve_in_root_path, resolve_in_root_rel,
+};
 use mortis_store::vdb::read_vdb_field;
 
 use crate::collision::CollisionItem;
 use crate::preserved::read_vdb_contents;
-use crate::root_path::{
-    normalize_lexical, normalize_rel_path, resolve_in_root_path, resolve_in_root_rel,
-};
 use crate::transaction::io_err;
 use crate::vdb_write::ContentsEntry;
 use crate::{MergeConfig, MergeError};

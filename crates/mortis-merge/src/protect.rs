@@ -12,10 +12,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use md5::{Digest, Md5};
 use mortis_store::StoreError;
 use mortis_store::lock::LockGuard;
+use mortis_store::sys::root_path::{join_logical_in_root, normalize_lexical, resolve_in_root_path};
+use mortis_store::sys::safe_fs::{random_u64, read_regular_file_capped};
 
 use crate::MergeError;
-use crate::root_path::{join_logical_in_root, normalize_lexical, resolve_in_root_path};
-use crate::safe_fs::read_regular_file_capped;
 use crate::vdb_write::ContentsEntry;
 
 /// Lowercase MD5 hex digest of a zero-byte file (used to exempt `.keep*` placeholders).
@@ -199,7 +199,7 @@ impl ConfMem {
         }
 
         let seq = CONFMEM_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let rand = crate::sys_unix::random_u64();
+        let rand = random_u64();
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let tmp = parent.join(format!(
             ".{name}.mortis-tmp.{}.{seq}.{rand:016x}",
@@ -331,7 +331,11 @@ pub fn decide_protect(
         return Ok(ProtectDecision::Overwrite);
     }
 
-    let phys_dest = resolve_in_root_path(&root_norm, dest, false)?;
+    let phys_dest =
+        resolve_in_root_path(&root_norm, dest, false).map_err(|source| MergeError::Io {
+            path: dest.to_path_buf(),
+            source,
+        })?;
     let (dest_exists, dest_md5, dest_link) = inspect_live_dest(&phys_dest)?;
 
     let mut move_me = true;

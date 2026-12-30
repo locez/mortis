@@ -7,49 +7,21 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::root_path::{normalize_lexical, resolve_in_root_path, resolve_in_root_rel};
-use crate::safe_fs::current_euid;
+use mortis_store::sys::env_scrub::{ScrubProfile, scrub_command_env};
+use mortis_store::sys::pgrp::ProcessGroupGuard;
+use mortis_store::sys::root_path::{normalize_lexical, resolve_in_root_path, resolve_in_root_rel};
+use mortis_store::sys::safe_fs::is_executable_file;
+
 use crate::sys_unix::is_writable;
 
 pub(super) const INSTALL_INFO_BIN: &str = "/usr/bin/install-info";
 const DEFAULT_INFO_DIRS: &[&str] = &["/usr/share/info"];
 const INFO_DIR_EXTENSIONS: &[&str] = &["", ".gz", ".bz2", ".xz", ".lz", ".lz4", ".zst", ".lzma"];
 const MAX_INSTALL_INFO_PIPE_BYTES: usize = 1024 * 1024;
-
-const INSTALL_INFO_SCRUB_VARS: &[&str] = &[
-    "BASH_ENV",
-    "ENV",
-    "IFS",
-    "CDPATH",
-    "SHELLOPTS",
-    "BASHOPTS",
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "PYTHONSTARTUP",
-    "PYTHONUSERBASE",
-    "PYTHONINSPECT",
-    "PYTHONBREAKPOINT",
-    "PYTHONSAFEPATH",
-    "EPYTHON",
-    "PERL5OPT",
-    "PERL5LIB",
-    "PERLLIB",
-    "PERL5DB",
-    "RUBYOPT",
-    "RUBYLIB",
-    "GCONV_PATH",
-    "GETCONF_DIR",
-    "HOSTALIASES",
-    "LOCALDOMAIN",
-    "RES_OPTIONS",
-    "LD_PRELOAD",
-    "LD_AUDIT",
-];
 
 /// Regenerates GNU info `dir` directory indices under `eroot` matching Portage
 /// 3.0.83's `portage/util/_info_files.py::chk_updated_info_files`.
@@ -70,10 +42,6 @@ pub fn regen_info_dirs(eroot: &Path, info_dirs: &[&str]) {
     {
         regen_info_dirs_with(eroot, info_dirs, &bin);
     }
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
 }
 
 pub(super) fn resolve_install_info_bin_with(
@@ -194,7 +162,7 @@ pub(super) fn regen_info_dirs_with(eroot: &Path, info_dirs: &[&str], install_inf
             let mut dir_arg = OsString::from("--dir-file=");
             dir_arg.push(&dir_file);
             let mut cmd = Command::new(install_info);
-            scrub_install_info_env(&mut cmd, current_euid() == 0);
+            scrub_command_env(&mut cmd, ScrubProfile::HostTool);
             cmd.arg(&dir_arg)
                 .arg(&full)
                 .current_dir("/")
@@ -229,61 +197,6 @@ pub(super) fn regen_info_dirs_with(eroot: &Path, info_dirs: &[&str], install_inf
 
 fn is_non_regular_entry(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_file())
-}
-
-/// Scrubs dangerous ambient linker, shell, and scripting-runtime variables
-/// before invoking `install-info` (`SEC-6`).
-pub(super) fn scrub_install_info_env(cmd: &mut Command, is_root: bool) {
-    for &var in INSTALL_INFO_SCRUB_VARS {
-        cmd.env_remove(var);
-    }
-    let should_scrub_key = |k: &OsStr| -> bool {
-        let b = k.as_bytes();
-        b.starts_with(b"BASH_FUNC_") || (is_root && b.starts_with(b"LD_"))
-    };
-    for (k, _) in std::env::vars_os() {
-        if should_scrub_key(&k) {
-            cmd.env_remove(&k);
-        }
-    }
-    let staged: Vec<OsString> = cmd
-        .get_envs()
-        .filter(|&(k, v)| v.is_some() && should_scrub_key(k))
-        .map(|(k, _)| k.to_os_string())
-        .collect();
-    for k in staged {
-        cmd.env_remove(&k);
-    }
-    cmd.env("LC_ALL", "C")
-        .env("LANG", "C")
-        .env("LANGUAGE", "C")
-        .env("PYTHONNOUSERSITE", "1");
-}
-
-struct PgrpKillGuard(Option<libc::pid_t>);
-
-impl PgrpKillGuard {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-
-    #[allow(unsafe_code)]
-    fn kill_now(&self) {
-        if let Some(pid) = self.0
-            && pid > 0
-        {
-            // SAFETY: child ran in `.process_group(0)` so `-pid` targets only its group.
-            unsafe {
-                libc::kill(-pid, libc::SIGKILL);
-            }
-        }
-    }
-}
-
-impl Drop for PgrpKillGuard {
-    fn drop(&mut self) {
-        self.kill_now();
-    }
 }
 
 fn drain_pipe_bounded(mut pipe: impl Read, max_bytes: usize) -> bool {
@@ -323,8 +236,7 @@ fn run_install_info_bounded(cmd: &mut Command) {
     let Some(mut child) = child else {
         return;
     };
-    let pgid = child.id() as libc::pid_t;
-    let mut guard = PgrpKillGuard(Some(pgid));
+    let mut guard = ProcessGroupGuard::new(child.id());
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
@@ -333,16 +245,20 @@ fn run_install_info_bounded(cmd: &mut Command) {
     });
     if let Some(out_pipe) = stdout
         && !drain_pipe_bounded(out_pipe, MAX_INSTALL_INFO_PIPE_BYTES)
+        && let Some(ref g) = guard
     {
-        guard.kill_now();
+        g.kill_now();
     }
     if let Some(handle) = stderr_handle
         && matches!(handle.join(), Ok(false))
+        && let Some(ref g) = guard
     {
-        guard.kill_now();
+        g.kill_now();
     }
     let _ = child.wait();
-    guard.disarm();
+    if let Some(ref mut g) = guard {
+        g.disarm();
+    }
 }
 
 fn is_info_dir_index_name(name: &[u8]) -> bool {

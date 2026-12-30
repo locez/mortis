@@ -24,25 +24,28 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use mortis_plan::ElogEntry;
 use mortis_pms::Cpv;
 use mortis_store::config::PortageConfig;
+use mortis_store::sys::env_scrub::{ScrubProfile, scrub_command_env};
+use mortis_store::sys::pgrp::ProcessGroupGuard;
+use mortis_store::sys::safe_fs::{
+    create_private_temp_dir, is_root_slash, random_u64, read_regular_to_string_nofollow,
+    remove_path_nofollow, verify_existing_real_dir_chain, verify_real_dir,
+};
 use tokio::process::Command;
 
 use crate::admission::portage_tmpdir_for_pkg;
 use crate::build_elogs::{merge_elogs, unlink_pretend_elog_nofollow};
+use crate::build_fs::{
+    clean_build_dir_for_features, ensure_safe_log_dir, install_packdebug_tarball_nofollow,
+    sanitize_eprefix, validate_build_id,
+};
 pub use crate::build_log::{FAILURE_LOG_TAIL_LINES, append_log_note, read_log_tail};
 use crate::build_log::{PhaseWatcherGuard, extract_failure_details, format_build_failure};
-use crate::portage_merge::scrub_portage_subprocess_env;
 pub use crate::portage_merge::{PortageMergeConfig, PortageMergeProvider};
 use crate::runner_env::{
-    MAX_BUILD_INFO_BYTES, ProcessGroupGuard, RestoreImageGuard, StageDirCleanupGuard,
-    apply_ionice_best_effort, backfill_build_id_from_pkgdir, dispatch_build_dir_elogs,
-    parse_portage_niceness, pkg_test_allowed, run_command_pgrp_status, run_command_pgrp_stderr,
-    scan_ebuild_test_meta, target_nice_priority,
-};
-use crate::safe_fs::{
-    clean_build_dir_for_features, create_private_temp_dir, ensure_safe_log_dir,
-    install_packdebug_tarball_nofollow, is_root_slash, random_u64, read_regular_to_string_nofollow,
-    remove_path_nofollow, sanitize_eprefix, validate_build_id, verify_existing_real_dir_chain,
-    verify_real_dir,
+    MAX_BUILD_INFO_BYTES, RestoreImageGuard, StageDirCleanupGuard, apply_ionice_best_effort,
+    backfill_build_id_from_pkgdir, dispatch_build_dir_elogs, parse_portage_niceness,
+    pkg_test_allowed, run_command_pgrp_status, run_command_pgrp_stderr, scan_ebuild_test_meta,
+    target_nice_priority,
 };
 use crate::seam::{
     BoxFuture, BuildEnv, BuildFailure, BuildRunner, BuildTask, ExecError, ExecEventSink,
@@ -229,7 +232,7 @@ impl PortageBuildRunner {
         // Scrub ambient Python, shell, Make, sandbox, quiet, and default-opts
         // env vars (including `BASH_FUNC_*` and `PYTHONSAFEPATH`) before
         // applying `BuildEnv`, and pin `cwd = /` so CWD never influences tools.
-        scrub_portage_subprocess_env(cmd.as_std_mut());
+        scrub_command_env(cmd.as_std_mut(), ScrubProfile::PortageSubprocess);
         cmd.current_dir("/")
             .env("PORTAGE_CONFIGROOT", eff_config_root)
             .env("ROOT", eff_root)
@@ -803,7 +806,7 @@ async fn ensure_packdebug_tarball(
     let tarfile = stage_root.join(&tar_name);
 
     let mut cmd = Command::new("tar");
-    scrub_portage_subprocess_env(cmd.as_std_mut());
+    scrub_command_env(cmd.as_std_mut(), ScrubProfile::PortageSubprocess);
     cmd.arg("--force-local")
         .arg("-cJf")
         .arg(&tarfile)

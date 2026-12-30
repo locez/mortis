@@ -21,6 +21,7 @@ use mortis_plan::{Digests, ItemKind};
 use mortis_store::StoreError;
 use mortis_store::config::{DEFAULT_FETCH_RESUME_MIN_SIZE, parse_fetch_resume_min_size};
 use mortis_store::digest::{ChecksumFilter, DigestPolicy, MultiHasher};
+use mortis_store::sys::safe_fs::current_euid;
 
 use crate::effect::{FetchEffect, validate_relative_normal_path, validate_root};
 
@@ -254,25 +255,6 @@ fn create_private_temp(path: &Path) -> io::Result<(File, FileId)> {
     Ok((file, file_id(&meta)))
 }
 
-pub(crate) fn current_effective_uid() -> u32 {
-    if mortis_store::hooks::is_effective_root() {
-        return 0;
-    }
-    if let Ok(status) = fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:")
-                && let Some(euid_str) = rest.split_whitespace().nth(1)
-                && let Ok(uid) = euid_str.parse::<u32>()
-            {
-                return uid;
-            }
-        }
-    }
-    fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .unwrap_or(u32::MAX)
-}
-
 /// Opens or atomically creates a temp download file (`0600`) with
 /// `O_NOFOLLOW | O_NONBLOCK` and `fstat(S_ISREG)`.
 ///
@@ -284,7 +266,7 @@ pub(crate) fn current_effective_uid() -> u32 {
 /// inode so no other user holds a writable fd to it; hardlinked temp files on
 /// resume fail closed.
 pub(crate) fn open_temp_file(path: &Path, resume: bool) -> io::Result<(File, FileId)> {
-    open_temp_file_for_uid(path, resume, current_effective_uid())
+    open_temp_file_for_uid(path, resume, current_euid())
 }
 
 fn open_temp_file_for_uid(path: &Path, resume: bool, euid: u32) -> io::Result<(File, FileId)> {
@@ -821,7 +803,7 @@ mod tests {
         use std::io::Read as _;
 
         let dir = scratch("temp-owner-mode");
-        let euid = current_effective_uid();
+        let euid = current_euid();
         let other_euid = euid.wrapping_add(1);
 
         // 1. Group/world-accessible (0o644) existing temp file on resume is

@@ -27,25 +27,20 @@ use crate::archive::{
 };
 use crate::elf::{NeededEntry, scan_image_elfs};
 use crate::fs_ops::eprefix_for;
+use mortis_store::sys::safe_fs::{current_euid, random_u64};
+
 use crate::mask;
 pub use crate::preflight::find_ro_mounts_from_mountinfo;
 use crate::preflight::{
     effective_install_mask, ensure_required_meta, find_ebuild_in, has_phase, read_trimmed,
     resolve_defined_phases,
 };
-use crate::sys_unix::random_u64;
 use crate::transaction::{
     CoreMergeInput, DirCleanupGuard, io_err, merge_core, next_stage_seq, parse_cpv,
 };
 use crate::{BinpkgMergeInput, MergeConfig, MergeEngine, MergeError, MergeResult};
 
 const STAGING_CREATE_ATTEMPTS: usize = 32;
-
-#[allow(unsafe_code)]
-fn current_euid() -> u32 {
-    // SAFETY: `geteuid(2)` takes no arguments and cannot fail.
-    unsafe { libc::geteuid() }
-}
 
 fn verify_private_dir(path: &Path) -> Result<(), MergeError> {
     let meta = fs::symlink_metadata(path).map_err(|e| io_err(path, e))?;

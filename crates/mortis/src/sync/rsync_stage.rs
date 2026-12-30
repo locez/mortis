@@ -6,12 +6,16 @@
 use std::ffi::CString;
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-use mortis_store::hooks::is_effective_root;
+use mortis_store::sys::safe_fs::{
+    OpenDirErr, classify_openat_err, dup_cloexec, fchown_fd, fstat_fd, fstatat_nofollow,
+    is_effective_root, mkdirat_mode, open_dir_nofollow, openat_dir_nofollow, renameat_noreplace,
+    renameat_raw, try_rename_exchange,
+};
 
 use super::proc::TempDirGuard;
 use super::rsync::RsyncExcludePlan;
@@ -25,201 +29,8 @@ pub(super) struct RelocatedExclude {
     leaf: CString,
 }
 
-fn path_to_cstring(path: &Path) -> io::Result<CString> {
-    CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in path"))
-}
-
 fn seg_to_cstring(seg: &std::ffi::OsStr) -> Result<CString, String> {
     CString::new(seg.as_bytes()).map_err(|_| "NUL byte in excluded entry path".to_owned())
-}
-
-#[allow(unsafe_code)]
-fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
-    let c_path = path_to_cstring(path)?;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    loop {
-        // SAFETY: `c_path` is a valid NUL-terminated path; `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC`
-        // refuses symlinks and non-directories atomically without leaking fds across exec.
-        let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
-        if fd >= 0 {
-            // SAFETY: `fd` is a newly created, exclusively owned open directory fd.
-            return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
-}
-
-#[allow(unsafe_code)]
-fn openat_dir_nofollow(dirfd: RawFd, name: &CString) -> io::Result<OwnedFd> {
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-    loop {
-        // SAFETY: `dirfd` is a valid open directory descriptor and `name` is a
-        // valid NUL-terminated single path segment.
-        let fd = unsafe { libc::openat(dirfd, name.as_ptr(), flags) };
-        if fd >= 0 {
-            // SAFETY: `fd` is a newly created, exclusively owned open directory fd.
-            return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != io::ErrorKind::Interrupted {
-            return Err(err);
-        }
-    }
-}
-
-#[allow(unsafe_code)]
-fn fstatat_nofollow(dirfd: RawFd, name: &CString) -> io::Result<libc::stat> {
-    // SAFETY: `libc::stat` is a plain C struct for which all-zero is valid.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `dirfd` is open, `name` is NUL-terminated, `&mut st` is writable.
-    if unsafe { libc::fstatat(dirfd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } == 0 {
-        Ok(st)
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[allow(unsafe_code)]
-fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
-    // SAFETY: `libc::stat` is a plain C struct for which all-zero is valid.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd` is an open file descriptor and `&mut st` is writable.
-    if unsafe { libc::fstat(fd, &mut st) } == 0 {
-        Ok(st)
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[allow(unsafe_code)]
-fn mkdirat_dir(dirfd: RawFd, name: &CString, mode: libc::mode_t) -> io::Result<()> {
-    // SAFETY: `dirfd` is open and `name` is a valid NUL-terminated segment.
-    if unsafe { libc::mkdirat(dirfd, name.as_ptr(), mode) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[allow(unsafe_code)]
-fn fchown_fd(fd: RawFd, uid: libc::uid_t, gid: libc::gid_t) -> io::Result<()> {
-    // SAFETY: `fd` is an open directory descriptor.
-    if unsafe { libc::fchown(fd, uid, gid) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[allow(unsafe_code)]
-fn dup_fd_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
-    // SAFETY: `fd` is a valid open descriptor; `F_DUPFD_CLOEXEC` duplicates it atomically with CLOEXEC.
-    let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if duped >= 0 {
-        // SAFETY: `duped` is a newly created, exclusively owned descriptor.
-        Ok(unsafe { OwnedFd::from_raw_fd(duped) })
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[allow(unsafe_code)]
-fn renameat_raw(
-    olddirfd: RawFd,
-    oldname: &CString,
-    newdirfd: RawFd,
-    newname: &CString,
-) -> io::Result<()> {
-    // SAFETY: both dirfds are valid open directory descriptors and both names
-    // are valid NUL-terminated single path segments.
-    if unsafe { libc::renameat(olddirfd, oldname.as_ptr(), newdirfd, newname.as_ptr()) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-/// Atomically renames `olddirfd/oldname` to `newdirfd/newname` without
-/// overwriting an existing destination entry (`RENAME_NOREPLACE` via raw
-/// `SYS_renameat2` on Linux so both glibc and musl builds benefit).
-///
-/// Returns `Ok(true)` if moved, `Ok(false)` if destination already exists.
-#[allow(unsafe_code)]
-fn renameat_noreplace(
-    olddirfd: RawFd,
-    oldname: &CString,
-    newdirfd: RawFd,
-    newname: &CString,
-) -> io::Result<bool> {
-    #[cfg(target_os = "linux")]
-    {
-        const RENAME_NOREPLACE: libc::c_uint = 1;
-        // SAFETY: both dirfds are valid open descriptors, both names are
-        // NUL-terminated single path segments, and `SYS_renameat2` takes
-        // `(int, const char*, int, const char*, unsigned int)`.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_renameat2,
-                olddirfd as libc::c_long,
-                oldname.as_ptr(),
-                newdirfd as libc::c_long,
-                newname.as_ptr(),
-                RENAME_NOREPLACE as libc::c_long,
-            )
-        };
-        if rc == 0 {
-            return Ok(true);
-        }
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::EEXIST) {
-            return Ok(false);
-        }
-        if !matches!(
-            err.raw_os_error(),
-            Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
-        ) {
-            return Err(err);
-        }
-    }
-
-    match fstatat_nofollow(newdirfd, newname) {
-        Ok(_) => Ok(false),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            renameat_raw(olddirfd, oldname, newdirfd, newname)?;
-            Ok(true)
-        }
-        Err(e) => Err(e),
-    }
-}
-
-enum OpenDirErr {
-    NotFound,
-    Symlink,
-    NotDir,
-    Io(io::Error),
-}
-
-/// Classifies an `openat(..., O_RDONLY | O_DIRECTORY | O_NOFOLLOW)` failure.
-/// On Linux, `O_DIRECTORY` takes precedence over `O_NOFOLLOW` so symlinks
-/// return `ENOTDIR` rather than `ELOOP`; checking `fstatat(..., AT_SYMLINK_NOFOLLOW)`
-/// against the same pinned `dirfd` distinguishes symlinks from real non-dirs
-/// and fails closed on concurrent races.
-fn classify_openat_err(dirfd: RawFd, seg: &CString, err: io::Error) -> OpenDirErr {
-    match err.raw_os_error() {
-        Some(libc::ENOENT) => OpenDirErr::NotFound,
-        Some(libc::ELOOP) => OpenDirErr::Symlink,
-        Some(libc::ENOTDIR) => match fstatat_nofollow(dirfd, seg) {
-            Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFLNK => OpenDirErr::Symlink,
-            Ok(st) if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR => OpenDirErr::NotDir,
-            // Entry changed concurrently (e.g. swapped to dir or vanished) — fail closed.
-            _ => OpenDirErr::Symlink,
-        },
-        _ => OpenDirErr::Io(err),
-    }
 }
 
 pub(super) fn can_stage_replace_existing(
@@ -301,49 +112,6 @@ pub(super) fn staged_tree_changed(old_dir: &Path, staged_dir: &Path) -> bool {
         }
     }
     false
-}
-
-/// Attempts an atomic Linux `renameat2(AT_FDCWD, a, AT_FDCWD, b, RENAME_EXCHANGE)`
-/// swap between two existing paths on the same filesystem.
-///
-/// Returns `Ok(true)` if exchanged atomically, `Ok(false)` if the kernel or
-/// filesystem does not support `RENAME_EXCHANGE` (`ENOSYS`/`EINVAL`/
-/// `EOPNOTSUPP`/`EPERM`/`EXDEV`), or `Err` on unexpected I/O failure.
-#[cfg(target_os = "linux")]
-#[allow(unsafe_code)]
-fn try_rename_exchange(a: &Path, b: &Path) -> io::Result<bool> {
-    const RENAME_EXCHANGE: libc::c_uint = 2;
-
-    let c_a = path_to_cstring(a)?;
-    let c_b = path_to_cstring(b)?;
-    // SAFETY: `c_a` and `c_b` are valid NUL-terminated C strings live for the
-    // duration of the call; `AT_FDCWD` and `RENAME_EXCHANGE` are Linux ABI constants.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD as libc::c_long,
-            c_a.as_ptr(),
-            libc::AT_FDCWD as libc::c_long,
-            c_b.as_ptr(),
-            RENAME_EXCHANGE as libc::c_long,
-        )
-    };
-    if rc == 0 {
-        return Ok(true);
-    }
-    let err = io::Error::last_os_error();
-    if matches!(
-        err.raw_os_error(),
-        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP | libc::EPERM | libc::EXDEV)
-    ) {
-        return Ok(false);
-    }
-    Err(err)
-}
-
-#[cfg(not(target_os = "linux"))]
-fn try_rename_exchange(_a: &Path, _b: &Path) -> io::Result<bool> {
-    Ok(false)
 }
 
 fn rollback_relocated_excludes(relocated: &[RelocatedExclude]) {
@@ -498,7 +266,7 @@ pub(super) fn relocate_excluded_entries(
                         ));
                     }
                     OpenDirErr::NotFound => {
-                        let created = match mkdirat_dir(cur_fd, seg_c, 0o755) {
+                        let created = match mkdirat_mode(cur_fd, seg_c, 0o755) {
                             Ok(()) => true,
                             Err(me) if me.kind() == io::ErrorKind::AlreadyExists => false,
                             Err(me) => {
@@ -579,7 +347,7 @@ pub(super) fn relocate_excluded_entries(
         // Pin owned fds for TOCTOU-free rollback before executing `renameat`.
         let owned_src = match src_parent_owned {
             Some(fd) => fd,
-            None => match dup_fd_cloexec(target_fd.as_raw_fd()) {
+            None => match dup_cloexec(target_fd.as_raw_fd()) {
                 Ok(fd) => fd,
                 Err(e) => {
                     rollback_relocated_excludes(&relocated);
@@ -592,7 +360,7 @@ pub(super) fn relocate_excluded_entries(
         };
         let owned_dst = match dst_parent_owned {
             Some(fd) => fd,
-            None => match dup_fd_cloexec(staged_fd.as_raw_fd()) {
+            None => match dup_cloexec(staged_fd.as_raw_fd()) {
                 Ok(fd) => fd,
                 Err(e) => {
                     rollback_relocated_excludes(&relocated);

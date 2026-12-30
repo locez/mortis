@@ -22,9 +22,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mortis_plan::ExecOptions;
 use mortis_store::config::PortageConfig;
 use mortis_store::lock::LockGuard;
+use mortis_store::sys::root_path::resolve_in_root_path;
+use mortis_store::sys::safe_fs::{ensure_real_dir_chain, is_effective_root, is_root_slash};
 
-use crate::jobserver::{is_root_euid, lookup_portage_ids};
-use crate::safe_fs::{ensure_real_dir_chain, is_root_slash};
+use crate::jobserver::lookup_portage_ids;
 
 /// Portage-compatible append-only `emerge.log` writer.
 #[derive(Debug)]
@@ -48,7 +49,7 @@ impl EmergeLog {
     /// `<EROOT>/var/log/emerge.log`, i.e. `/var/log/emerge.log` for `EROOT=/`).
     ///
     /// When `EMERGE_LOG_DIR` is unset and `ROOT != /`, writes are strictly
-    /// confined inside `ROOT` via [`mortis_merge::resolve_in_root_path`] (`SEC-5`).
+    /// confined inside `ROOT` via [`mortis_store::sys::root_path::resolve_in_root_path`] (`SEC-5`).
     pub fn from_config(config: &PortageConfig) -> Self {
         if let Some(dir) = config
             .var("EMERGE_LOG_DIR")
@@ -217,13 +218,13 @@ impl EmergeLog {
             return;
         };
         let target_path = if let Some(root) = self.root.as_deref() {
-            let Ok(resolved) = mortis_merge::resolve_in_root_path(root, &self.path, false) else {
+            let Ok(resolved) = resolve_in_root_path(root, &self.path, false) else {
                 return;
             };
             if fs::symlink_metadata(&resolved).is_ok_and(|m| m.file_type().is_symlink()) {
                 return;
             }
-            let Ok(root_norm) = mortis_merge::resolve_in_root_path(root, root, false) else {
+            let Ok(root_norm) = resolve_in_root_path(root, root, false) else {
                 return;
             };
             if let Some(parent) = resolved.parent()
@@ -260,7 +261,7 @@ impl EmergeLog {
             let Ok(ours) = file.metadata() else {
                 return;
             };
-            if created && is_root_euid() {
+            if created && is_effective_root() {
                 if let Some((uid, gid)) = lookup_portage_ids() {
                     let _ = fchown(&file, uid, Some(gid));
                 }

@@ -529,7 +529,7 @@ fn verify_hook_executable_rejects_unsafe_paths_under_root_policy() {
 
 #[test]
 fn setsid_grandchild_keeping_pipes_open_does_not_hang_supervisor() {
-    use mortis_store::hooks::kill_process_group;
+    use mortis_store::sys::pgrp::kill_process_group;
     use std::time::Instant;
 
     let tmp = TempTestDir::new("setsid-nohang");

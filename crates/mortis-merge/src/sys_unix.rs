@@ -3,10 +3,8 @@
 //! `fsetxattr`, `getrandom`, directory `fsync`) isolated from safe merge logic.
 
 use std::collections::BTreeMap;
-use std::collections::hash_map::RandomState;
 use std::ffi::CString;
 use std::fs::{File, Metadata};
-use std::hash::{BuildHasher, Hasher};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -15,6 +13,11 @@ use std::path::{Component, Path};
 use std::ptr;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use mortis_store::sys::safe_fs::{
+    fchmod_fd, fstat_fd, is_effective_root, open_regular_nofollow, openat_dir_nofollow,
+    path_to_cstring, renameat2_exchange as sys_renameat2_exchange,
+};
 
 use crate::MergeError;
 
@@ -28,12 +31,7 @@ fn io_err(path: &Path, source: io::Error) -> MergeError {
 }
 
 fn c_path(path: &Path) -> Result<CString, MergeError> {
-    CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        io_err(
-            path,
-            io::Error::new(io::ErrorKind::InvalidInput, "NUL byte"),
-        )
-    })
+    path_to_cstring(path).map_err(|e| io_err(path, e))
 }
 
 fn check_rc_ignore_eperm(path: &Path, rc: libc::c_int) -> Result<(), MergeError> {
@@ -57,8 +55,7 @@ fn check_lchown_err(path: &Path, err: io::Error) -> Result<(), MergeError> {
 /// namespaces), matching Portage `tarfile.chown` + `apply_permissions`.
 #[allow(unsafe_code)]
 pub(crate) fn lchown_best_effort(path: &Path, uid: u32, gid: u32) -> Result<(), MergeError> {
-    // SAFETY: `geteuid(2)` takes no arguments and cannot fail.
-    if unsafe { libc::geteuid() } != 0 {
+    if !is_effective_root() {
         return Ok(());
     }
     let c = c_path(path)?;
@@ -80,8 +77,7 @@ pub(crate) fn fchown_best_effort(
     uid: u32,
     gid: u32,
 ) -> Result<(), MergeError> {
-    // SAFETY: `geteuid(2)` takes no arguments and cannot fail.
-    if unsafe { libc::geteuid() } != 0 {
+    if !is_effective_root() {
         return Ok(());
     }
     // SAFETY: `file.as_raw_fd()` is a valid open file descriptor.
@@ -186,72 +182,23 @@ pub(crate) fn mknod_dev(path: &Path, mode: u32, rdev: u64) -> Result<(), MergeEr
 }
 
 /// Atomically exchanges two directory entries via Linux
-/// `renameat2(AT_FDCWD, a, AT_FDCWD, b, RENAME_EXCHANGE)`.
-///
-/// Returns `Ok(true)` if the swap succeeded, `Ok(false)` only when the kernel
-/// or filesystem does not support `RENAME_EXCHANGE`
-/// (`ENOSYS`/`EINVAL`/`EOPNOTSUPP`), and `Err` on any other OS failure.
-#[allow(unsafe_code)]
+/// `renameat2(AT_FDCWD, a, AT_FDCWD, b, RENAME_EXCHANGE)` using
+/// [`mortis_store::sys::safe_fs::renameat2_exchange`].
 pub(crate) fn renameat2_exchange(a: &Path, b: &Path) -> Result<bool, MergeError> {
-    let ca = c_path(a)?;
-    let cb = c_path(b)?;
-    // SAFETY: `ca` and `cb` are valid NUL-terminated path strings for Linux `SYS_renameat2`.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_renameat2,
-            libc::AT_FDCWD,
-            ca.as_ptr(),
-            libc::AT_FDCWD,
-            cb.as_ptr(),
-            libc::RENAME_EXCHANGE as libc::c_uint,
-        )
-    };
-    if rc == 0 {
-        return Ok(true);
-    }
-    let err = io::Error::last_os_error();
-    if is_rename_exchange_unsupported(&err) {
-        return Ok(false);
-    }
-    Err(io_err(b, err))
-}
-
-fn is_rename_exchange_unsupported(err: &io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
-    )
+    sys_renameat2_exchange(a, b).map_err(|err| io_err(b, err))
 }
 
 /// Disarms a SUID/SGID regular file by opening with `O_RDONLY | O_NOFOLLOW |
 /// O_NONBLOCK | O_CLOEXEC`, verifying `S_ISREG` via `fstat(2)`, and calling
 /// `fchmod(fd, 0)` before unlink (eliminating symlink-following `chmod` races).
-#[allow(unsafe_code)]
 pub(crate) fn disarm_suid_nofollow(path: &Path) {
-    let Ok(c) = c_path(path) else {
+    let Ok(file) = open_regular_nofollow(path) else {
         return;
     };
-    // SAFETY: `c` is NUL-terminated; `O_NOFOLLOW | O_NONBLOCK` never follows
-    // symlinks and never blocks on FIFOs.
-    let fd = unsafe {
-        libc::open(
-            c.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return;
-    }
-    // SAFETY: `fd` is a valid newly opened descriptor.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    // SAFETY: `libc::stat` is initialized by `fstat(2)` on valid `owned`.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } == 0
-        && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+    if let Ok(st) = fstat_fd(file.as_raw_fd())
         && (st.st_mode & 0o6000) != 0
     {
-        // SAFETY: `owned` is a valid open regular-file descriptor.
-        let _ = unsafe { libc::fchmod(owned.as_raw_fd(), 0) };
+        let _ = fchmod_fd(file.as_raw_fd(), 0);
     }
 }
 
@@ -296,26 +243,16 @@ pub(crate) fn open_dir_confined_nofollow(
                 io::Error::new(io::ErrorKind::InvalidInput, "NUL byte"),
             )
         })?;
-        // SAFETY: `cur` is a valid open directory fd and `c_seg` is NUL-terminated.
-        let next_fd = unsafe {
-            libc::openat(
-                cur.as_raw_fd(),
-                c_seg.as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if next_fd < 0 {
-            let err = io::Error::last_os_error();
+        cur = openat_dir_nofollow(cur.as_raw_fd(), &c_seg).map_err(|err| {
             if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
-                return Err(MergeError::Archive(format!(
+                MergeError::Archive(format!(
                     "symlink or non-directory encountered in deferred dir '{}'",
                     canon_rel.display()
-                )));
+                ))
+            } else {
+                io_err(&walked, err)
             }
-            return Err(io_err(&walked, err));
-        }
-        // SAFETY: `next_fd` is a newly opened valid file descriptor.
-        cur = unsafe { OwnedFd::from_raw_fd(next_fd) };
+        })?;
     }
     Ok(File::from(cur))
 }
@@ -432,24 +369,6 @@ pub(crate) fn is_writable(path: &Path) -> bool {
     };
     // SAFETY: `c` is a valid NUL-terminated path string; `faccessat` is read-only.
     unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), libc::W_OK, libc::AT_EACCESS) == 0 }
-}
-
-/// Returns 64 bits of unpredictable entropy from Linux `getrandom(2)` (falling
-/// back to a per-call `RandomState` + monotonic clock mix when unavailable).
-#[allow(unsafe_code)]
-pub(crate) fn random_u64() -> u64 {
-    let mut buf = [0u8; 8];
-    // SAFETY: `buf` is an 8-byte writable stack buffer; `getrandom` writes up to 8 bytes.
-    let n = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
-    if n == 8 {
-        return u64::from_ne_bytes(buf);
-    }
-    let mut hasher = RandomState::new().build_hasher();
-    hasher.write_u32(std::process::id());
-    if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) {
-        hasher.write_u128(d.as_nanos());
-    }
-    hasher.finish()
 }
 
 /// `fsync`s a directory fd so prior renames/unlinks are durable on crash,
@@ -860,18 +779,14 @@ mod tests {
     }
 
     #[test]
-    fn renameat2_exchange_treats_eopnotsupp_enosys_einval_as_unsupported() {
-        for errno in [libc::ENOSYS, libc::EINVAL, libc::EOPNOTSUPP] {
-            assert!(
-                super::is_rename_exchange_unsupported(&io::Error::from_raw_os_error(errno)),
-                "errno {errno} must fall back"
-            );
-        }
-        for errno in [libc::EACCES, libc::EXDEV, libc::ENOENT, libc::EROFS] {
-            assert!(
-                !super::is_rename_exchange_unsupported(&io::Error::from_raw_os_error(errno)),
-                "errno {errno} must propagate as error"
-            );
-        }
+    fn renameat2_exchange_propagates_non_fallback_errors() {
+        let base = std::env::temp_dir().join(format!("mortis-sysunix-err-{}", std::process::id()));
+        let missing_a = base.join("missing-a");
+        let missing_b = base.join("missing-b");
+        let err = super::renameat2_exchange(&missing_a, &missing_b).unwrap_err();
+        assert!(
+            matches!(err, crate::MergeError::Io { ref source, .. } if source.kind() == io::ErrorKind::NotFound),
+            "ENOENT must propagate as Err, got {err:?}"
+        );
     }
 }

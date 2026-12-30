@@ -7,12 +7,13 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use mortis_store::sys::root_path::{
+    normalize_lexical, normalize_rel_path, resolve_in_root_path, resolve_in_root_rel,
+};
+
 use super::NeededEntry;
 use super::registry::resolve_symlink_chain_hops;
 use crate::collision::glob_matches;
-use crate::root_path::{
-    normalize_lexical, normalize_rel_path, resolve_in_root_path, resolve_in_root_rel,
-};
 
 /// Canonical directory key matching Portage `LinkageMapELF._ObjectKey` so
 /// merged-usr `/lib64` and `/usr/lib64` compare equal when `/lib64 -> usr/lib64`.

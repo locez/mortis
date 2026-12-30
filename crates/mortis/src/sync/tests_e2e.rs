@@ -865,7 +865,7 @@ fn global_postsync_d_runs_once_with_zero_args_skips_dry_run_and_all_failed_and_r
 
 #[test]
 fn non_root_unwritable_repo_fails_preflight_before_spawning_workers() {
-    if mortis_store::hooks::is_effective_root() {
+    if mortis_store::sys::safe_fs::is_effective_root() {
         return;
     }
     let fx = SyncFixture::new("preflight-ro");

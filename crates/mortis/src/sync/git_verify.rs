@@ -9,11 +9,9 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::path::Path;
 
 use mortis_store::config::RepoConfig;
-use mortis_store::hooks::is_effective_root;
+use mortis_store::sys::safe_fs::{current_euid, is_effective_root};
 
-use super::proc::{
-    SyncCtx, SyncUserSpec, TempDirGuard, ToolEnv, current_effective_uid, resolve_verify_sync_user,
-};
+use super::proc::{SyncCtx, SyncUserSpec, TempDirGuard, ToolEnv, resolve_verify_sync_user};
 use super::resolve_openpgp_key_path;
 
 /// Security-critical Git `-c` config overrides pinned on every git command so
@@ -266,7 +264,7 @@ pub(super) fn effective_git_exec_uid(sync_user: Option<&SyncUserSpec>) -> u32 {
     if is_effective_root() {
         sync_user.map_or(0, |u| u.uid)
     } else {
-        current_effective_uid()
+        current_euid()
     }
 }
 

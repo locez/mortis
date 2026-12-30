@@ -13,13 +13,15 @@ use std::time::Instant;
 
 use mortis_merge::{
     LifecycleHook, MergeConfig, MergeEngine, MergeError, MergeResult, PhaseRequest, PreparedBinpkg,
-    StagedMergeInput, resolve_in_root_path,
+    StagedMergeInput,
 };
 use mortis_plan::ResolvePlan;
 use mortis_store::config::PortageConfig;
 use mortis_store::signature::SignatureVerifier;
+use mortis_store::sys::root_path::resolve_in_root_path;
 use mortis_store::vdb::{read_vdb_field, read_vdb_fields};
 
+use crate::build_fs::clean_build_dir_for_features;
 use crate::native_finalize::{
     WaveFlags, WaveMergeContext, append_update_replacing_cpvs, binpkg_input,
     collect_build_dir_elogs, extract_wave_merge_context, finalize_wave_pure_rust,
@@ -29,7 +31,6 @@ use crate::native_finalize::{
 };
 use crate::pkgdir_index::register_pkgdir_binpkg;
 use crate::portage_merge::{PortageMergeConfig, PortageMergeProvider};
-use crate::safe_fs::clean_build_dir_for_features;
 use crate::seam::{
     BinpkgMergeTask, BoxFuture, ExecError, FinalizeOutcome, MergeOutcome, MergeProvider,
     MergedSummary, StagedBuild,

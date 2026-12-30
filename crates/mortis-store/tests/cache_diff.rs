@@ -15,7 +15,7 @@ use mortis_store::cache::{
     load_repos_summary, warm_repo_snapshot,
 };
 use mortis_store::config::{PortageConfig, RepoConfig};
-use mortis_store::hooks::is_effective_root;
+use mortis_store::sys::safe_fs::is_effective_root;
 use mortis_store::vdb::{load_vdb, load_vdb_pkg};
 
 const RICH_OPENSSL: &str = "\

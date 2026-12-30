@@ -388,7 +388,10 @@ fn ldconfig_prefers_host_binary_never_executes_guest_and_confines_root_sec5() {
     // 5. `run_ldconfig_best_effort` source scrubs environment (`SEC-5`).
     let src = include_str!("native_finalize.rs");
     let fn_pos = src.find("pub(crate) fn run_ldconfig_best_effort").unwrap();
-    assert!(src[fn_pos..fn_pos + 1200].contains("scrub_portage_subprocess_env(&mut cmd)"));
+    assert!(
+        src[fn_pos..fn_pos + 1200]
+            .contains("scrub_command_env(&mut cmd, ScrubProfile::PortageSubprocess)")
+    );
 
     let _ = fs::remove_dir_all(&tmp);
 }

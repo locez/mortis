@@ -26,23 +26,24 @@ use mortis_merge::finalize::{
     find_cfg_updates_in_root, read_preserved_libs_summary_in_root, regen_info_dirs,
     update_world_locked_in_root,
 };
-use mortis_merge::{BinpkgMergeInput, MergeConfig, MergeResult, resolve_in_root_path};
+use mortis_merge::{BinpkgMergeInput, MergeConfig, MergeResult};
 use mortis_plan::{ActionKind, BlockerKind, DepEdgeKind, ElogEntry, PreservedLib, ResolvePlan};
 use mortis_pms::{Cpv, Slot};
 use mortis_store::StoreError;
 use mortis_store::config::PortageConfig;
 use mortis_store::gpkg::{gpkg_has_signature, verify_gpkg};
 use mortis_store::signature::SignatureVerifier;
+use mortis_store::sys::env_scrub::{ScrubProfile, scrub_command_env};
+use mortis_store::sys::root_path::resolve_in_root_path;
+use mortis_store::sys::safe_fs::{
+    is_executable_file, is_root_slash, open_regular_nofollow, read_regular_to_string_nofollow,
+};
 use mortis_store::vdb::read_vdb_field;
 
 pub(crate) use crate::build_elogs::{
     collect_build_dir_elogs, has_non_echo_elog_modules, has_non_empty_build_dir_elogs, merge_elogs,
 };
-use crate::portage_merge::scrub_portage_subprocess_env;
 use crate::runner_env::MAX_BUILD_INFO_BYTES;
-use crate::safe_fs::{
-    is_executable_file, is_root_slash, open_regular_nofollow, read_regular_to_string_nofollow,
-};
 use crate::seam::{BinpkgMergeTask, ExecError, FinalizeOutcome, MergeOutcome, MergedSummary};
 
 /// Atomically captured snapshot of per-wave flags returned by [`WaveFlags::take_all`].
@@ -349,7 +350,7 @@ fn run_ldconfig_with_host(
         return;
     };
     let mut cmd = Command::new(&bin);
-    scrub_portage_subprocess_env(&mut cmd);
+    scrub_command_env(&mut cmd, ScrubProfile::PortageSubprocess);
     cmd.arg("-X");
     if let Some(target) = target_eroot {
         cmd.arg("-r").arg(target);

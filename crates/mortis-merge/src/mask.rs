@@ -3,17 +3,25 @@
 //! `misc-functions.sh:preinst_sfperms`.
 
 use std::ffi::{CString, OsStr};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use crate::MergeError;
-use crate::safe_fs::{
+use mortis_store::sys::safe_fs::{
     dup_cloexec, fchmod_fd, fchmod_regular_at_nofollow, fstat_fd, fstatat_nofollow,
     open_dir_nofollow, openat_dir_nofollow, read_dir_names_fd, unlinkat_entry,
 };
+
+use crate::MergeError;
 use crate::sys_unix::fnmatch_bytes;
+
+fn io_err(path: &Path, source: io::Error) -> MergeError {
+    MergeError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
 
 #[derive(Debug, Clone)]
 struct MaskRule {
@@ -28,12 +36,12 @@ struct MaskRule {
 struct DirModeRestore(Vec<(OwnedFd, u32)>);
 
 impl DirModeRestore {
-    fn unlock_if_readonly(&mut self, dir_fd: &OwnedFd, path_ctx: &Path) {
-        if let Ok(st) = fstat_fd(dir_fd.as_raw_fd(), path_ctx) {
+    fn unlock_if_readonly(&mut self, dir_fd: &OwnedFd) {
+        if let Ok(st) = fstat_fd(dir_fd.as_raw_fd()) {
             let mode = st.st_mode & 0o7777;
             if (mode & 0o200) == 0
-                && fchmod_fd(dir_fd.as_raw_fd(), mode | 0o300, path_ctx).is_ok()
-                && let Ok(dup) = dup_cloexec(dir_fd.as_raw_fd(), path_ctx)
+                && fchmod_fd(dir_fd.as_raw_fd(), mode | 0o300).is_ok()
+                && let Ok(dup) = dup_cloexec(dir_fd.as_raw_fd())
             {
                 self.0.push((dup, mode));
             }
@@ -44,7 +52,7 @@ impl DirModeRestore {
 impl Drop for DirModeRestore {
     fn drop(&mut self) {
         for (fd, mode) in self.0.iter().rev() {
-            let _ = fchmod_fd(fd.as_raw_fd(), *mode, Path::new(""));
+            let _ = fchmod_fd(fd.as_raw_fd(), *mode);
         }
     }
 }
@@ -70,7 +78,7 @@ pub fn apply_install_mask(
     };
     let ed_fd = match open_dir_nofollow(&ed_dir) {
         Ok(fd) => fd,
-        Err(MergeError::Io { ref source, .. })
+        Err(ref source)
             if matches!(
                 source.raw_os_error(),
                 Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
@@ -78,20 +86,20 @@ pub fn apply_install_mask(
         {
             return Ok(());
         }
-        Err(e) => return Err(e),
+        Err(source) => return Err(io_err(&ed_dir, source)),
     };
 
     let mut mode_guard = DirModeRestore(Vec::new());
-    mode_guard.unlock_if_readonly(&ed_fd, &ed_dir);
+    mode_guard.unlock_if_readonly(&ed_fd);
     let mut todo: Vec<(OwnedFd, PathBuf, String)> = vec![(
-        dup_cloexec(ed_fd.as_raw_fd(), &ed_dir)?,
+        dup_cloexec(ed_fd.as_raw_fd()).map_err(|e| io_err(&ed_dir, e))?,
         ed_dir.clone(),
         String::new(),
     )];
     let mut dir_stack: Vec<(OwnedFd, CString, PathBuf, String)> = Vec::new();
 
     while let Some((dir_fd, dir_path, rel_prefix)) = todo.pop() {
-        let names = read_dir_names_fd(dir_fd.as_raw_fd(), &dir_path)?;
+        let names = read_dir_names_fd(dir_fd.as_raw_fd()).map_err(|e| io_err(&dir_path, e))?;
         for name in names {
             let child_path = dir_path.join(OsStr::from_bytes(name.as_bytes()));
             let name_str = String::from_utf8_lossy(name.as_bytes());
@@ -100,40 +108,42 @@ pub fn apply_install_mask(
             } else {
                 format!("{rel_prefix}/{name_str}")
             };
-            let st = match fstatat_nofollow(dir_fd.as_raw_fd(), &name, &child_path) {
+            let st = match fstatat_nofollow(dir_fd.as_raw_fd(), &name) {
                 Ok(s) => s,
-                Err(MergeError::Io { ref source, .. }) if source.kind() == ErrorKind::NotFound => {
+                Err(ref source) if source.kind() == ErrorKind::NotFound => {
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(source) => return Err(io_err(&child_path, source)),
             };
             if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
-                match openat_dir_nofollow(dir_fd.as_raw_fd(), &name, &child_path) {
+                match openat_dir_nofollow(dir_fd.as_raw_fd(), &name) {
                     Ok(sub_fd) => {
-                        mode_guard.unlock_if_readonly(&sub_fd, &child_path);
-                        let parent_dup = dup_cloexec(dir_fd.as_raw_fd(), &dir_path)?;
+                        mode_guard.unlock_if_readonly(&sub_fd);
+                        let parent_dup =
+                            dup_cloexec(dir_fd.as_raw_fd()).map_err(|e| io_err(&dir_path, e))?;
                         dir_stack.push((parent_dup, name, child_path.clone(), rel.clone()));
                         todo.push((sub_fd, child_path, rel));
                     }
-                    Err(MergeError::Io { ref source, .. })
+                    Err(ref source)
                         if matches!(
                             source.raw_os_error(),
                             Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
                         ) => {}
-                    Err(e) => return Err(e),
+                    Err(source) => return Err(io_err(&child_path, source)),
                 }
             } else if matches_rules(&rules, &rel, false) {
-                unlinkat_entry(dir_fd.as_raw_fd(), &name, false, &child_path)?;
+                unlinkat_entry(dir_fd.as_raw_fd(), &name, false)
+                    .map_err(|e| io_err(&child_path, e))?;
             }
         }
     }
 
     // Remove matched directories bottom-up via `unlinkat(..., AT_REMOVEDIR)`
     // (silently leaving non-empty dirs retained by a `-negation` rule).
-    while let Some((parent_fd, name, dir_path, rel)) = dir_stack.pop() {
+    while let Some((parent_fd, name, _dir_path, rel)) = dir_stack.pop() {
         let dir_rel = format!("{rel}/");
         if matches_rules(&rules, &dir_rel, true) {
-            let _ = unlinkat_entry(parent_fd.as_raw_fd(), &name, true, &dir_path);
+            let _ = unlinkat_entry(parent_fd.as_raw_fd(), &name, true);
         }
     }
 
@@ -148,9 +158,8 @@ pub fn apply_install_mask(
     }) {
         let usr_c = CString::new("usr").unwrap();
         let share_c = CString::new("share").unwrap();
-        let usr_path = ed_dir.join("usr");
-        if let Ok(usr_fd) = openat_dir_nofollow(ed_fd.as_raw_fd(), &usr_c, &usr_path) {
-            let _ = unlinkat_entry(usr_fd.as_raw_fd(), &share_c, true, &usr_path.join("share"));
+        if let Ok(usr_fd) = openat_dir_nofollow(ed_fd.as_raw_fd(), &usr_c) {
+            let _ = unlinkat_entry(usr_fd.as_raw_fd(), &share_c, true);
         }
     }
     Ok(())
@@ -163,7 +172,7 @@ pub fn apply_install_mask(
 pub fn apply_sfperms(image_dir: &Path) -> Result<(), MergeError> {
     let root_fd = match open_dir_nofollow(image_dir) {
         Ok(fd) => fd,
-        Err(MergeError::Io { ref source, .. })
+        Err(ref source)
             if matches!(
                 source.raw_os_error(),
                 Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
@@ -171,40 +180,34 @@ pub fn apply_sfperms(image_dir: &Path) -> Result<(), MergeError> {
         {
             return Ok(());
         }
-        Err(e) => return Err(e),
+        Err(source) => return Err(io_err(image_dir, source)),
     };
     let mut stack = vec![(root_fd, image_dir.to_path_buf())];
     while let Some((dir_fd, dir_path)) = stack.pop() {
-        for name in read_dir_names_fd(dir_fd.as_raw_fd(), &dir_path)? {
+        for name in read_dir_names_fd(dir_fd.as_raw_fd()).map_err(|e| io_err(&dir_path, e))? {
             let child_path = dir_path.join(OsStr::from_bytes(name.as_bytes()));
-            let st = match fstatat_nofollow(dir_fd.as_raw_fd(), &name, &child_path) {
+            let st = match fstatat_nofollow(dir_fd.as_raw_fd(), &name) {
                 Ok(s) => s,
-                Err(MergeError::Io { ref source, .. }) if source.kind() == ErrorKind::NotFound => {
+                Err(ref source) if source.kind() == ErrorKind::NotFound => {
                     continue;
                 }
-                Err(e) => return Err(e),
+                Err(source) => return Err(io_err(&child_path, source)),
             };
             match st.st_mode & libc::S_IFMT {
-                libc::S_IFDIR => {
-                    match openat_dir_nofollow(dir_fd.as_raw_fd(), &name, &child_path) {
-                        Ok(sub_fd) => stack.push((sub_fd, child_path)),
-                        Err(MergeError::Io { ref source, .. })
-                            if matches!(
-                                source.raw_os_error(),
-                                Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
-                            ) => {}
-                        Err(e) => return Err(e),
-                    }
-                }
+                libc::S_IFDIR => match openat_dir_nofollow(dir_fd.as_raw_fd(), &name) {
+                    Ok(sub_fd) => stack.push((sub_fd, child_path)),
+                    Err(ref source)
+                        if matches!(
+                            source.raw_os_error(),
+                            Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)
+                        ) => {}
+                    Err(source) => return Err(io_err(&child_path, source)),
+                },
                 libc::S_IFREG => {
                     let mode = st.st_mode & 0o7777;
                     if sfperms_mode(mode) != mode {
-                        fchmod_regular_at_nofollow(
-                            dir_fd.as_raw_fd(),
-                            &name,
-                            &child_path,
-                            sfperms_mode,
-                        )?;
+                        fchmod_regular_at_nofollow(dir_fd.as_raw_fd(), &name, sfperms_mode)
+                            .map_err(|e| io_err(&child_path, e))?;
                     }
                 }
                 _ => {}

@@ -18,7 +18,7 @@ use mortis_store::cache::{
 };
 use mortis_store::config::{PortageConfig, RepoConfig};
 use mortis_store::fuzzy::suggest_cpns;
-use mortis_store::hooks::is_effective_root;
+use mortis_store::sys::safe_fs::is_effective_root;
 
 const NO_CACHE_CHILD_ENV: &str = "MORTIS_TEST_NO_REPO_CACHE_CHILD";
 const SAMPLE_OPENSSL_V1: &str = "\

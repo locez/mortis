@@ -903,7 +903,7 @@ fn repo_write_check_path_targets_git_dir_location_or_existing_ancestor() {
     let writable_repo = fx.path("writable/repo");
     assert_eq!(check_repo_writable_path(&writable_repo), None);
 
-    if mortis_store::hooks::is_effective_root() {
+    if mortis_store::sys::safe_fs::is_effective_root() {
         return;
     }
 

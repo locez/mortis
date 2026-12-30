@@ -18,11 +18,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use md5::{Digest as _, Md5};
 use mortis_store::lock::LockGuard;
 use mortis_store::packages::{PackagesIndex, parse_packages};
+use mortis_store::sys::safe_fs::{is_effective_root, open_regular_nofollow, random_u64};
 use mortis_store::vdb::{VDB_CONSOLIDATED_FIELDS, read_vdb_field, read_vdb_fields};
 use sha1::Sha1;
 
-use crate::jobserver::{is_root_euid, lookup_portage_ids};
-use crate::safe_fs::{open_regular_nofollow, random_u64};
+use crate::jobserver::lookup_portage_ids;
 
 /// Chunk size for streaming binary package hashing (`S-12`: avoids multi-GiB RAM spikes).
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
@@ -326,7 +326,7 @@ fn write_packages_atomic(pkgdir: &Path, target: &Path, bytes: &[u8]) -> std::io:
         return Err(err);
     }
     let _ = file.set_permissions(Permissions::from_mode(0o644));
-    if is_root_euid()
+    if is_effective_root()
         && let Some((uid, gid)) = lookup_portage_ids()
     {
         let _ = fchown(&file, uid, Some(gid));

@@ -1,4 +1,4 @@
-//! `mortis-pms`: Gentoo Package Manager Specification (PMS EAPI 0–8)
+//! `mortis-pms`: Gentoo Package Manager Specification (PMS EAPI 0–9)
 //! grammar, AST types, version ordering, and matching helpers.
 //!
 //! Pure Rust, zero I/O, zero async, zero external dependencies.
@@ -10,6 +10,7 @@ mod expr;
 mod meta;
 mod pattern;
 mod slot;
+pub mod validate;
 mod version;
 
 pub use atom::{Blocker, DepAtom, UseDep, UseDepKind, VerOp};

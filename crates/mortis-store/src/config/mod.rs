@@ -40,6 +40,7 @@ use profile::{
     collect_package_provided, collect_profile_only_vars, grab_mask_atoms, load_profiles,
     load_repo_profile_rules, merge_effective_vars, parse_pair_rules,
 };
+pub use python::{resolve_system_python, resolve_system_python_with};
 use repos::{apply_portage_rsync_extra_opts, load_binrepos_conf, load_repos_conf};
 pub use set_plugin::{PortageSetExpander, SetExpandContext, SetPluginExpander};
 use sets::load_sets;

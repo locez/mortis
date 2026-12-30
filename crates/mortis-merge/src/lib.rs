@@ -19,7 +19,6 @@ pub mod prepare;
 mod preserved;
 pub mod protect;
 mod root_path;
-mod safe_fs;
 mod sys_unix;
 pub mod transaction;
 mod unmerge_ops;
@@ -35,7 +34,6 @@ use mortis_store::config::PortageConfig;
 pub use prepare::{
     PreparedBinpkg, commit_prepared_binpkg, prepare_binpkg, prepare_binpkg_from_file,
 };
-pub use root_path::resolve_in_root_path;
 pub use transaction::{BinpkgMergeInput, StagedMergeInput};
 
 /// Feature flags relevant to package merging and unmerging.

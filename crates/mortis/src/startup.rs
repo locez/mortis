@@ -16,7 +16,8 @@ use std::thread;
 use mortis_plan::{ExecReport, ExecSummary, SCHEMA_VERSION};
 use mortis_solver::{SolverConfig, SolverData, canonicalize_target};
 use mortis_store::config::PortageConfig;
-use mortis_store::hooks::{HookDiscovery, is_effective_root, normalize_abs_path};
+use mortis_store::hooks::{HookDiscovery, normalize_abs_path};
+use mortis_store::sys::safe_fs::is_effective_root;
 use mortis_store::user_db::lookup_gid;
 
 use crate::args::prune::{FlagTokenScanner, ScannedToken};

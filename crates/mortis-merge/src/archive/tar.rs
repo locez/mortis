@@ -12,8 +12,9 @@ use std::time::SystemTime;
 #[cfg(test)]
 use std::time::{Duration, UNIX_EPOCH};
 
+use mortis_store::sys::root_path::{normalize_lexical, resolve_in_root_rel};
+
 use crate::MergeError;
-use crate::root_path::{normalize_lexical, resolve_in_root_rel};
 
 use super::pax::{
     ExtractLimits, ExtractPolicy, TAR_BLOCK, TarReadBudget, XATTR_ENTRY_OVERHEAD, discard_exact,

@@ -6,13 +6,14 @@ use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use mortis_store::sys::root_path::{normalize_rel_path, resolve_in_root_rel};
+
 use super::registry::resolve_live_symlink_in_root;
 use super::search::{
     DirKey, collect_obj_provider_dirs, consumer_search_keys, default_lib_dir_keys, parent_dir_key,
     same_pkg_provider_dirs,
 };
 use super::{LinkageMap, NeededEntry, PreservedLibRegistry, scan_elf_file};
-use crate::root_path::{normalize_rel_path, resolve_in_root_rel};
 
 /// Returns `true` when `<dirname(rel_obj)>/<soname>` exists under `root` and
 /// resolves (strictly confined inside `root`) to a different `(st_dev, st_ino)`

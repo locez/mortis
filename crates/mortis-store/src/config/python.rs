@@ -3,135 +3,32 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Ambient Python environment variables scrubbed before spawning Python
-/// helpers (defense-in-depth alongside `-I -X utf8` for any child Python
-/// processes spawned indirectly by Portage).
-const SCRUB_PYTHON_ENV: &[&str] = &[
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "PYTHONUSERBASE",
-    "PYTHONSTARTUP",
-    "PYTHONINSPECT",
-    "PYTHONWARNINGS",
-    "PYTHONIOENCODING",
-    "PYTHONVERBOSE",
-    "PYTHONPROFILEIMPORTTIME",
-    "PYTHONDEVMODE",
-    "PYTHONBREAKPOINT",
-    "PYTHONSAFEPATH",
-    "EPYTHON",
-];
+use crate::sys::env_scrub::{ScrubProfile, scrub_command_env};
+use crate::sys::safe_fs::is_executable_file;
 
-/// Ambient shell, sandbox, and Make variables scrubbed before spawning Python
-/// Portage helpers (which invoke Bash for `portdb.aux_get` and ebuild helpers).
-const SCRUB_SHELL_ENV: &[&str] = &[
-    "BASH_ENV",
-    "ENV",
-    "IFS",
-    "CDPATH",
-    "SHELLOPTS",
-    "BASHOPTS",
-    "SANDBOX_ACTIVE",
-    "SANDBOX_ON",
-    "PORTAGE_QUIET",
-    "EBUILD_DEFAULT_OPTS",
-    "MAKEFLAGS",
-    "GNUMAKEFLAGS",
-    "MFLAGS",
-];
-
-/// Dynamic-linker, glibc, and runtime-injection variables scrubbed when
-/// spawning Python helpers as root (`euid == 0`), in addition to all `LD_*`
-/// keys matched by prefix.
-const SCRUB_ROOT_ENV: &[&str] = &[
-    "LD_PRELOAD",
-    "LD_AUDIT",
-    "LD_LIBRARY_PATH",
-    "LD_ORIGIN_PATH",
-    "LD_DYNAMIC_WEAK",
-    "GCONV_PATH",
-    "LOCPATH",
-    "NLSPATH",
-    "MALLOC_TRACE",
-    "PERL5OPT",
-    "PERL5LIB",
-    "PERLLIB",
-    "PERL5DB",
-    "RUBYOPT",
-    "RUBYLIB",
-    "NODE_OPTIONS",
-];
-
-use crate::hooks::is_effective_root;
-
-fn should_scrub_prefix_env(key: &OsStr, effective_root: bool) -> bool {
-    let bytes = key.as_bytes();
-    bytes.starts_with(b"BASH_FUNC_")
-        || bytes.starts_with(b"PYTHON")
-        || (effective_root && bytes.starts_with(b"LD_"))
-}
-
-fn scrub_python_helper_env_with<'a>(
-    cmd: &mut Command,
-    effective_root: bool,
-    ambient_keys: impl IntoIterator<Item = &'a OsStr>,
-) {
-    for var in SCRUB_PYTHON_ENV {
-        cmd.env_remove(var);
-    }
-    for var in SCRUB_SHELL_ENV {
-        cmd.env_remove(var);
-    }
-    for key in ambient_keys {
-        if should_scrub_prefix_env(key, effective_root) {
-            cmd.env_remove(key);
-        }
-    }
-    let staged: Vec<OsString> = cmd
-        .get_envs()
-        .filter(|&(k, v)| v.is_some() && should_scrub_prefix_env(k, effective_root))
-        .map(|(k, _)| k.to_os_string())
-        .collect();
-    for key in staged {
-        cmd.env_remove(&key);
-    }
-    if effective_root {
-        for var in SCRUB_ROOT_ENV {
-            cmd.env_remove(var);
-        }
-    }
-    // `-I -B` isolates the direct `python3` helper (`safe_path=True`,
-    // `no_user_site=1`, `dont_write_bytecode=True`) without exporting
-    // `PYTHONSAFEPATH=1` or `PYTHONDONTWRITEBYTECODE=1` into child processes
-    // spawned by Portage (`portdb.aux_get` or set plugins). Keep
-    // `PYTHONNOUSERSITE=1` to shield indirect Python helpers from `$HOME/.local`.
-    cmd.env("PYTHONNOUSERSITE", "1");
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-}
-
-/// Resolves the system `python3` executable, preferring `${EPREFIX}/usr/bin/python3`
-/// and `/usr/bin/python3`, and falling back to absolute `PATH` directories while
-/// skipping empty/relative entries and any active `VIRTUAL_ENV/bin`.
-pub(crate) fn resolve_system_python(eprefix: &str) -> PathBuf {
+/// Resolves the system `python3` executable carrying `portage`, preferring
+/// `${EPREFIX}/usr/bin/python3`, then `/usr/bin/python3`, then absolute `PATH`
+/// directories while skipping empty/relative entries and any active
+/// `VIRTUAL_ENV/bin`.
+pub fn resolve_system_python(eprefix: &str) -> PathBuf {
     resolve_system_python_with(
         eprefix,
         std::env::var_os("PATH").as_deref(),
         std::env::var_os("VIRTUAL_ENV").as_deref(),
+        Path::new("/usr/bin/python3"),
     )
 }
 
-pub(crate) fn resolve_system_python_with(
+/// Like [`resolve_system_python`], with injectable `PATH`, `VIRTUAL_ENV`, and
+/// default system `python3` location for deterministic testing.
+pub fn resolve_system_python_with(
     eprefix: &str,
-    path_env: Option<&std::ffi::OsStr>,
-    virtual_env: Option<&std::ffi::OsStr>,
+    path_env: Option<&OsStr>,
+    virtual_env: Option<&OsStr>,
+    default_usr_bin: &Path,
 ) -> PathBuf {
     let trimmed_eprefix = eprefix.trim().trim_matches('/');
     if !trimmed_eprefix.is_empty() {
@@ -141,9 +38,8 @@ pub(crate) fn resolve_system_python_with(
         }
     }
 
-    let system = Path::new("/usr/bin/python3");
-    if is_executable_file(system) {
-        return system.to_path_buf();
+    if is_executable_file(default_usr_bin) {
+        return default_usr_bin.to_path_buf();
     }
 
     let venv_bin: Option<PathBuf> = virtual_env
@@ -185,12 +81,7 @@ pub(crate) fn python_helper_command(eprefix: &str) -> Command {
     let bin = resolve_system_python(eprefix);
     let mut cmd = Command::new(bin);
     cmd.args(["-I", "-B", "-X", "utf8"]).current_dir("/");
-    let ambient: Vec<OsString> = std::env::vars_os().map(|(k, _)| k).collect();
-    scrub_python_helper_env_with(
-        &mut cmd,
-        is_effective_root(),
-        ambient.iter().map(OsString::as_os_str),
-    );
+    scrub_command_env(&mut cmd, ScrubProfile::PythonHelper);
     cmd
 }
 
@@ -248,7 +139,9 @@ pub(crate) fn var_os_utf8(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::env_scrub::scrub_command_env_with_ambient;
     use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn make_exec(path: &Path) {
@@ -272,7 +165,12 @@ mod tests {
         make_exec(&epfx_py);
 
         // EPREFIX/usr/bin/python3 takes top priority.
-        let resolved = resolve_system_python_with(&root.join("epfx").to_string_lossy(), None, None);
+        let resolved = resolve_system_python_with(
+            &root.join("epfx").to_string_lossy(),
+            None,
+            None,
+            Path::new("/usr/bin/python3"),
+        );
         assert_eq!(resolved, epfx_py);
 
         // With empty EPREFIX on a host having /usr/bin/python3, returns /usr/bin/python3
@@ -281,8 +179,12 @@ mod tests {
         let venv_py = venv.join("bin/python3");
         make_exec(&venv_py);
         let path_env = format!(":relative/bin:{}:/usr/bin", venv.join("bin").display());
-        let resolved_sys =
-            resolve_system_python_with("", Some(OsStr::new(&path_env)), Some(venv.as_os_str()));
+        let resolved_sys = resolve_system_python_with(
+            "",
+            Some(OsStr::new(&path_env)),
+            Some(venv.as_os_str()),
+            Path::new("/usr/bin/python3"),
+        );
         assert_ne!(resolved_sys, venv_py);
         if Path::new("/usr/bin/python3").is_file() {
             assert_eq!(resolved_sys, PathBuf::from("/usr/bin/python3"));
@@ -352,7 +254,7 @@ mod tests {
         // pins PYTHONNOUSERSITE=1 without exporting PYTHONSAFEPATH=1 or
         // PYTHONDONTWRITEBYTECODE=1, and without stripping arbitrary LD_*.
         let mut non_root = Command::new("/usr/bin/python3");
-        scrub_python_helper_env_with(&mut non_root, false, ambient);
+        scrub_command_env_with_ambient(&mut non_root, ScrubProfile::PythonHelper, false, ambient);
         let non_root_envs: std::collections::BTreeMap<String, Option<String>> = non_root
             .get_envs()
             .map(|(k, v)| {
@@ -394,7 +296,7 @@ mod tests {
         // Effective root additionally scrubs all LD_* and glibc/runtime preload vars.
         let mut root_cmd = Command::new("/usr/bin/python3");
         root_cmd.env("LD_STAGED", "/tmp/evil.so");
-        scrub_python_helper_env_with(&mut root_cmd, true, ambient);
+        scrub_command_env_with_ambient(&mut root_cmd, ScrubProfile::PythonHelper, true, ambient);
         let root_envs: std::collections::BTreeMap<String, Option<String>> = root_cmd
             .get_envs()
             .map(|(k, v)| {

@@ -15,14 +15,14 @@ use std::path::{Component, Path, PathBuf};
 
 use mortis_plan::HookEvent;
 
+use crate::sys::safe_fs::{is_effective_root, lstat_raw, stat_raw};
+
 pub use manifest::{DEFAULT_HOOK_TIMEOUT_SECS, HookManifest, parse_hook_manifest};
 pub use security::{
-    HookSecurityError, is_effective_root, kill_process_group, verify_root_safe_ancestry,
-    verify_root_safe_dir, verify_root_safe_target,
+    HookSecurityError, verify_root_safe_ancestry, verify_root_safe_dir, verify_root_safe_target,
 };
 use security::{
-    OwnerPolicy, lstat_raw, open_manifest_with_policy, stat_raw, verify_dir_with_policy,
-    verify_executable_with_policy,
+    OwnerPolicy, open_manifest_with_policy, verify_dir_with_policy, verify_executable_with_policy,
 };
 pub use watch::{
     FileTimestamp, StampRefreshResult, StampUpdateOutcome, WATCH_ENTRY_CAP, WatchCheck,

@@ -7,91 +7,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::OnceLock;
 
-use mortis_store::hooks::is_effective_root;
+use mortis_store::sys::env_scrub::{ScrubProfile, SyncToolKind, scrub_command_env_with_root};
+use mortis_store::sys::safe_fs::is_effective_root;
 use mortis_store::user_db;
-
-/// Git repository-location env vars that override `-C <location>` and
-/// `GIT_CEILING_DIRECTORIES` (E1-03).
-const GIT_REPO_OVERRIDE_VARS: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_COMMON_DIR",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_NAMESPACE",
-    "GIT_SHALLOW_FILE",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_GRAFT_FILE",
-    "GIT_SUPER_PREFIX",
-];
-
-/// Git config/transport/execution hijack env vars scrubbed on every `git`
-/// spawn (E1-05).
-const GIT_CONFIG_HIJACK_VARS: &[&str] = &[
-    "GIT_CONFIG",
-    "GIT_CONFIG_SYSTEM",
-    "GIT_CONFIG_PARAMETERS",
-    "GIT_CONFIG_COUNT",
-    "GIT_EXEC_PATH",
-    "GIT_TEMPLATE_DIR",
-    "GIT_ALLOW_PROTOCOL",
-    "GIT_ASKPASS",
-    "SSH_ASKPASS",
-    "SSH_ASKPASS_REQUIRE",
-    "GIT_SSL_NO_VERIFY",
-    "GIT_EXTERNAL_DIFF",
-    "GIT_PAGER",
-    "GIT_EDITOR",
-    "GIT_SSH",
-    "GIT_SSH_COMMAND",
-    "GIT_PROXY_COMMAND",
-];
-
-/// Python interpreter hijack/noise env vars scrubbed before spawning Gentoo
-/// Python CLI tools (`gemato`, `emaint`) (E1-02).
-const PYTHON_TOOL_SCRUB_VARS: &[&str] = &[
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "PYTHONUSERBASE",
-    "PYTHONSTARTUP",
-    "PYTHONINSPECT",
-    "PYTHONWARNINGS",
-    "PYTHONIOENCODING",
-    "PYTHONVERBOSE",
-    "PYTHONPROFILEIMPORTTIME",
-    "PYTHONDEVMODE",
-    "PYTHONBREAKPOINT",
-    "PYTHONSAFEPATH",
-    "EPYTHON",
-];
-
-/// OpenPGP / GnuPG hijack & interactive-agent env vars scrubbed before
-/// spawning `gemato`, `emaint`, and `gpg` (E1-04 / E1-05).
-const GPG_SCRUB_VARS: &[&str] = &[
-    "GNUPG",
-    "GNUPGCONF",
-    "GNUPGHOME",
-    "GPG_TTY",
-    "GPG_AGENT_INFO",
-    "PINENTRY_USER_DATA",
-];
-
-/// Rsync command/filename-transcoding hijack env vars scrubbed on direct
-/// `rsync` runs (E1-06 / SEC-6; intentionally keeps `RSYNC_PROXY`).
-const RSYNC_SCRUB_VARS: &[&str] = &[
-    "RSYNC_CONNECT_PROG",
-    "RSYNC_ICONV",
-    "RSYNC_PROTECT_ARGS",
-    "RSYNC_RSH",
-];
 
 /// Sensitive ambient env vars scrubbed whenever `apply_sync_user_drop`
 /// switches to a different UID (`user.uid != caller_euid`) (E1-05/06/07/12).
@@ -169,74 +93,17 @@ impl ToolEnv {
 /// environment hardening onto `cmd` prior to explicit caller env overrides
 /// (e.g. `GNUPGHOME` for ephemeral verification keyrings).
 pub(crate) fn apply_tool_env(cmd: &mut StdCommand, tool: ToolEnv, effective_root: bool) {
-    #[cfg(test)]
-    if tool == ToolEnv::Raw {
-        return;
-    }
-    crate::hook_exec::scrub_subprocess_env(cmd, effective_root);
-    match tool {
-        ToolEnv::Git => {
-            for var in GIT_REPO_OVERRIDE_VARS {
-                cmd.env_remove(var);
-            }
-            for var in GIT_CONFIG_HIJACK_VARS {
-                cmd.env_remove(var);
-            }
-            let is_git_cfg_kv = |k: &std::ffi::OsStr| {
-                let bytes = k.as_bytes();
-                bytes.starts_with(b"GIT_CONFIG_KEY_") || bytes.starts_with(b"GIT_CONFIG_VALUE_")
-            };
-            for (k, _) in std::env::vars_os() {
-                if is_git_cfg_kv(&k) {
-                    cmd.env_remove(&k);
-                }
-            }
-            let staged_git: Vec<OsString> = cmd
-                .get_envs()
-                .filter(|&(k, v)| v.is_some() && is_git_cfg_kv(k))
-                .map(|(k, _)| k.to_os_string())
-                .collect();
-            for k in staged_git {
-                cmd.env_remove(&k);
-            }
-            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1");
-            cmd.env_remove("GPG_TTY")
-                .env_remove("GPG_AGENT_INFO")
-                .env_remove("PINENTRY_USER_DATA");
-        }
-        ToolEnv::Gpg => {
-            for var in GPG_SCRUB_VARS {
-                cmd.env_remove(var);
-            }
-        }
-        ToolEnv::Rsync => {
-            for var in RSYNC_SCRUB_VARS {
-                cmd.env_remove(var);
-            }
-        }
-        ToolEnv::Gemato | ToolEnv::Emaint => {
-            for var in PYTHON_TOOL_SCRUB_VARS {
-                cmd.env_remove(var);
-            }
-            // Block `$HOME/.local` user-site hijacking of `python-exec2`
-            // wrappers (`/usr/bin/gemato`, `/usr/bin/emaint`) without setting
-            // `PYTHONSAFEPATH=1` (which would leak into `emaint sync`
-            // `postsync.d` hooks/plugins and break sibling-module imports).
-            cmd.env("PYTHONNOUSERSITE", "1");
-            for var in GPG_SCRUB_VARS {
-                cmd.env_remove(var);
-            }
-        }
-        ToolEnv::Hook => {
-            // Canonical shell + root-privilege scrubbing (`BASH_ENV`, `ENV`,
-            // `IFS`, `CDPATH`, `SHELLOPTS`, `BASHOPTS`, `BASH_FUNC_*`, plus
-            // `LD_*`, `PYTHONPATH`, `EPYTHON`, etc. when effective root) is
-            // already applied above by `scrub_subprocess_env`.
-        }
+    let kind = match tool {
+        ToolEnv::Git => SyncToolKind::Git,
+        ToolEnv::Gpg => SyncToolKind::Gpg,
+        ToolEnv::Rsync => SyncToolKind::Rsync,
+        ToolEnv::Gemato => SyncToolKind::Gemato,
+        ToolEnv::Emaint => SyncToolKind::Emaint,
+        ToolEnv::Hook => SyncToolKind::Hook,
         #[cfg(test)]
-        ToolEnv::Raw => unreachable!(),
-    }
+        ToolEnv::Raw => return,
+    };
+    scrub_command_env_with_root(cmd, ScrubProfile::SyncTool(kind), effective_root);
 }
 
 /// Extracts non-overridden proxy variables from `make.conf` for forwarding into
@@ -299,26 +166,6 @@ pub(crate) struct SyncUserSpec {
     pub(crate) home: Option<String>,
     /// Supplementary group IDs to install via `setgroups`.
     pub(crate) supplementary_gids: Vec<u32>,
-}
-
-/// Returns the current process's effective UID without `unsafe` syscalls.
-pub(crate) fn current_effective_uid() -> u32 {
-    if is_effective_root() {
-        return 0;
-    }
-    if let Ok(status) = fs::read_to_string("/proc/self/status") {
-        for line in status.lines() {
-            if let Some(rest) = line.strip_prefix("Uid:")
-                && let Some(euid_str) = rest.split_whitespace().nth(1)
-                && let Ok(uid) = euid_str.parse::<u32>()
-            {
-                return uid;
-            }
-        }
-    }
-    fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .unwrap_or(u32::MAX)
 }
 
 /// Parses a `sync-user` specifier (`"user"` or `"user:group"`, supporting

@@ -20,8 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_kernel::{EffectKey, Journal};
-
-use crate::safe_fs::random_u64;
+use mortis_store::sys::safe_fs::{is_effective_root, random_u64};
 
 /// Maximum tokens pre-loaded into a single FIFO write (stays well within Linux
 /// `PIPE_BUF` = 4096 so non-blocking initialization never returns `EAGAIN`).
@@ -84,7 +83,7 @@ impl FifoJobserver {
     pub fn new_in(base_dir: &Path, capacity: usize) -> io::Result<Self> {
         let capacity = capacity.max(1);
         let safe_base =
-            validate_jobserver_base_dir(base_dir, is_root_euid(), lookup_portage_ids())?;
+            validate_jobserver_base_dir(base_dir, is_effective_root(), lookup_portage_ids())?;
         let dir = create_private_dir(&safe_base)?;
         let fifo_path = dir.join("jobserver.fifo");
         if !is_safe_jobserver_path(&fifo_path) {
@@ -112,7 +111,7 @@ impl FifoJobserver {
         };
 
         if let Err(err) =
-            configure_userpriv_access(&dir, &handle, is_root_euid(), lookup_portage_ids())
+            configure_userpriv_access(&dir, &handle, is_effective_root(), lookup_portage_ids())
         {
             let _ = fs::remove_dir_all(&dir);
             return Err(err);
@@ -438,12 +437,6 @@ fn create_fifo(path: &Path) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
-}
-
-#[allow(unsafe_code)]
-pub(crate) fn is_root_euid() -> bool {
-    // SAFETY: `geteuid(2)` is always safe to call and cannot fail.
-    unsafe { libc::geteuid() == 0 }
 }
 
 pub(crate) fn lookup_portage_ids() -> Option<(Option<u32>, u32)> {

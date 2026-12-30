@@ -15,9 +15,8 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 
 use mortis_plan::ElogEntry;
-
-use crate::safe_fs::{
-    fstatat_nofollow, open_dir_at_nofollow, open_dir_nofollow, open_regular_at_nofollow, unlink_at,
+use mortis_store::sys::safe_fs::{
+    fstatat_nofollow, open_dir_nofollow, openat_dir_nofollow, openat_regular_nofollow, unlinkat_raw,
 };
 
 /// Canonical Portage ebuild phase ordering (`portage.const.EBUILD_PHASES`) used
@@ -91,8 +90,8 @@ pub(crate) fn has_non_echo_elog_modules(elog_system: Option<&str>) -> bool {
 /// at any hop (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW`).
 fn open_logging_dir_nofollow(build_dir: &Path) -> Option<OwnedFd> {
     let bdir_fd = open_dir_nofollow(build_dir).ok()?;
-    let temp_fd = open_dir_at_nofollow(bdir_fd.as_raw_fd(), c"temp").ok()?;
-    open_dir_at_nofollow(temp_fd.as_raw_fd(), c"logging").ok()
+    let temp_fd = openat_dir_nofollow(bdir_fd.as_raw_fd(), c"temp").ok()?;
+    openat_dir_nofollow(temp_fd.as_raw_fd(), c"logging").ok()
 }
 
 /// Returns `true` when `<build_dir>/temp/logging/` contains at least one
@@ -119,7 +118,7 @@ pub(crate) fn unlink_pretend_elog_nofollow(build_dir: &Path) {
     if fstatat_nofollow(logging_fd.as_raw_fd(), c"pretend")
         .is_ok_and(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFREG)
     {
-        let _ = unlink_at(logging_fd.as_raw_fd(), c"pretend", 0);
+        let _ = unlinkat_raw(logging_fd.as_raw_fd(), c"pretend", 0);
     }
 }
 
@@ -200,7 +199,7 @@ pub(crate) fn collect_build_dir_elogs(
         let Ok(c_phase) = CString::new(phase) else {
             continue;
         };
-        let Ok(file) = open_regular_at_nofollow(logging_fd.as_raw_fd(), &c_phase) else {
+        let Ok(file) = openat_regular_nofollow(logging_fd.as_raw_fd(), &c_phase) else {
             continue;
         };
         if let Some(allowed_set) = allowed.as_ref()
@@ -233,7 +232,7 @@ pub(crate) fn collect_build_dir_elogs(
                 }
             }
         }
-        let _ = unlink_at(logging_fd.as_raw_fd(), &c_phase, 0);
+        let _ = unlinkat_raw(logging_fd.as_raw_fd(), &c_phase, 0);
     }
 
     (!messages.is_empty()).then(|| ElogEntry {

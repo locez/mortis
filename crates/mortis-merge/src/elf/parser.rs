@@ -7,10 +7,10 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use mortis_store::StoreError;
+use mortis_store::sys::root_path::{normalize_rel_path, resolve_in_root_rel};
 
 use super::{NeededEntry, format_needed_elf_2, parse_needed_elf_2};
 use crate::MergeError;
-use crate::root_path::{normalize_rel_path, resolve_in_root_rel};
 
 /// Refreshes `build-info/NEEDED.ELF.2` against files actually present in
 /// `image_dir` after `INSTALL_MASK`, `instprep`, and `pkg_preinst` (`M-04`).

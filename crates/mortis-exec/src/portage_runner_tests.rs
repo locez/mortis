@@ -91,9 +91,9 @@ fn should_build_pkg_honors_buildpkg_buildsyspkg_and_package_env() {
 fn process_group_guard_disarm_prevents_signal_and_source_order_is_safe() {
     // Verify disarm sets armed=false without signalling an arbitrary pid.
     let mut guard = ProcessGroupGuard::new(999_999).expect("valid pid");
-    assert!(guard.armed);
+    assert!(guard.is_armed());
     guard.disarm();
-    assert!(!guard.armed);
+    assert!(!guard.is_armed());
     drop(guard);
 
     // Verify pid <= 1 is refused.

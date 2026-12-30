@@ -9,10 +9,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use mortis_pms::Cpv;
+use mortis_store::sys::root_path::{normalize_rel_path, resolve_in_root_rel};
 
 use crate::MergeError;
 use crate::fs_ops::compute_md5;
-use crate::root_path::{normalize_rel_path, resolve_in_root_rel};
 use crate::vdb_write::{ContentsEntry, parse_contents};
 
 use super::{ImageKind, ParentFileKey, canonical_parent_key};

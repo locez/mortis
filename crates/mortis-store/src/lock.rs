@@ -380,9 +380,7 @@ mod tests {
         std::fs::create_dir(&ro).unwrap();
         std::fs::set_permissions(&ro, Permissions::from_mode(0o555)).unwrap();
 
-        #[allow(unsafe_code)]
-        // SAFETY: `geteuid` has no preconditions and is always safe to call.
-        let is_root = unsafe { libc::geteuid() == 0 };
+        let is_root = crate::sys::safe_fs::is_effective_root();
         let ro_writable = is_path_writable(&ro);
         let ro_child_writable = is_path_writable(&ro.join("missing/child"));
 

@@ -12,10 +12,11 @@ use common::TempRoot;
 use mortis_plan::{HookEvent, HookOnError};
 use mortis_store::hooks::{
     DEFAULT_HOOK_TIMEOUT_SECS, FileTimestamp, HookLoadError, HookSecurityError, StampUpdateOutcome,
-    WatchVerdict, auto_stamp_path, check_watch_freshness, discover_hooks, is_effective_root,
-    normalize_abs_path, parse_hook_manifest, refresh_auto_stamp_after_write, update_auto_stamp,
-    verify_root_safe_dir, verify_root_safe_target,
+    WatchVerdict, auto_stamp_path, check_watch_freshness, discover_hooks, normalize_abs_path,
+    parse_hook_manifest, refresh_auto_stamp_after_write, update_auto_stamp, verify_root_safe_dir,
+    verify_root_safe_target,
 };
+use mortis_store::sys::safe_fs::is_effective_root;
 
 #[allow(unsafe_code)]
 fn set_mtime_raw(path: &Path, secs: i64, nanos: i64, flags: libc::c_int) {

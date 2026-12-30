@@ -22,9 +22,10 @@ use std::path::{Path, PathBuf};
 use mortis_plan::{ConfigChange, ConfigWriterRequest, HOOK_SCHEMA_VERSION, HookEvent, HookOnError};
 use mortis_store::config::parse_logical_lines;
 use mortis_store::hooks::{
-    HookDiscovery, is_effective_root, refresh_auto_stamp_after_write, verify_root_safe_ancestry,
-    verify_root_safe_dir, verify_root_safe_target,
+    HookDiscovery, refresh_auto_stamp_after_write, verify_root_safe_ancestry, verify_root_safe_dir,
+    verify_root_safe_target,
 };
+use mortis_store::sys::safe_fs::is_effective_root;
 use mortis_store::use_eval::expand_colon_syntax;
 
 use crate::completions::{split_atom_op, split_pf};

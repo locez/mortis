@@ -23,6 +23,7 @@ use mortis_store::elf::{
     NeededEntry, approx_multilib_category, normalize_elf_path, parse_needed_elf_2_lenient,
     scan_elf_file,
 };
+use mortis_store::sys::root_path::{resolve_in_root_path, resolve_in_root_rel};
 use mortis_store::vdb::{VdbIndex, read_vdb_field};
 
 use crate::depclean::{DepcleanCtx, RevSource};
@@ -69,15 +70,13 @@ pub(crate) fn protect_elf_lib_consumers(
         return false;
     }
 
-    let vdb_root = config.eroot().join("var/db/pkg");
-    if !vdb_root.is_dir() {
-        return false;
-    }
-
     let root = if config.root.as_os_str().is_empty() {
         Path::new("/")
     } else {
         config.root.as_path()
+    };
+    let Some(vdb_root) = confined_vdb_root(root, &config.eroot()) else {
+        return false;
     };
     let defpaths = default_lib_dir_keys(config, root);
 
@@ -85,8 +84,11 @@ pub(crate) fn protect_elf_lib_consumers(
     let infos: Vec<PkgElfObjects> = (0..n)
         .map(|idx| {
             let pkg = ctx.vdb_pkg(idx);
-            let pkg_dir = vdb_root.join(&pkg.cpv.category).join(pkg.cpv.pf());
-            read_pkg_elf_objects(&pkg_dir)
+            let raw_pkg_dir = vdb_root.join(&pkg.cpv.category).join(pkg.cpv.pf());
+            match resolve_in_root_path(root, &raw_pkg_dir, true) {
+                Ok(pkg_dir) => read_pkg_elf_objects(root, &pkg_dir),
+                Err(_) => PkgElfObjects::default(),
+            }
         })
         .collect();
 
@@ -261,15 +263,13 @@ pub(crate) fn preserved_rebuild_consumers(config: &PortageConfig, vdb: &VdbIndex
     if config.sets.preserved_rebuild.is_empty() {
         return Vec::new();
     }
-    let vdb_root = config.eroot().join("var/db/pkg");
-    if !vdb_root.is_dir() {
-        return Vec::new();
-    }
-
     let root = if config.root.as_os_str().is_empty() {
         Path::new("/")
     } else {
         config.root.as_path()
+    };
+    let Some(vdb_root) = confined_vdb_root(root, &config.eroot()) else {
+        return Vec::new();
     };
 
     // 1. Scan preserved libraries on disk (they are no longer in VDB NEEDED.ELF.2).
@@ -298,8 +298,8 @@ pub(crate) fn preserved_rebuild_consumers(config: &PortageConfig, vdb: &VdbIndex
             if let Some(parent) = Path::new(&norm).parent() {
                 let soname_rel =
                     normalize_elf_path(&format!("{}/{}", parent.to_string_lossy(), ne.soname));
-                let soname_disk = resolve_in_root(root, &soname_rel);
-                if let Ok(soname_meta) = fs::metadata(&soname_disk)
+                if let Ok(soname_disk) = resolve_in_root_rel(root, &soname_rel, true)
+                    && let Ok(soname_meta) = fs::metadata(&soname_disk)
                     && (soname_meta.dev(), soname_meta.ino()) != dev_ino
                 {
                     continue;
@@ -323,11 +323,10 @@ pub(crate) fn preserved_rebuild_consumers(config: &PortageConfig, vdb: &VdbIndex
         .packages
         .iter()
         .map(|pkg| {
-            let path = vdb_root
-                .join(&pkg.cpv.category)
-                .join(pkg.cpv.pf())
-                .join("NEEDED.ELF.2");
-            fs::read_to_string(path)
+            let raw_pkg_dir = vdb_root.join(&pkg.cpv.category).join(pkg.cpv.pf());
+            resolve_in_root_path(root, &raw_pkg_dir, true)
+                .ok()
+                .and_then(|pkg_dir| read_confined_needed_elf_2(root, &pkg_dir))
                 .map(|raw| parse_needed_elf_2_lenient(&raw))
                 .unwrap_or_default()
         })
@@ -431,10 +430,8 @@ fn active_preserved_entry_paths(
 
     for raw_path in raw_paths {
         let norm = normalize_elf_path(raw_path);
-        let leaf_disk = if root == Path::new("/") {
-            PathBuf::from(&norm)
-        } else {
-            root.join(norm.trim_start_matches('/'))
+        let Ok(leaf_disk) = resolve_in_root_rel(root, &norm, false) else {
+            continue;
         };
         let Ok(lst) = fs::symlink_metadata(&leaf_disk) else {
             continue;
@@ -486,28 +483,10 @@ fn active_preserved_entry_paths(
     out
 }
 
-fn resolve_in_root(root: &Path, norm_rel: &str) -> PathBuf {
-    let mut cur = if root == Path::new("/") {
-        PathBuf::from(norm_rel)
-    } else {
-        root.join(norm_rel.trim_start_matches('/'))
-    };
-    if root != Path::new("/")
-        && let Ok(meta) = fs::symlink_metadata(&cur)
-        && meta.file_type().is_symlink()
-        && let Ok(target) = fs::read_link(&cur)
-        && target.is_absolute()
-    {
-        let norm_t = normalize_elf_path(&target.to_string_lossy());
-        cur = root.join(norm_t.trim_start_matches('/'));
-    }
-    cur
-}
-
 fn dir_key(root: &Path, rel_dir: &str) -> DirKey {
     let norm = normalize_elf_path(rel_dir);
-    let abs = resolve_in_root(root, &norm);
-    if let Ok(meta) = fs::metadata(&abs)
+    if let Ok(abs) = resolve_in_root_rel(root, &norm, true)
+        && let Ok(meta) = fs::metadata(&abs)
         && meta.is_dir()
     {
         DirKey::Inode(meta.dev(), meta.ino())
@@ -535,8 +514,10 @@ fn is_preserved_obj(
     if preserved_paths.contains(&norm) {
         return true;
     }
-    let abs = resolve_in_root(root, &norm);
-    fs::metadata(&abs).is_ok_and(|m| preserved_inodes.contains(&(m.dev(), m.ino())))
+    resolve_in_root_rel(root, &norm, true)
+        .ok()
+        .and_then(|abs| fs::metadata(&abs).ok())
+        .is_some_and(|m| preserved_inodes.contains(&(m.dev(), m.ino())))
 }
 
 fn default_lib_dir_keys(config: &PortageConfig, root: &Path) -> HashSet<DirKey> {
@@ -559,10 +540,12 @@ fn default_lib_dir_keys(config: &PortageConfig, root: &Path) -> HashSet<DirKey> 
     }
 
     let eroot = config.eroot();
-    let ld_conf = eroot.join("etc/ld.so.conf");
-    if ld_conf.is_file() {
+    let raw_ld_conf = eroot.join("etc/ld.so.conf");
+    if let Ok(ld_conf) = resolve_in_root_path(root, &raw_ld_conf, true)
+        && ld_conf.is_file()
+    {
         let mut visited = HashSet::new();
-        read_ld_so_conf(&eroot, &ld_conf, &mut visited, &mut dirs);
+        read_ld_so_conf(root, &eroot, &ld_conf, &mut visited, &mut dirs);
         dirs.push(with_ep("/usr/lib"));
         dirs.push(with_ep("/lib"));
     } else {
@@ -578,19 +561,22 @@ fn default_lib_dir_keys(config: &PortageConfig, root: &Path) -> HashSet<DirKey> 
 }
 
 fn read_ld_so_conf(
+    root: &Path,
     eroot: &Path,
     path: &Path,
     visited: &mut HashSet<PathBuf>,
     out: &mut Vec<String>,
 ) {
-    let key = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if !visited.insert(key) {
-        return;
-    }
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(canon) = resolve_in_root_path(root, path, true) else {
         return;
     };
-    let base_dir = path.parent().unwrap_or(eroot);
+    if !visited.insert(canon.clone()) {
+        return;
+    }
+    let Ok(text) = fs::read_to_string(&canon) else {
+        return;
+    };
+    let base_dir = canon.parent().unwrap_or(eroot);
     for raw in text.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -601,8 +587,8 @@ fn read_ld_so_conf(
             .filter(|r| r.starts_with(char::is_whitespace))
         {
             for pat in rest.split_whitespace() {
-                for matched in expand_simple_include(eroot, base_dir, pat) {
-                    read_ld_so_conf(eroot, &matched, visited, out);
+                for matched in expand_simple_include(root, eroot, base_dir, pat) {
+                    read_ld_so_conf(root, eroot, &matched, visited, out);
                 }
             }
         } else {
@@ -611,7 +597,12 @@ fn read_ld_so_conf(
     }
 }
 
-fn expand_simple_include(eroot: &Path, base_dir: &Path, pattern: &str) -> Vec<PathBuf> {
+fn expand_simple_include(
+    root: &Path,
+    eroot: &Path,
+    base_dir: &Path,
+    pattern: &str,
+) -> Vec<PathBuf> {
     let full = if let Some(stripped) = pattern.strip_prefix('/') {
         eroot.join(stripped)
     } else {
@@ -621,23 +612,30 @@ fn expand_simple_include(eroot: &Path, base_dir: &Path, pattern: &str) -> Vec<Pa
         return Vec::new();
     };
     if !file_pat.contains('*') && !file_pat.contains('?') {
-        return full.is_file().then_some(full).into_iter().collect();
+        return resolve_in_root_path(root, &full, true)
+            .ok()
+            .filter(|p| p.is_file())
+            .into_iter()
+            .collect();
     }
-    let Some(parent) = full.parent() else {
+    let Some(raw_parent) = full.parent() else {
         return Vec::new();
     };
-    let Ok(rd) = fs::read_dir(parent) else {
+    let Ok(parent) = resolve_in_root_path(root, raw_parent, true) else {
+        return Vec::new();
+    };
+    let Ok(rd) = fs::read_dir(&parent) else {
         return Vec::new();
     };
     let mut found: Vec<PathBuf> = rd
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.file_name()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|n| wildcard_match(file_pat, n))
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| wildcard_match(file_pat, n))
         })
+        .filter_map(|e| resolve_in_root_path(root, &e.path(), true).ok())
+        .filter(|p| p.is_file())
         .collect();
     found.sort();
     found
@@ -701,19 +699,57 @@ fn consumer_search_keys(
     keys
 }
 
-fn read_pkg_elf_objects(pkg_dir: &Path) -> PkgElfObjects {
+fn confined_vdb_root(root: &Path, eroot: &Path) -> Option<PathBuf> {
+    let vdb_root = resolve_in_root_path(root, &eroot.join("var/db/pkg"), true).ok()?;
+    fs::symlink_metadata(&vdb_root)
+        .is_ok_and(|m| m.file_type().is_dir())
+        .then_some(vdb_root)
+}
+
+fn read_confined_needed_elf_2(root: &Path, pkg_dir: &Path) -> Option<String> {
+    let path = resolve_in_root_path(root, &pkg_dir.join("NEEDED.ELF.2"), true).ok()?;
+    fs::read_to_string(path).ok()
+}
+
+fn read_confined_vdb_field(root: &Path, pkg_dir: &Path, key: &str) -> Option<String> {
+    // Reject symlinks escaping `root` on consolidated `metadata` or individual `key`.
+    let meta_path = pkg_dir.join("metadata");
+    let key_path = pkg_dir.join(key);
+    let meta_confined = resolve_in_root_path(root, &meta_path, true).ok();
+    let key_confined = resolve_in_root_path(root, &key_path, true).ok();
+    let meta_ok = meta_confined
+        .as_deref()
+        .is_some_and(|p| p == meta_path || fs::symlink_metadata(&meta_path).is_err());
+    let key_ok = key_confined
+        .as_deref()
+        .is_some_and(|p| p == key_path || fs::symlink_metadata(&key_path).is_err());
+    if meta_ok && key_ok {
+        return read_vdb_field(pkg_dir, key);
+    }
+    // If an entry is an in-root symlink (confined under `root`), read the
+    // confined key file directly without letting `read_vdb_field` follow any
+    // host-escaping symlink.
+    key_confined.and_then(|p| {
+        let s = fs::read_to_string(p).ok()?;
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
+fn read_pkg_elf_objects(root: &Path, pkg_dir: &Path) -> PkgElfObjects {
     let mut info = PkgElfObjects::default();
-    if let Ok(raw) = fs::read_to_string(pkg_dir.join("NEEDED.ELF.2")) {
+    if let Some(raw) = read_confined_needed_elf_2(root, pkg_dir) {
         info.needed_entries = parse_needed_elf_2_lenient(&raw);
         return info;
     }
-    // Lazily read `PROVIDES`/`REQUIRES` via `read_vdb_field` (honoring both
+    // Lazily read `PROVIDES`/`REQUIRES` via `read_confined_vdb_field` (honoring both
     // Portage 3.0.83 `#format=1` consolidated `metadata` and legacy individual
-    // files) only on the rare fallback when `NEEDED.ELF.2` is absent.
-    if let Some(raw) = read_vdb_field(pkg_dir, "PROVIDES") {
+    // files without escaping `ROOT`) only on the rare fallback when `NEEDED.ELF.2`
+    // is absent.
+    if let Some(raw) = read_confined_vdb_field(root, pkg_dir, "PROVIDES") {
         parse_soname_map(&raw, &mut info.fallback_provides);
     }
-    if let Some(raw) = read_vdb_field(pkg_dir, "REQUIRES") {
+    if let Some(raw) = read_confined_vdb_field(root, pkg_dir, "REQUIRES") {
         parse_soname_map(&raw, &mut info.fallback_needs);
     }
     info
@@ -766,3 +802,7 @@ fn parse_soname_map(raw: &str, out: &mut BTreeSet<(String, String)>) {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "depclean_libs_tests.rs"]
+mod tests;

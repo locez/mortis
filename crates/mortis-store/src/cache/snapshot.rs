@@ -20,7 +20,8 @@ use mortis_pms::Cpn;
 
 use crate::StoreError;
 use crate::config::RepoConfig;
-use crate::hooks::{is_effective_root, normalize_abs_path, verify_root_safe_dir};
+use crate::hooks::{normalize_abs_path, verify_root_safe_dir};
+use crate::sys::safe_fs::is_effective_root;
 
 use super::RepoPkg;
 use super::snapshot_bin::{

@@ -16,8 +16,8 @@ use mortis_store::config::{
     BinrepoConfig, LoadOptions, PortageConfig, ProfileNode, RepoConfig, RepoProfileRules,
 };
 use mortis_store::digest::HashAlgo;
-use mortis_store::hooks::is_effective_root;
 use mortis_store::packages::{edb_binhost_packages_path, load_binpkgs};
+use mortis_store::sys::safe_fs::is_effective_root;
 use mortis_store::use_eval::{PkgMeta, UseEvaluator};
 
 fn make_pkg<'a>(

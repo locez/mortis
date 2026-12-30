@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use mortis_pms::Cpv;
 
 use crate::config::join_under;
+use crate::sys::root_path::{resolve_in_root_rel, strip_root_rel};
 use crate::{StoreError, read_file_capped};
 
 /// Upper bound for individual VDB `CONTENTS` files read into memory (64 MiB).
@@ -54,14 +55,15 @@ impl OwnerAliases {
 
         for (i, segs) in MERGED_USR_DIRS.iter().enumerate() {
             equiv[i] = 1 << i;
-            let mut p = root.to_path_buf();
-            for seg in *segs {
-                p.push(seg);
-            }
-            if let Ok(lst) = fs::symlink_metadata(&p) {
+            let rel = format!("/{}", segs.join("/"));
+            if let Ok(leaf) = resolve_in_root_rel(root, &rel, false)
+                && let Ok(lst) = fs::symlink_metadata(&leaf)
+            {
                 real_dir[i] = !lst.file_type().is_symlink() && lst.is_dir();
             }
-            if let Ok(st) = fs::metadata(&p) {
+            if let Ok(resolved) = resolve_in_root_rel(root, &rel, true)
+                && let Ok(st) = fs::metadata(&resolved)
+            {
                 ids[i] = Some((st.dev(), st.ino()));
             }
         }
@@ -309,11 +311,10 @@ pub fn read_vdb_contents(root: &Path, cpv: &Cpv) -> Result<Vec<ContentsEntry>, S
 ///
 /// Matching rules per query `q`:
 /// - Path query (`q` contains `/`): normalizes `.`, `..`, duplicate/trailing
-///   `/`, strips a non-`/` `root` prefix, resolves symlinks on disk (via
-///   [`fs::canonicalize`] on `/` or root-confined resolution under a custom
-///   `root`), and expands merged-usr equivalents (`/bin` <-> `/usr/bin`,
-///   `/sbin` <-> `/usr/sbin`, `/lib` <-> `/usr/lib`, `/lib64` <-> `/usr/lib64`,
-///   `/lib32` <-> `/usr/lib32`).
+///   `/`, strips a non-`/` `root` prefix, resolves symlinks via root-confined
+///   traversal ([`crate::sys::root_path::resolve_in_root_rel`]), and expands
+///   merged-usr equivalents (`/bin` <-> `/usr/bin`, `/sbin` <-> `/usr/sbin`,
+///   `/lib` <-> `/usr/lib`, `/lib64` <-> `/usr/lib64`, `/lib32` <-> `/usr/lib32`).
 /// - Bare filename (`q` has no `/`): matches exact path basename across all
 ///   `CONTENTS` entries.
 ///
@@ -635,8 +636,8 @@ fn expand_path_query(
     let is_host_root = root == Path::new("/");
 
     let add_image_path = |seeds: &mut HashSet<String>, path: String| {
-        if let Some(resolved) = resolve_in_root(root, &path) {
-            seeds.insert(resolved);
+        if let Ok(resolved) = resolve_in_root_rel(root, &path, true) {
+            seeds.insert(strip_root_rel(root, &resolved));
         }
         seeds.insert(path);
     };
@@ -737,84 +738,6 @@ fn expand_path_query(
         aliases.expand_path_aliases(&seed, &alias_eprefix, &mut expanded);
     }
     expanded
-}
-
-/// Resolves symlinks for `norm_image_path` under `root`.
-///
-/// For `/`, delegates directly to [`fs::canonicalize`]. For a non-`/` `root`,
-/// traverses components under `root` so both relative symlinks (`../usr/bin/foo`)
-/// and absolute symlinks (`/usr/bin/foo`) stay confined inside `root`.
-fn resolve_in_root(root: &Path, norm_image_path: &str) -> Option<String> {
-    if root == Path::new("/") {
-        let canon = fs::canonicalize(norm_image_path).ok()?;
-        return Some(normalize_abs_path(&canon));
-    }
-
-    let mut pending: Vec<String> = norm_image_path
-        .split('/')
-        .filter(|s| !s.is_empty())
-        .rev()
-        .map(str::to_owned)
-        .collect();
-    let mut resolved: Vec<String> = Vec::new();
-    let mut hops = 0usize;
-    let mut saw_symlink = false;
-
-    while let Some(comp) = pending.pop() {
-        match comp.as_str() {
-            "" | "." => continue,
-            ".." => {
-                resolved.pop();
-                continue;
-            }
-            _ => {}
-        }
-        resolved.push(comp);
-
-        let mut disk = root.to_path_buf();
-        for seg in &resolved {
-            disk.push(seg);
-        }
-
-        match fs::symlink_metadata(&disk) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                hops += 1;
-                if hops > 40 {
-                    return None;
-                }
-                saw_symlink = true;
-                let target = fs::read_link(&disk).ok()?;
-                let target_str = target.to_string_lossy();
-                if target_str.starts_with('/') {
-                    resolved.clear();
-                } else {
-                    resolved.pop();
-                }
-                for seg in target_str.split('/').filter(|s| !s.is_empty()).rev() {
-                    pending.push(seg.to_owned());
-                }
-            }
-            Ok(_) => {}
-            Err(_) => {
-                if !saw_symlink {
-                    return None;
-                }
-                // Preserve remaining unresolved suffix after a dangling symlink.
-                while let Some(tail) = pending.pop() {
-                    match tail.as_str() {
-                        "" | "." => continue,
-                        ".." => {
-                            resolved.pop();
-                        }
-                        _ => resolved.push(tail),
-                    }
-                }
-                break;
-            }
-        }
-    }
-
-    Some(format!("/{}", resolved.join("/")))
 }
 
 fn normalized_root_prefixes(root: &Path) -> Vec<String> {

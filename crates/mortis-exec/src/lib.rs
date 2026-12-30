@@ -26,6 +26,7 @@
 
 pub mod admission;
 mod build_elogs;
+mod build_fs;
 pub mod build_log;
 pub mod emerge_log;
 pub mod jobserver;
@@ -36,7 +37,6 @@ mod plan_dag;
 pub mod portage_merge;
 pub mod portage_runner;
 mod runner_env;
-mod safe_fs;
 pub mod scheduler;
 pub mod seam;
 

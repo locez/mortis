@@ -19,7 +19,7 @@ use mortis_pms::Cpv;
 use super::VerifierProvider;
 use crate::StoreError;
 use crate::gpkg::verify_gpkg;
-use crate::hooks::kill_process_group;
+use crate::sys::pgrp::ProcessGroupGuard;
 
 /// Maximum XPAK trailer segment read into memory (16 MiB).
 const MAX_XPAK_BYTES: u64 = 16 * 1024 * 1024;
@@ -579,7 +579,7 @@ fn decompress_gpkg_metadata(ext: &str, compressed: &[u8]) -> Result<Vec<u8>, Str
         .process_group(0)
         .spawn()
         .map_err(|e| format!("failed to spawn {bin} for gpkg metadata: {e}"))?;
-    let pgid = child.id();
+    let mut pgrp_guard = ProcessGroupGuard::new(child.id());
     let mut stdin = child
         .stdin
         .take()
@@ -604,19 +604,32 @@ fn decompress_gpkg_metadata(ext: &str, compressed: &[u8]) -> Result<Vec<u8>, Str
     match read_res {
         Ok(out) if (out.len() as u64) <= MAX_GPKG_META_UNCOMPRESSED_BYTES => {
             let status = child.wait().map_err(|e| e.to_string())?;
+            if let Some(guard) = pgrp_guard.as_mut() {
+                guard.disarm();
+            }
             if !status.success() {
                 return Err(format!("{bin} exited with {status}"));
             }
             Ok(out)
         }
         Ok(_) => {
-            let _ = kill_process_group(pgid, true);
+            if let Some(guard) = pgrp_guard.as_ref() {
+                guard.kill_now();
+            }
             let _ = child.wait();
+            if let Some(guard) = pgrp_guard.as_mut() {
+                guard.disarm();
+            }
             Err("decompressed gpkg metadata exceeds size limit".to_owned())
         }
         Err(e) => {
-            let _ = kill_process_group(pgid, true);
+            if let Some(guard) = pgrp_guard.as_ref() {
+                guard.kill_now();
+            }
             let _ = child.wait();
+            if let Some(guard) = pgrp_guard.as_mut() {
+                guard.disarm();
+            }
             Err(format!("{bin} read failed: {e}"))
         }
     }

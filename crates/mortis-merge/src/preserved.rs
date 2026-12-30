@@ -8,6 +8,10 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use mortis_pms::Cpv;
+use mortis_store::sys::root_path::{
+    ParentKey, normalize_lexical, normalize_rel_path, parent_key_confined, resolve_in_root_rel,
+    strip_root_rel,
+};
 
 use crate::collision::CollisionItem;
 use crate::elf::{
@@ -16,10 +20,6 @@ use crate::elf::{
 };
 use crate::fs_ops::{UnmergeReport, eprefix_for, is_eprefix_or_ancestor};
 use crate::preflight::InstalledInstance;
-use crate::root_path::{
-    ParentKey, normalize_lexical, normalize_rel_path, parent_key_confined, resolve_in_root_rel,
-    strip_root_rel,
-};
 use crate::transaction::acquire_vdb_lock;
 use crate::unmerge_ops::ForeignVdbOwners;
 use crate::vdb_write::{
@@ -561,7 +561,7 @@ pub(crate) fn read_vdb_contents(vdb_dir: &Path) -> Result<Vec<ContentsEntry>, Me
 }
 
 pub(crate) fn remove_dir_all_writable(dir: &Path) -> Result<(), MergeError> {
-    crate::safe_fs::remove_dir_all_writable_nofollow(dir)
+    mortis_store::sys::safe_fs::remove_path_nofollow(dir).map_err(|e| io_err(dir, e))
 }
 
 fn io_err(path: &Path, source: std::io::Error) -> MergeError {

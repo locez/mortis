@@ -7,9 +7,9 @@ use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::Path;
 
-use mortis_merge::resolve_in_root_path;
 use mortis_plan::{DepcleanEntry, DepcleanPlan, ProtectedTarget};
 use mortis_store::lock::LockGuard;
+use mortis_store::sys::root_path::resolve_in_root_path;
 use serde_json::json;
 
 use crate::args::Verbosity;

@@ -131,7 +131,7 @@ mod tests {
     };
     use crate::config::RepoConfig;
     use crate::digest::HashAlgo;
-    use crate::hooks::is_effective_root;
+    use crate::sys::safe_fs::is_effective_root;
 
     struct TempDir(PathBuf);
 

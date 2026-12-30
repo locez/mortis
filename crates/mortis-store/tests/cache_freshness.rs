@@ -20,7 +20,7 @@ use mortis_store::cache::{
 };
 use mortis_store::config::{PortageConfig, RepoConfig};
 use mortis_store::digest::{HashAlgo, md5_digest};
-use mortis_store::hooks::is_effective_root;
+use mortis_store::sys::safe_fs::is_effective_root;
 
 fn set_mtime_secs(path: &Path, secs: u64) {
     let ts = UNIX_EPOCH + Duration::from_secs(secs);

@@ -588,7 +588,7 @@ fn snapshot_matches_no_repo_cache_for_search_and_show() {
     );
     assert_eq!(warm.status.code(), Some(0));
 
-    if !mortis_store::hooks::is_effective_root() {
+    if !mortis_store::sys::safe_fs::is_effective_root() {
         let cache_dir = tmp.0.join("var/cache/mortis");
         let mut snaps: Vec<PathBuf> = fs::read_dir(&cache_dir)
             .expect("snapshot cache dir should exist")

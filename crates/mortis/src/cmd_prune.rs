@@ -5,13 +5,13 @@
 use std::fs;
 use std::time::Instant;
 
-use mortis_merge::resolve_in_root_path;
 use mortis_plan::ExecOptions;
 use mortis_solver::{Engine as SolverEngine, SolverData};
 use mortis_store::cache::RepoIndex;
 use mortis_store::config::PortageConfig;
-use mortis_store::hooks::is_effective_root;
 use mortis_store::packages::BinpkgIndex;
+use mortis_store::sys::root_path::resolve_in_root_path;
+use mortis_store::sys::safe_fs::is_effective_root;
 use mortis_store::vdb::load_vdb;
 
 use crate::args::{CommandKind, DeselectArgs, Output, PruneArgs};

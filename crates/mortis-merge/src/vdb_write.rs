@@ -13,12 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_store::lock::LockGuard;
+use mortis_store::sys::safe_fs::{random_u64, read_regular_file_capped};
 use mortis_store::vdb::{VDB_CONSOLIDATED_FIELDS, read_vdb_consolidated_seed, read_vdb_field};
 
 use crate::MergeError;
 use crate::preserved::remove_dir_all_writable;
 use crate::root_path::resolve_state_path_in_root;
-use crate::safe_fs::read_regular_file_capped;
 
 const MAX_COUNTER_BYTES: u64 = 64 * 1024;
 
@@ -474,7 +474,7 @@ pub(crate) fn commit_vdb_dir_with_notices(
                 .and_then(|s| s.to_str())
                 .unwrap_or("pkg");
             let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            let rand = crate::sys_unix::random_u64();
+            let rand = random_u64();
             let backup = parent.join(format!(
                 ".mortis-old-{name}-{}-{seq}-{rand:016x}",
                 std::process::id()
@@ -576,7 +576,7 @@ pub(crate) fn write_atomic_file(path: &Path, bytes: &[u8], mode: u32) -> Result<
     })?;
     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let rand = crate::sys_unix::random_u64();
+    let rand = random_u64();
     let tmp = parent.join(format!(
         ".{name}.mortis.{}.{seq}.{rand:016x}",
         std::process::id()

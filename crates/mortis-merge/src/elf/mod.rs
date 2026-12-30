@@ -12,10 +12,11 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use crate::MergeError;
-use crate::root_path::{
+use mortis_store::sys::root_path::{
     ParentKey, normalize_rel_path, parent_key_confined, parent_key_in_root, resolve_in_root_rel,
 };
+
+use crate::MergeError;
 use crate::vdb_write::ContentsEntry;
 
 pub use mortis_store::elf::{NeededEntry, parse_needed_elf_2_lenient};

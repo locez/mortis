@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use mortis_plan::RepoSyncStatus;
+use mortis_store::sys::safe_fs::current_euid;
 
 use super::emerge_log::SyncEmergeLogger;
 use super::engine::{SyncRunOutcome, execute_sync, resolve_fallback_eprefix};
@@ -27,8 +28,7 @@ use super::git_verify::{
 use super::postsync::discover_executable_scripts_with;
 use super::proc::{
     ActiveProcessRegistry, SyncCtx, SyncUserSpec, ToolEnv, apply_portage_root_env,
-    apply_sync_user_drop, apply_tool_env, collect_make_conf_proxy_envs, current_effective_uid,
-    select_temp_base_for_user,
+    apply_sync_user_drop, apply_tool_env, collect_make_conf_proxy_envs, select_temp_base_for_user,
 };
 use super::rsync::{build_rsync_args, relocate_excluded_entries};
 use super::tests::{SyncFixture, run_git_ok, sample_repo};
@@ -678,7 +678,7 @@ fn e1_02_03_04_05_06_07_12_sync_tool_and_privdrop_env_hardening() {
     fs::set_permissions(&nested_open, Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(&priv_parent, Permissions::from_mode(0o700)).unwrap();
     let other_user = SyncUserSpec {
-        uid: current_effective_uid().saturating_add(1),
+        uid: current_euid().saturating_add(1),
         gid: 65534,
         username: Some("nobody".to_owned()),
         home: None,

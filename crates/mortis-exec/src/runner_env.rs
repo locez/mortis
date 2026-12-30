@@ -14,6 +14,11 @@ use std::time::Duration;
 use mortis_plan::ElogEntry;
 use mortis_pms::{Cpv, IuseEntry, Keyword, Slot, parse_iuse};
 use mortis_store::config::PortageConfig;
+use mortis_store::sys::pgrp::ProcessGroupGuard;
+use mortis_store::sys::safe_fs::{
+    ensure_real_dir_chain, read_regular_to_string_nofollow, remove_path_nofollow,
+    verify_existing_real_dir_chain, verify_real_dir,
+};
 use mortis_store::use_eval::{PkgMeta, UseEvaluator, eval_token_expr};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -22,10 +27,6 @@ use crate::build_elogs::{
     collect_build_dir_elogs, has_non_echo_elog_modules, has_non_empty_build_dir_elogs,
 };
 use crate::portage_merge::{PortageMergeConfig, PortageMergeProvider};
-use crate::safe_fs::{
-    ensure_real_dir_chain, read_regular_to_string_nofollow, remove_path_nofollow,
-    verify_existing_real_dir_chain, verify_real_dir,
-};
 use crate::seam::BuildTask;
 
 /// Upper bound when reading small `build-info/` control files (`S-06`).
@@ -519,42 +520,6 @@ pub(crate) async fn dispatch_build_dir_elogs(
         && let Ok(mut buf) = elogs_buf.lock()
     {
         buf.push(entry);
-    }
-}
-
-/// RAII guard terminating an entire child process group (`-pgid`) if a build
-/// future is dropped before `child.wait()` finishes (fatal failure,
-/// `--keep-going` dependent cancellation, or `SIGINT`/`SIGTERM`), preventing
-/// orphan `sandbox`/`cargo`/`ninja` descendants from outliving `mortis`.
-pub(crate) struct ProcessGroupGuard {
-    pgid: libc::pid_t,
-    pub(crate) armed: bool,
-}
-
-impl ProcessGroupGuard {
-    pub(crate) fn new(pid: u32) -> Option<Self> {
-        let pgid = libc::pid_t::try_from(pid).ok()?;
-        (pgid > 1).then_some(Self { pgid, armed: true })
-    }
-
-    pub(crate) fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for ProcessGroupGuard {
-    #[allow(unsafe_code)]
-    fn drop(&mut self) {
-        if !self.armed || self.pgid <= 1 {
-            return;
-        }
-        // SAFETY: `self.pgid > 1`, so `-self.pgid <= -2` (never 0 or -1) and
-        // targets strictly the child process group created via `.process_group(0)`
-        // before the direct child is reaped (disarmed immediately after
-        // `child.wait().await` returns).
-        unsafe {
-            libc::kill(-self.pgid, libc::SIGKILL);
-        }
     }
 }
 

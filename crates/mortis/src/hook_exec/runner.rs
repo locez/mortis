@@ -9,7 +9,6 @@
 
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
@@ -23,9 +22,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mortis_plan::{HOOK_SCHEMA_VERSION, HookEvent, HookOnError, HookResponse};
-use mortis_store::hooks::{
-    HookManifest, is_effective_root, kill_process_group, verify_root_safe_target,
-};
+use mortis_store::hooks::{HookManifest, verify_root_safe_target};
+use mortis_store::sys::env_scrub::{ScrubProfile, scrub_command_env_with_root};
+use mortis_store::sys::pgrp::kill_process_group;
+use mortis_store::sys::safe_fs::is_effective_root;
 
 use crate::output::Style;
 use crate::startup::{TermSignals, register_term_channel};
@@ -250,80 +250,12 @@ pub(crate) fn verify_hook_executable(
     Ok(resolved)
 }
 
-/// Shell execution-hijack env vars scrubbed unconditionally before spawning
-/// any lifecycle hook (E3-03).
-const HOOK_SHELL_SCRUB_VARS: &[&str] =
-    &["BASH_ENV", "ENV", "IFS", "CDPATH", "SHELLOPTS", "BASHOPTS"];
-
-/// Linker, glibc, and language-runtime injection env vars additionally scrubbed
-/// when spawning verified hooks under `euid == 0` (preserving `docs/HOOKS.md`
-/// §2.5 root-safety boundary). All `LD_*` env keys are also scrubbed by prefix.
-const HOOK_ROOT_SCRUB_VARS: &[&str] = &[
-    "LD_PRELOAD",
-    "LD_AUDIT",
-    "LD_LIBRARY_PATH",
-    "PYTHONPATH",
-    "PYTHONHOME",
-    "PYTHONSTARTUP",
-    "PYTHONUSERBASE",
-    "PYTHONINSPECT",
-    "PYTHONBREAKPOINT",
-    "EPYTHON",
-    "PERL5OPT",
-    "PERL5LIB",
-    "PERLLIB",
-    "PERL5DB",
-    "RUBYOPT",
-    "RUBYLIB",
-    "NODE_OPTIONS",
-    "GCONV_PATH",
-    "LOCPATH",
-    "NLSPATH",
-    "MALLOC_TRACE",
-];
-
-fn should_scrub_prefix_env(key: &std::ffi::OsStr, effective_root: bool) -> bool {
-    let bytes = key.as_bytes();
-    bytes.starts_with(b"BASH_FUNC_") || (effective_root && bytes.starts_with(b"LD_"))
-}
-
-/// Canonical subprocess environment scrubber shared by lifecycle hooks, sync
-/// tools/hooks, and Portage probe invocations (`AGENTS.md` §2):
-/// - Unconditionally removes shell startup/parsing hijack vars and all
-///   `BASH_FUNC_*` exported shell functions (both ambient and staged on `cmd`).
-/// - When `effective_root` is true, removes all `LD_*` dynamic-linker keys plus
-///   glibc and interpreter preload/injection vars (`PYTHONPATH`, `EPYTHON`,
-///   `PERL5*`, `RUBY*`, `NODE_OPTIONS`, `GCONV_PATH`, etc.).
-pub(crate) fn scrub_subprocess_env(cmd: &mut Command, effective_root: bool) {
-    for var in HOOK_SHELL_SCRUB_VARS {
-        cmd.env_remove(var);
-    }
-    for (k, _) in std::env::vars_os() {
-        if should_scrub_prefix_env(&k, effective_root) {
-            cmd.env_remove(&k);
-        }
-    }
-    let staged_scrub: Vec<std::ffi::OsString> = cmd
-        .get_envs()
-        .filter(|&(k, v)| v.is_some() && should_scrub_prefix_env(k, effective_root))
-        .map(|(k, _)| k.to_os_string())
-        .collect();
-    for k in staged_scrub {
-        cmd.env_remove(&k);
-    }
-    if effective_root {
-        for var in HOOK_ROOT_SCRUB_VARS {
-            cmd.env_remove(var);
-        }
-    }
-}
-
 /// Applies E3-03 environment hygiene to a lifecycle hook command via
-/// [`scrub_subprocess_env`] and aligns `ROOT` and `PORTAGE_CONFIGROOT` with
-/// the resolved `HookContext` roots so CLI `--root`/`--config-root` overrides
-/// never conflict with inherited shell values.
+/// [`scrub_command_env_with_root`] (`ScrubProfile::LifecycleHook`) and aligns
+/// `ROOT` and `PORTAGE_CONFIGROOT` with the resolved `HookContext` roots so CLI
+/// `--root`/`--config-root` overrides never conflict with inherited shell values.
 pub(crate) fn sanitize_hook_cmd_env(cmd: &mut Command, ctx: &HookContext, effective_root: bool) {
-    scrub_subprocess_env(cmd, effective_root);
+    scrub_command_env_with_root(cmd, ScrubProfile::LifecycleHook, effective_root);
     cmd.env("ROOT", ctx.root_str())
         .env("PORTAGE_CONFIGROOT", ctx.config_root_str());
 }

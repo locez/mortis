@@ -357,9 +357,9 @@ fn pythonsafepath_never_leaks_and_sibling_imports_work_while_hijacks_stay_blocke
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
 
-    use mortis_exec::portage_merge::scrub_portage_subprocess_env;
     use mortis_exec::{BuildEnv, BuildRunner, BuildTask, PortageBuildRunner, PortageRunnerConfig};
     use mortis_store::config::PortageConfig;
+    use mortis_store::sys::env_scrub::{ScrubProfile, scrub_command_env};
 
     if !has_python_portage() {
         return;
@@ -407,7 +407,7 @@ fn pythonsafepath_never_leaks_and_sibling_imports_work_while_hijacks_stay_blocke
         String::from_utf8_lossy(&broken.stderr),
     );
 
-    // 2. scrub_portage_subprocess_env scrubs ambient/staged PYTHONSAFEPATH=1 so
+    // 2. scrub_command_env(PortageSubprocess) scrubs ambient/staged PYTHONSAFEPATH=1 so
     //    sibling imports succeed, while still blocking PYTHONPATH and $HOME/.local
     //    user-site `.pth` hijacking via PYTHONNOUSERSITE=1!
     let poison_dir = env.dir.join("poison");
@@ -455,12 +455,12 @@ fn pythonsafepath_never_leaks_and_sibling_imports_work_while_hijacks_stay_blocke
         .env("HOME", &fake_home)
         .env("PYTHONPATH", &poison_dir)
         .env("PYTHONSAFEPATH", "1");
-    scrub_portage_subprocess_env(&mut scrubbed_py);
+    scrub_command_env(&mut scrubbed_py, ScrubProfile::PortageSubprocess);
     let scrubbed_out = scrubbed_py.output().unwrap();
     assert!(
         scrubbed_out.status.success()
             && String::from_utf8_lossy(&scrubbed_out.stdout).trim() == "GLIBC_EXTRACT_OK",
-        "scrub_portage_subprocess_env broke sibling import or allowed hijack:\nstdout={}\nstderr={}",
+        "scrub_command_env(PortageSubprocess) broke sibling import or allowed hijack:\nstdout={}\nstderr={}",
         String::from_utf8_lossy(&scrubbed_out.stdout),
         String::from_utf8_lossy(&scrubbed_out.stderr),
     );
@@ -585,7 +585,7 @@ fn pythonsafepath_never_leaks_and_sibling_imports_work_while_hijacks_stay_blocke
 
     // Wrap live /usr/bin/ebuild to scrub outer cargo/ebuild test vars and inject
     // poisoned HOME user-site `.pth` (confirming PYTHONNOUSERSITE=1 from
-    // scrub_portage_subprocess_env blocks it before /usr/bin/ebuild imports site!)
+    // scrub_command_env(PortageSubprocess) blocks it before /usr/bin/ebuild imports site!)
     // without touching PYTHONSAFEPATH or PYTHONDONTWRITEBYTECODE from mortis.
     let ebuild_wrapper = build_env.dir.join("wrap-ebuild.sh");
     fs::write(

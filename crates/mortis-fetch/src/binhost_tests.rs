@@ -254,7 +254,7 @@ fn par3_confines_cache_path_inside_root_and_rejects_symlink_leaf() {
     // Guest symlink `<ROOT>/var -> /etc` must resolve INSIDE `<ROOT>/etc`, NEVER host `/etc`.
     symlink("/etc", guest_root.join("var")).unwrap();
     let raw = edb_binhost_packages_path(&guest_root, "https://bin.example/amd64");
-    let confined = resolve_confined_in_root(&guest_root, &raw).unwrap();
+    let confined = resolve_in_root_non_symlink(&guest_root, &raw).unwrap();
     assert!(
         confined.starts_with(&guest_root),
         "escaped guest root: {}",
@@ -268,7 +268,7 @@ fn par3_confines_cache_path_inside_root_and_rejects_symlink_leaf() {
     // Symlink leaf at `Packages` MUST be rejected.
     fs::create_dir_all(confined.parent().unwrap()).unwrap();
     symlink(host_outside.join("pwn"), &confined).unwrap();
-    let err = resolve_confined_in_root(&guest_root, &raw).unwrap_err();
+    let err = resolve_in_root_non_symlink(&guest_root, &raw).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::PermissionDenied);
 
     let _ = fs::remove_dir_all(&dir);

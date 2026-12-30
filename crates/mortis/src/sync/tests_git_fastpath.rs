@@ -697,7 +697,7 @@ fn verbose_postsync_notes_omit_warning_prefix_and_json_stays_pure() {
 
 #[test]
 fn sync_warms_md5_cache_snapshot_on_update_and_skips_up_to_date() {
-    if mortis_store::hooks::is_effective_root() {
+    if mortis_store::sys::safe_fs::is_effective_root() {
         return;
     }
 

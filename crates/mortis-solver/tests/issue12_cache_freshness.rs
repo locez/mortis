@@ -23,6 +23,7 @@ use mortis_store::cache::{
 };
 use mortis_store::config::PortageConfig;
 use mortis_store::digest::HashAlgo;
+use mortis_store::sys::safe_fs::is_effective_root;
 
 fn set_mtime_secs(path: &Path, secs: u64) {
     let ts = UNIX_EPOCH + Duration::from_secs(secs);
@@ -246,7 +247,7 @@ fn issue12_world_upgrade_hydrates_locally_edited_ebuild_and_keeps_ffmpeg_9() {
         "control: unpatched <ffmpeg-9:= must trigger downgrade, got {:?}",
         cpvs(&base_plan)
     );
-    if !mortis_store::hooks::is_effective_root() {
+    if !is_effective_root() {
         assert_eq!(fx.snapshot_files().len(), 1, "snapshot must be warmed");
     }
 
@@ -290,8 +291,7 @@ fn issue12_fresh_edb_dep_older_than_timestamp_keeps_ffmpeg_9_with_zero_hydrator_
     // Warm snapshot first so we also prove snapshot bytes remain pure `metadata/md5-cache`.
     let warmup = Engine::new(fx.solver_config()).with_host_env(false);
     let _ = warmup.load_data().unwrap();
-    let snap_before = (!mortis_store::hooks::is_effective_root())
-        .then(|| fs::read(&fx.snapshot_files()[0]).unwrap());
+    let snap_before = (!is_effective_root()).then(|| fs::read(&fx.snapshot_files()[0]).unwrap());
 
     let patched_md5 = fx.patch_opencv_ebuild();
     fx.write_fresh_edb_dep(

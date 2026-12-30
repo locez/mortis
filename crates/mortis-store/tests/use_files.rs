@@ -553,4 +553,25 @@ fn find_file_owners_respects_true_split_usr_and_missing_vdb() {
     assert_eq!(hits[2].1[0].entry.path, "/usr/local/app/sub/runner");
     assert_eq!(hits[3].1.len(), 1);
     assert_eq!(hits[3].1[0].entry.path, "/opt/loop-a");
+
+    // Cross-root merged-sbin with absolute symlink (`<root>/sbin -> /usr/bin`) stays
+    // confined inside `<root>` rather than stat'ing host `/usr/bin`.
+    let merged = TempRoot::new("owners-cross-root-merged-sbin");
+    fs::create_dir_all(merged.0.join("usr/bin")).unwrap();
+    symlink("/usr/bin", merged.0.join("bin")).unwrap();
+    symlink("/usr/bin", merged.0.join("sbin")).unwrap();
+    symlink("/usr/bin", merged.0.join("usr/sbin")).unwrap();
+    merged.write(
+        "var/db/pkg/sys-apps/merged-1.0/CONTENTS",
+        &format!("obj /usr/bin/ip {SAMPLE_MD5} 100\n"),
+    );
+    let mhits = find_file_owners(
+        &merged.0,
+        &["/sbin/ip".to_owned(), "/usr/sbin/ip".to_owned()],
+    )
+    .unwrap();
+    assert_eq!(mhits[0].1.len(), 1);
+    assert_eq!(mhits[0].1[0].cpv.to_string(), "sys-apps/merged-1.0");
+    assert_eq!(mhits[1].1.len(), 1);
+    assert_eq!(mhits[1].1[0].cpv.to_string(), "sys-apps/merged-1.0");
 }

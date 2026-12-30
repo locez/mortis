@@ -11,12 +11,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_store::StoreError;
 use mortis_store::lock::LockGuard;
+use mortis_store::sys::root_path::{
+    ParentKey, normalize_rel_path, parent_key_confined, resolve_in_root_rel,
+};
+use mortis_store::sys::safe_fs::{random_u64, read_regular_file_capped};
 use serde::Serialize;
 use serde_json::ser::PrettyFormatter;
 
 use crate::MergeError;
-use crate::root_path::{ParentKey, normalize_rel_path, parent_key_confined, resolve_in_root_rel};
-use crate::safe_fs::read_regular_file_capped;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub(super) const MAX_SYMLINK_CHAIN_HOPS: usize = 16;
@@ -213,7 +215,7 @@ impl PreservedLibRegistry {
         })?;
 
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let rand = crate::sys_unix::random_u64();
+        let rand = random_u64();
         let name = registry_path
             .file_name()
             .unwrap_or_default()

@@ -8,8 +8,9 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use hyper::Uri;
+use mortis_store::sys::safe_fs::current_euid;
 
-use crate::land::{O_NOFOLLOW, O_NONBLOCK, current_effective_uid};
+use crate::land::{O_NOFOLLOW, O_NONBLOCK};
 
 /// Maximum `.netrc` file size read into memory (1 MiB).
 const MAX_NETRC_BYTES: u64 = 1024 * 1024;
@@ -85,7 +86,7 @@ pub(crate) fn default_netrc_path() -> Option<PathBuf> {
 /// not regular files, exceed [`MAX_NETRC_BYTES`], are not owned by the current
 /// effective UID, or grant any group/other permission bits (`0600` or stricter).
 pub(crate) fn lookup_netrc(host: &str, path: Option<&Path>) -> Option<Credentials> {
-    lookup_netrc_for_uid(host, path, current_effective_uid())
+    lookup_netrc_for_uid(host, path, current_euid())
 }
 
 fn lookup_netrc_for_uid(host: &str, path: Option<&Path>, euid: u32) -> Option<Credentials> {
@@ -442,7 +443,7 @@ default login fallback password defpass
         );
 
         // 2. Foreign UID owner on a valid 0600 regular file MUST be rejected.
-        let my_uid = current_effective_uid();
+        let my_uid = current_euid();
         assert!(
             lookup_netrc_for_uid("priv.example", Some(&real), my_uid).is_some(),
             "matching euid must succeed"

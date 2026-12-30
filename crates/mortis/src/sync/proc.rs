@@ -16,13 +16,14 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use mortis_store::hooks::{is_effective_root, kill_process_group};
+use mortis_store::sys::pgrp::kill_process_group;
+use mortis_store::sys::safe_fs::is_effective_root;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command as TokioCommand;
 
 pub(crate) use super::env::{
-    SyncUserSpec, ToolEnv, collect_make_conf_proxy_envs, current_effective_uid, portage_uid,
-    resolve_effective_sync_user, resolve_repo_owner_sync_user, resolve_verify_sync_user,
+    SyncUserSpec, ToolEnv, collect_make_conf_proxy_envs, portage_uid, resolve_effective_sync_user,
+    resolve_repo_owner_sync_user, resolve_verify_sync_user,
 };
 #[cfg(test)]
 pub(crate) use super::env::{

@@ -4,82 +4,18 @@
 //! PKGDIR binpkgs in `$PKGDIR/Packages` through `bintree.inject()`.
 
 use std::ffi::{OsStr, OsString};
-use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use mortis_exec::portage_merge::scrub_portage_subprocess_env;
 use mortis_plan::{FetchManifest, PlanError, PlanSource};
-use mortis_store::hooks::is_effective_root;
+use mortis_store::config::resolve_system_python;
+use mortis_store::sys::env_scrub::{ScrubProfile, scrub_command_env_with_root};
+use mortis_store::sys::safe_fs::is_effective_root;
 use serde_json::Value;
-
-use crate::hook_exec::scrub_subprocess_env;
 
 /// The probe script (read-only Portage API client).
 const SCRIPT: &str = include_str!("probe.py");
-
-fn is_executable_file(path: &Path) -> bool {
-    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-}
-
-/// Applies canonical Portage + root subprocess environment scrubbing onto
-/// `cmd` so Python, shell, and dynamic-linker hijack variables (`LD_*`,
-/// `BASH_FUNC_*`, `BASH_ENV`, `ENV`, `IFS`, `CDPATH`, `SHELLOPTS`, `BASHOPTS`,
-/// `PYTHON*`, `EPYTHON`, etc.) cannot leak into `probe.py` or child processes
-/// spawned by Portage (`AGENTS.md` §2 / SEC-6).
-fn scrub_probe_cmd_env(cmd: &mut Command, effective_root: bool) {
-    scrub_portage_subprocess_env(cmd);
-    scrub_subprocess_env(cmd, effective_root);
-}
-
-/// Resolves the system `python3` executable for embedded Portage helpers:
-/// 1. `${EPREFIX}/usr/bin/python3` when `eprefix` is non-empty and executable.
-/// 2. `/usr/bin/python3` when executable.
-/// 3. `python3` in `path_env`, skipping empty segments and `${VIRTUAL_ENV}/bin`
-///    so an active developer virtualenv cannot shadow system Portage Python.
-/// 4. Fallback to `"python3"`.
-pub(crate) fn resolve_system_python_with(
-    eprefix: Option<&OsStr>,
-    path_env: Option<&OsStr>,
-    virtual_env: Option<&OsStr>,
-    is_exec: impl Fn(&Path) -> bool,
-) -> PathBuf {
-    if let Some(pfx) = eprefix
-        && !pfx.is_empty()
-    {
-        let pfx_trimmed = pfx.to_str().map_or(pfx, |s| OsStr::new(s.trim()));
-        if !pfx_trimmed.is_empty() && pfx_trimmed != OsStr::new("/") {
-            let candidate = Path::new(pfx_trimmed).join("usr/bin/python3");
-            if is_exec(&candidate) {
-                return candidate;
-            }
-        }
-    }
-    let usr_bin = Path::new("/usr/bin/python3");
-    if is_exec(usr_bin) {
-        return usr_bin.to_path_buf();
-    }
-    let venv_bin = virtual_env
-        .filter(|v| !v.is_empty())
-        .map(|v| Path::new(v).join("bin"));
-    if let Some(path_env) = path_env {
-        for dir in std::env::split_paths(path_env) {
-            if dir.as_os_str().is_empty() {
-                continue;
-            }
-            if venv_bin.as_deref() == Some(dir.as_path()) {
-                continue;
-            }
-            let candidate = dir.join("python3");
-            if is_exec(&candidate) {
-                return candidate;
-            }
-        }
-    }
-    PathBuf::from("python3")
-}
 
 /// Portage environment overrides shared by every probe invocation.
 #[derive(Debug, Clone, Default)]
@@ -132,12 +68,8 @@ impl PortageEnv {
 
     fn resolve_python(&self, inherit_ambient: bool) -> PathBuf {
         let eprefix = self.effective_eprefix(inherit_ambient);
-        resolve_system_python_with(
-            eprefix.as_deref(),
-            std::env::var_os("PATH").as_deref(),
-            std::env::var_os("VIRTUAL_ENV").as_deref(),
-            is_executable_file,
-        )
+        let eprefix_str = eprefix.as_deref().and_then(OsStr::to_str).unwrap_or("");
+        resolve_system_python(eprefix_str)
     }
 
     /// Builds the hardened `python3` subprocess command for `probe.py <mode> <args>`.
@@ -214,7 +146,7 @@ impl PortageEnv {
             }
         }
         cmd.envs(self.extra.iter().map(|(k, v)| (k, v)));
-        scrub_probe_cmd_env(&mut cmd, effective_root);
+        scrub_command_env_with_root(&mut cmd, ScrubProfile::PortageSubprocess, effective_root);
         cmd
     }
 

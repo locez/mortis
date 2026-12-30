@@ -1,20 +1,16 @@
-//! Security verification and syscall boundaries for lifecycle hooks
-//! (`docs/HOOKS.md` §2.5 & §4.3).
+//! Security verification for lifecycle hooks (`docs/HOOKS.md` §2.5 & §4.3).
 //!
-//! All `unsafe` blocks in this module are strictly scoped to direct Linux/POSIX
-//! syscall calls (`geteuid`, `lstat`, `stat`, `fstat`, `open(O_NOFOLLOW)`,
-//! `mkdir`, `futimens`, `kill`) with explicit `// SAFETY:` proofs.
+//! Low-level Unix syscall primitives live in [`crate::sys::safe_fs`].
 
 use std::collections::VecDeque;
-use std::ffi::{CString, OsString};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, ErrorKind};
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::ffi::OsStrExt;
+use std::os::fd::AsRawFd;
 use std::path::{Component, Path, PathBuf};
 
-use super::watch::FileTimestamp;
+use crate::sys::safe_fs::{fstat_fd, lstat_raw, mkdir_mode, open_nofollow};
 
 /// Maximum symlink indirections followed before reporting a loop (matches Linux `MAXSYMLINKS`).
 const MAX_SYMLINKS: usize = 40;
@@ -170,152 +166,6 @@ impl std::error::Error for HookSecurityError {
     }
 }
 
-/// Returns `true` when the current process effective UID is `0` (root).
-pub fn is_effective_root() -> bool {
-    current_euid() == 0
-}
-
-/// Sends `SIGTERM` (when `force == false`) or `SIGKILL` (when `force == true`)
-/// to every process in POSIX process group `pgid` (`kill(-pgid, sig)`).
-///
-/// Rejects `pgid <= 1` (since `0` targets the caller's own group and `-1`
-/// broadcasts to every process on the system) or `pgid > i32::MAX as u32` with
-/// [`ErrorKind::InvalidInput`]. Treats `ESRCH` as `Ok(())` so already-exited
-/// process groups do not fail cleanup.
-#[allow(unsafe_code)]
-pub fn kill_process_group(pgid: u32, force: bool) -> io::Result<()> {
-    if pgid <= 1 || pgid > i32::MAX as u32 {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            format!("invalid process group id: {pgid}"),
-        ));
-    }
-    let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
-    let target = -(pgid as libc::pid_t);
-    // SAFETY: `pgid` is validated to lie in `2..=i32::MAX`, so `target` is
-    // strictly `< -1` (targeting only process group `pgid`, never `0` or `-1`)
-    // and `sig` is a valid POSIX signal constant (`SIGTERM` or `SIGKILL`).
-    if unsafe { libc::kill(target, sig) } == 0 {
-        return Ok(());
-    }
-    let err = io::Error::last_os_error();
-    if err.raw_os_error() == Some(libc::ESRCH) {
-        Ok(())
-    } else {
-        Err(err)
-    }
-}
-
-#[allow(unsafe_code)]
-pub(crate) fn current_euid() -> u32 {
-    // SAFETY: `geteuid` takes no arguments, has no preconditions, and always succeeds.
-    unsafe { libc::geteuid() }
-}
-
-fn path_to_cstring(path: &Path) -> io::Result<CString> {
-    CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "path contains interior NUL byte"))
-}
-
-#[allow(unsafe_code)]
-pub(crate) fn lstat_raw(path: &Path) -> io::Result<libc::stat> {
-    let c_path = path_to_cstring(path)?;
-    // SAFETY: `libc::stat` is a plain C struct for which all-zero is valid.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `c_path` is a valid NUL-terminated path and `&mut st` is valid writable memory.
-    if unsafe { libc::lstat(c_path.as_ptr(), &mut st) } == 0 {
-        Ok(st)
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[allow(unsafe_code)]
-pub(crate) fn stat_raw(path: &Path) -> io::Result<libc::stat> {
-    let c_path = path_to_cstring(path)?;
-    // SAFETY: `libc::stat` is a plain C struct for which all-zero is valid.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `c_path` is a valid NUL-terminated path and `&mut st` is valid writable memory.
-    if unsafe { libc::stat(c_path.as_ptr(), &mut st) } == 0 {
-        Ok(st)
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[allow(unsafe_code)]
-pub(crate) fn fstat_raw(fd: RawFd) -> io::Result<libc::stat> {
-    // SAFETY: `libc::stat` is a plain C struct for which all-zero is valid.
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd` is a valid open file descriptor and `&mut st` is valid writable memory.
-    if unsafe { libc::fstat(fd, &mut st) } == 0 {
-        Ok(st)
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[allow(unsafe_code)]
-pub(crate) fn open_nofollow(
-    path: &Path,
-    flags: libc::c_int,
-    mode: libc::mode_t,
-) -> io::Result<File> {
-    let c_path = path_to_cstring(path)?;
-    let fd = loop {
-        // SAFETY: `c_path` is NUL-terminated; `O_NOFOLLOW | O_CLOEXEC` are
-        // always OR'd in so symlinks are refused and fds do not leak across exec.
-        let fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                mode,
-            )
-        };
-        if fd >= 0 {
-            break fd;
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() != ErrorKind::Interrupted {
-            return Err(err);
-        }
-    };
-    // SAFETY: `fd` is a newly created, exclusively owned open file descriptor.
-    Ok(unsafe { File::from_raw_fd(fd) })
-}
-
-#[allow(unsafe_code)]
-fn mkdir_0755(path: &Path) -> io::Result<()> {
-    let c_path = path_to_cstring(path)?;
-    // SAFETY: `c_path` is a valid NUL-terminated path and `0o755` is a valid mode.
-    if unsafe { libc::mkdir(c_path.as_ptr(), 0o755) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[allow(unsafe_code)]
-pub(crate) fn futimens_mtime(file: &File, ts: FileTimestamp) -> io::Result<()> {
-    let times = [
-        libc::timespec {
-            tv_sec: 0,
-            tv_nsec: libc::UTIME_OMIT,
-        },
-        libc::timespec {
-            tv_sec: ts.secs as _,
-            tv_nsec: ts.nanos as libc::c_long,
-        },
-    ];
-    // SAFETY: `file` holds a valid open file descriptor and `times` is an
-    // initialized 2-element `timespec` array as specified by POSIX `futimens`.
-    if unsafe { libc::futimens(file.as_raw_fd(), times.as_ptr()) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
-    }
-}
-
 fn check_owner(path: &Path, st: &libc::stat, policy: OwnerPolicy) -> Result<(), HookSecurityError> {
     if !policy.applies_to(path) {
         return Ok(());
@@ -429,7 +279,7 @@ fn walk_and_verify_chain(
             Err(e)
                 if missing_mode == MissingMode::CreateDirs && e.kind() == ErrorKind::NotFound =>
             {
-                match mkdir_0755(&next) {
+                match mkdir_mode(&next, 0o755) {
                     Ok(()) => {}
                     Err(me) if me.kind() == ErrorKind::AlreadyExists => {}
                     Err(source) => {
@@ -520,7 +370,7 @@ fn open_regular_nofollow(
             }
         }
     })?;
-    let fst = fstat_raw(file.as_raw_fd()).map_err(|source| HookSecurityError::Io {
+    let fst = fstat_fd(file.as_raw_fd()).map_err(|source| HookSecurityError::Io {
         path: path.to_path_buf(),
         source,
     })?;
@@ -585,7 +435,7 @@ pub(crate) fn verify_executable_with_policy(
 ///
 /// Unconditionally enforces `uid 0` and `mode & 0o022 == 0` on all ancestors,
 /// symlinks, and the resolved directory; callers running unprivileged should
-/// gate on [`is_effective_root()`] when relaxing root-only checks.
+/// gate on [`crate::sys::safe_fs::is_effective_root()`] when relaxing root-only checks.
 pub fn verify_root_safe_dir(path: &Path) -> Result<PathBuf, HookSecurityError> {
     verify_dir_with_policy(path, Some(OwnerPolicy::ROOT))
 }
@@ -597,7 +447,7 @@ pub fn verify_root_safe_dir(path: &Path) -> Result<PathBuf, HookSecurityError> {
 ///
 /// Unconditionally enforces `uid 0` and `mode & 0o022 == 0` on all ancestors,
 /// symlinks, and the resolved regular file; callers running unprivileged should
-/// gate on [`is_effective_root()`] when relaxing root-only checks.
+/// gate on [`crate::sys::safe_fs::is_effective_root()`] when relaxing root-only checks.
 pub fn verify_root_safe_target(path: &Path) -> Result<PathBuf, HookSecurityError> {
     let (resolved, st) = resolve_and_verify_chain(path, Some(OwnerPolicy::ROOT))?;
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
@@ -612,7 +462,7 @@ pub fn verify_root_safe_target(path: &Path) -> Result<PathBuf, HookSecurityError
 /// components have not been created yet.
 ///
 /// Unconditionally enforces root ownership and non-group/world-writable modes;
-/// callers running unprivileged should gate on [`is_effective_root()`].
+/// callers running unprivileged should gate on [`crate::sys::safe_fs::is_effective_root()`].
 pub fn verify_root_safe_ancestry(path: &Path) -> Result<(), HookSecurityError> {
     walk_and_verify_chain(path, Some(OwnerPolicy::ROOT), MissingMode::StopAtMissing).map(|_| ())
 }
@@ -689,6 +539,7 @@ pub(crate) fn open_auto_stamp_with_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::safe_fs::{current_euid, path_to_cstring};
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn subtree_policy(root: &'static Path) -> OwnerPolicy {
@@ -791,16 +642,6 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn kill_process_group_rejects_invalid_pgids() {
-        for bad in [0, 1, u32::MAX] {
-            for force in [false, true] {
-                let err = kill_process_group(bad, force).unwrap_err();
-                assert_eq!(err.kind(), ErrorKind::InvalidInput, "pgid={bad}");
-            }
-        }
     }
 
     #[test]

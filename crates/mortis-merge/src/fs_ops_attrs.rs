@@ -12,11 +12,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use md5::{Digest, Md5};
 use mortis_kernel::{EffectKey, Journal};
+use mortis_store::sys::safe_fs::{
+    fchmod_fd, is_rename_source_path_trusted, open_dir_nofollow, random_u64, read_xattrs_fd,
+};
 
-use crate::safe_fs::{fchmod_fd, is_rename_source_path_trusted, open_dir_nofollow, read_xattrs_fd};
 use crate::sys_unix::{
     copy_file_sparse, fchown_best_effort, fnmatch_bytes, lchown_best_effort, mknod_dev,
-    partition_xattrs, random_u64, read_xattrs, set_times_fd, set_times_nofollow, set_xattr_entries,
+    partition_xattrs, read_xattrs, set_times_fd, set_times_nofollow, set_xattr_entries,
     set_xattr_entries_fd, split_user_xattrs,
 };
 use crate::{MergeConfig, MergeError};
@@ -131,7 +133,9 @@ fn partition_xattrs_fd(
             }
         }
     }
-    combined.extend(read_xattrs_fd(src_file, exclude));
+    combined.extend(read_xattrs_fd(src_file, |raw| {
+        exclude.iter().any(|pat| fnmatch_bytes(pat.as_bytes(), raw))
+    }));
     split_user_xattrs(combined)
 }
 
@@ -242,7 +246,11 @@ pub(super) fn apply_attrs_inplace_fd(
     let (missing_user, missing_post) = if cfg.features.xattr
         && let Some(attrs) = extra_xattrs
     {
-        let live = read_xattrs_fd(src_file, &cfg.xattr_exclude);
+        let live = read_xattrs_fd(src_file, |raw| {
+            cfg.xattr_exclude
+                .iter()
+                .any(|pat| fnmatch_bytes(pat.as_bytes(), raw))
+        });
         split_user_xattrs(
             attrs
                 .iter()
@@ -254,13 +262,13 @@ pub(super) fn apply_attrs_inplace_fd(
     };
     if !missing_user.is_empty() {
         if (mode_now & 0o200) == 0 {
-            fchmod_fd(src_file.as_raw_fd(), mode_now | 0o200, path)?;
+            fchmod_fd(src_file.as_raw_fd(), mode_now | 0o200).map_err(|e| io_err(path, e))?;
             mode_now |= 0o200;
         }
         set_xattr_entries_fd(src_file, path, &missing_user, &cfg.xattr_exclude, notices)?;
     }
     if mode_now != target_mode {
-        fchmod_fd(src_file.as_raw_fd(), target_mode, path)?;
+        fchmod_fd(src_file.as_raw_fd(), target_mode).map_err(|e| io_err(path, e))?;
     }
     if !missing_post.is_empty() {
         set_xattr_entries_fd(src_file, path, &missing_post, &cfg.xattr_exclude, notices)?;
@@ -278,14 +286,14 @@ pub(super) fn apply_dir_attrs_nofollow(
     cfg: &MergeConfig,
     notices: &mut Vec<String>,
 ) -> Result<(), MergeError> {
-    let dir_file = File::from(open_dir_nofollow(dest)?);
+    let dir_file = File::from(open_dir_nofollow(dest).map_err(|e| io_err(dest, e))?);
     fchown_best_effort(&dir_file, dest, meta.uid(), meta.gid())?;
     let (user_xattrs, post_xattrs) =
         partition_xattrs(src, extra_xattrs, cfg.features.xattr, &cfg.xattr_exclude);
     if !user_xattrs.is_empty() {
         set_xattr_entries_fd(&dir_file, dest, &user_xattrs, &cfg.xattr_exclude, notices)?;
     }
-    fchmod_fd(dir_file.as_raw_fd(), meta.mode() & 0o7777, dest)?;
+    fchmod_fd(dir_file.as_raw_fd(), meta.mode() & 0o7777).map_err(|e| io_err(dest, e))?;
     if !post_xattrs.is_empty() {
         set_xattr_entries_fd(&dir_file, dest, &post_xattrs, &cfg.xattr_exclude, notices)?;
     }
@@ -330,14 +338,14 @@ pub(super) fn apply_ro_dir_initial_attrs(
     cfg: &MergeConfig,
     notices: &mut Vec<String>,
 ) -> Result<BTreeMap<String, Vec<u8>>, MergeError> {
-    let dir_file = File::from(open_dir_nofollow(dest)?);
+    let dir_file = File::from(open_dir_nofollow(dest).map_err(|e| io_err(dest, e))?);
     fchown_best_effort(&dir_file, dest, meta.uid(), meta.gid())?;
     let (user_xattrs, post_xattrs) =
         partition_xattrs(src, extra_xattrs, cfg.features.xattr, &cfg.xattr_exclude);
     if !user_xattrs.is_empty() {
         set_xattr_entries_fd(&dir_file, dest, &user_xattrs, &cfg.xattr_exclude, notices)?;
     }
-    fchmod_fd(dir_file.as_raw_fd(), (meta.mode() & 0o7777) | 0o200, dest)?;
+    fchmod_fd(dir_file.as_raw_fd(), (meta.mode() & 0o7777) | 0o200).map_err(|e| io_err(dest, e))?;
     Ok(post_xattrs)
 }
 
@@ -351,8 +359,8 @@ pub(super) fn finalize_ro_dir_attrs(
     cfg: &MergeConfig,
     notices: &mut Vec<String>,
 ) -> Result<(), MergeError> {
-    let dir_file = File::from(open_dir_nofollow(dest)?);
-    fchmod_fd(dir_file.as_raw_fd(), meta.mode() & 0o7777, dest)?;
+    let dir_file = File::from(open_dir_nofollow(dest).map_err(|e| io_err(dest, e))?);
+    fchmod_fd(dir_file.as_raw_fd(), meta.mode() & 0o7777).map_err(|e| io_err(dest, e))?;
     if !post_xattrs.is_empty() {
         set_xattr_entries_fd(&dir_file, dest, post_xattrs, &cfg.xattr_exclude, notices)?;
     }

@@ -4,18 +4,19 @@
 use std::collections::HashSet;
 use std::fs;
 use std::io;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use mortis_plan::HookEvent;
 
 use crate::config::parse::VCS_DIRS;
+use crate::sys::safe_fs::{futimens_mtime_raw, is_effective_root, lstat_raw, stat_raw};
 
 use super::auto_stamp_path;
 use super::manifest::HookManifest;
 use super::security::{
-    HookSecurityError, OwnerPolicy, futimens_mtime, inspect_auto_stamp_with_policy,
-    is_effective_root, lstat_raw, open_auto_stamp_with_policy, stat_raw,
+    HookSecurityError, OwnerPolicy, inspect_auto_stamp_with_policy, open_auto_stamp_with_policy,
 };
 
 /// Bounded per-hook traversal limit (`docs/HOOKS.md` §2.3 rule 5).
@@ -324,6 +325,12 @@ fn is_unprivileged_write_denied(err: &io::Error) -> bool {
     )
 }
 
+fn set_file_mtime(file: &fs::File, ts: FileTimestamp) -> io::Result<()> {
+    let nanos = u32::try_from(ts.nanos)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid mtime nanoseconds"))?;
+    futimens_mtime_raw(file.as_raw_fd(), ts.secs, nanos)
+}
+
 fn write_auto_stamp(
     stamp_path: &Path,
     ts: FileTimestamp,
@@ -338,7 +345,7 @@ fn write_auto_stamp(
         }
         Err(err) => return Err(err),
     };
-    if let Err(source) = futimens_mtime(&file, ts) {
+    if let Err(source) = set_file_mtime(&file, ts) {
         if policy.is_none() && is_unprivileged_write_denied(&source) {
             return Ok(StampUpdateOutcome::SkippedUnwritable);
         }
@@ -516,7 +523,7 @@ mod tests {
     fn auto_stamp_rejects_symlinks_non_regular_and_unsafe_ancestry_while_explicit_follows() {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
-        use super::super::security::current_euid;
+        use crate::sys::safe_fs::current_euid;
 
         let root: &'static Path = Box::leak(super::super::tmp_dir("stamp-sec").into_boxed_path());
         let watched = root.join("watched.conf");
@@ -532,7 +539,7 @@ mod tests {
             .write(true)
             .open(&future_target)
             .unwrap();
-        futimens_mtime(&f, future_ts).unwrap();
+        set_file_mtime(&f, future_ts).unwrap();
         drop(f);
 
         let auto_hook = HookManifest {
@@ -585,7 +592,7 @@ mod tests {
             .write(true)
             .open(&auto_stamp)
             .unwrap();
-        futimens_mtime(&sf, future_ts).unwrap();
+        set_file_mtime(&sf, future_ts).unwrap();
         drop(sf);
 
         let pol = OwnerPolicy {

@@ -12,13 +12,14 @@ use std::io::ErrorKind;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
 
-use crate::elf::PreservedLibRegistry;
-use crate::fs_ops::compute_md5;
-use crate::protect::{ConfigProtect, is_protected};
-use crate::root_path::{
+use mortis_store::sys::root_path::{
     join_logical_in_root, normalize_lexical, normalize_rel_path, resolve_in_root_path,
     resolve_in_root_rel, strip_root_rel,
 };
+
+use crate::elf::PreservedLibRegistry;
+use crate::fs_ops::compute_md5;
+use crate::protect::{ConfigProtect, is_protected};
 use crate::sys_unix::effective_xattrs;
 use crate::{MergeConfig, MergeError};
 use vdb::{
@@ -245,7 +246,11 @@ fn check_collisions_inner(
     }
 
     for (src_path, rel, kind) in image_items {
-        let mut dest_path = resolve_in_root_rel(&root_norm, &rel, false)?;
+        let mut dest_path =
+            resolve_in_root_rel(&root_norm, &rel, false).map_err(|source| MergeError::Io {
+                path: root_norm.join(rel.trim_start_matches('/')),
+                source,
+            })?;
         let mut eff_rel = rel.clone();
         let mut logical_rel = rel.clone();
 
@@ -514,7 +519,10 @@ fn check_internal_merged_usr_collisions(
     let mut non_dirs_by_dest: BTreeMap<PathBuf, Vec<(&Path, &str, ImageKind)>> = BTreeMap::new();
     let mut dir_dests: HashSet<PathBuf> = HashSet::new();
     for (src, rel, kind) in image_items {
-        let dest = resolve_in_root_rel(root_norm, rel, false)?;
+        let dest = resolve_in_root_rel(root_norm, rel, false).map_err(|source| MergeError::Io {
+            path: root_norm.join(rel.trim_start_matches('/')),
+            source,
+        })?;
         if *kind == ImageKind::Dir {
             dir_dests.insert(dest);
         } else {

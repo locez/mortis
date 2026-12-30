@@ -44,8 +44,8 @@ pub(crate) fn valid_category(s: &str) -> bool {
 
 /// PMS §3.1.2: `[A-Za-z0-9_][A-Za-z0-9+_-]*`, must not end in `-<version>`.
 pub(crate) fn valid_package_name(s: &str) -> bool {
-    let ends_in_version = split_pf(s).is_some_and(|(_, v)| v.parse::<Version>().is_ok());
-    valid_ident(s, true, b"+_-") && !ends_in_version
+    valid_ident(s, true, b"+_-")
+        && !split_pf(s).is_some_and(|(_, v)| crate::validate::fast_pms_version_ok(v, false))
 }
 
 /// PMS §3.1.3: `[A-Za-z0-9_][A-Za-z0-9+_.-]*`.

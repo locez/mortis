@@ -177,7 +177,8 @@ fn main() -> ExitCode {
 /// Keep the foreground terminal and return Portage's exit status directly.
 /// Resolve relative roots before changing directory for the interactive phase.
 fn exec_config(args: Vec<OsString>, paths: NativePaths) -> io::Error {
-    use mortis_exec::portage_merge::{resolve_emerge, scrub_portage_subprocess_env};
+    use mortis_exec::portage_merge::resolve_emerge;
+    use mortis_store::sys::env_scrub::{ScrubProfile, scrub_command_env};
     use std::os::unix::process::CommandExt;
 
     let bin = match resolve_emerge() {
@@ -185,7 +186,7 @@ fn exec_config(args: Vec<OsString>, paths: NativePaths) -> io::Error {
         Err(err) => return err,
     };
     let mut cmd = std::process::Command::new(bin);
-    scrub_portage_subprocess_env(&mut cmd);
+    scrub_command_env(&mut cmd, ScrubProfile::PortageSubprocess);
     cmd.arg("--config");
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
     for (key, flag, explicit) in [

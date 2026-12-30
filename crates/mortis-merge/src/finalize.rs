@@ -16,20 +16,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_store::StoreError;
 use mortis_store::lock::LockGuard;
+use mortis_store::sys::root_path::{normalize_lexical, resolve_in_root_path, resolve_in_root_rel};
+use mortis_store::sys::safe_fs::{random_u64, read_regular_file_capped};
 
 use crate::MergeError;
 use crate::elf::PreservedLibRegistry;
-use crate::root_path::{
-    normalize_lexical, resolve_in_root_path, resolve_in_root_rel, resolve_state_path_in_root,
-};
-use crate::safe_fs::read_regular_file_capped;
-use crate::sys_unix::{fsync_dir, portage_gid, random_u64};
+use crate::root_path::resolve_state_path_in_root;
+use crate::sys_unix::{fsync_dir, portage_gid};
 
 pub use info::regen_info_dirs;
 #[cfg(test)]
-use info::{
-    INSTALL_INFO_BIN, regen_info_dirs_with, resolve_install_info_bin_with, scrub_install_info_env,
-};
+use info::{INSTALL_INFO_BIN, regen_info_dirs_with, resolve_install_info_bin_with};
 
 static WORLD_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_PLIB_SUMMARY_BYTES: u64 = 32 * 1024 * 1024;
@@ -119,7 +116,9 @@ pub fn update_world_locked_in_root(
             root_norm.display()
         )));
     }
-    let var_portage = resolve_in_root_path(&root_norm, &eroot_norm.join("var/lib/portage"), true)?;
+    let raw_var_portage = eroot_norm.join("var/lib/portage");
+    let var_portage = resolve_in_root_path(&root_norm, &raw_var_portage, true)
+        .map_err(|e| io_err(&raw_var_portage, e))?;
     let mut outcome = WorldUpdateOutcome::default();
     if !record_pkgs.is_empty() || !deselect_pkgs.is_empty() {
         update_world_file_locked(
@@ -152,7 +151,8 @@ fn update_world_file_locked(
     deselect_atoms: &[&str],
     outcome: &mut WorldUpdateOutcome,
 ) -> Result<(), MergeError> {
-    let target_path = resolve_in_root_path(root_norm, world_path, true)?;
+    let target_path =
+        resolve_in_root_path(root_norm, world_path, true).map_err(|e| io_err(world_path, e))?;
     if record_atoms.is_empty() && fs::symlink_metadata(&target_path).is_err() {
         return Ok(());
     }
@@ -175,7 +175,8 @@ fn update_world_file_locked(
     };
 
     // Re-resolve under lock in case the symlink changed before lock acquisition.
-    let target_path = resolve_in_root_path(root_norm, world_path, true)?;
+    let target_path =
+        resolve_in_root_path(root_norm, world_path, true).map_err(|e| io_err(world_path, e))?;
     let (existed, existing_perms, mut atoms) = match fs::read_to_string(&target_path) {
         Ok(text) => {
             let perms = fs::symlink_metadata(&target_path)
@@ -609,7 +610,8 @@ fn write_world_atomic(
     // to `root_norm`: if `world` or `world_sets` is a symlink, atomically
     // replace its `ROOT`-confined resolved target instead of unlinking the
     // symlink or escaping onto host `/`.
-    let target_path = resolve_in_root_path(root_norm, world_path, true)?;
+    let target_path =
+        resolve_in_root_path(root_norm, world_path, true).map_err(|e| io_err(world_path, e))?;
     let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
     let name = target_path
         .file_name()

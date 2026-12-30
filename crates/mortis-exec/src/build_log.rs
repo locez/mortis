@@ -10,11 +10,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use mortis_store::sys::safe_fs::open_regular_nofollow;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
-use crate::safe_fs::open_regular_nofollow;
 use crate::seam::{ExecEvent, ExecEventSink};
 
 /// Number of trailing log lines scanned for failure headlines and daemon stderr tails.

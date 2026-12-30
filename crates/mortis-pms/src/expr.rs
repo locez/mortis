@@ -9,7 +9,7 @@ use crate::atom::parse_eapi_version;
 use crate::cpv::{valid_license_name, valid_restrict_or_property, valid_use_flag};
 use crate::{DepAtom, ParseError};
 
-const MAX_NESTING_DEPTH: usize = 256;
+pub(crate) const MAX_NESTING_DEPTH: usize = 256;
 
 /// Generic PMS dependency expression AST for `*DEPEND`, `SRC_URI`, and `LICENSE`.
 ///

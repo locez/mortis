@@ -13,8 +13,14 @@ For architecture and full compatibility details, see `docs/ARCHITECTURE.md`, `do
 
 When adding or fixing behavior, reuse or extend the canonical owner rather than writing a parallel copy:
 
-- **`ROOT`-confined path & Portage state ops (`mortis-merge`):**
-  - Path confinement: `mortis_merge::resolve_in_root_path` (`root_path.rs`). Never use host `fs::canonicalize` or host `anc.is_dir()` on paths under `ROOT != /`.
+- **OS, `ROOT`-confinement, process-group & subprocess env safety (`mortis-store::sys`, zero Portage deps):**
+  - `ROOT`-confined path resolution: `mortis_store::sys::root_path::{resolve_in_root_path, resolve_in_root_rel, resolve_in_root_non_symlink, normalize_lexical, parent_key_confined}`. Never use host `fs::canonicalize` or host `anc.is_dir()` on paths under `ROOT != /`.
+  - Race-free `O_NOFOLLOW`/fd filesystem ops: `mortis_store::sys::safe_fs` (`open_dir_nofollow`, `open_regular_nofollow`, `fstatat_nofollow`, `fchmod_regular_at_nofollow` with `SYS_FCHMODAT2` / `aarch64-musl` `libc::c_long` widening, `remove_dir_all_writable`, `remove_path_nofollow`, `current_euid`, `is_effective_root`).
+  - Process-group isolation: `mortis_store::sys::pgrp::{ProcessGroupGuard, kill_process_group}`.
+  - Subprocess env hygiene: `mortis_store::sys::env_scrub::{scrub_command_env, scrub_command_env_with_root, ScrubProfile, SyncToolKind}` (`PortageSubprocess`, `PythonHelper`, `LifecycleHook`, `SyncTool`, `HostTool`; never export `PYTHONSAFEPATH=1` or forced `PYTHONDONTWRITEBYTECODE=1`).
+- **PMS grammar & fast validation (`mortis-pms`, zero external deps):**
+  - Full AST parsers and zero-alloc linear fast validators: `mortis_pms::validate::{fast_dep_expr_ok, fast_dep_atom_ok, fast_misc_expr_ok, fast_pms_version_ok}`. Never duplicate PMS lexing/validation outside `mortis-pms`.
+- **Portage merge state ops (`mortis-merge`):**
   - `@world`, `CONFIG_PROTECT` scans, preserved-libs summaries: `mortis_merge::finalize::{update_world_locked_in_root, find_cfg_updates_in_root, read_preserved_libs_summary_in_root}`.
   - `mtimedb`: `mortis_merge::mtimedb::MtimeDb` (`replace_resume`, `update_locked`).
 - **Package visibility, USE, keywords, masks & licenses (`mortis-store`):**
@@ -23,7 +29,6 @@ When adding or fixing behavior, reuse or extend the canonical owner rather than 
   - Configure explicitly via `PortageConfig::broot: Option<PathBuf>`; load `BROOT` VDB per cross-root solve (`mortis-solver/src/provider/broot.rs`) with zero process-global VDB caches. Gate `IDEPEND`/`BDEPEND` consistently on `!cross_root` across solver, `depclean`, blockers, `nomerge`, and diagnostics.
 - **Portage subprocess bridge (`mortis-exec`):**
   - `crates/mortis-exec/src/merge_helper.py` is strictly the minimal bridge for Portage `ebuild` hooks, `--merge=portage`, `env_update`, and non-`echo` elog plugins. Never duplicate Rust-owned `@world`, `CONFIG_PROTECT`, or `preserved_libs_registry` logic back into Python.
-  - Subprocess env hygiene: reuse `scrub_portage_subprocess_env` (`portage_merge_worker.rs`) for Portage builds/helpers, `HOOK_ROOT_SCRUB_VARS` + `LD_*`/`BASH_FUNC_*` (`mortis/src/hook_exec/runner.rs`) for lifecycle hooks, and `GIT_CONFIG_HIJACK_VARS` (`mortis/src/sync/env.rs`) for sync tools.
 
 ## 3. Hard Concurrency, Crash-Safety & Security Invariants
 
