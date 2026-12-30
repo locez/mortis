@@ -23,23 +23,26 @@ OS/path/process safety primitives consolidate into `mortis_store::sys`
 `[planned]`):
 
 ```text
-Phase 0 (Side-Effectful Prep)        Phase 1 (Pure Snapshot -> Plan)            Phase 2 (Imperative Wave)
-─────────────────────────────        ───────────────────────────────            ─────────────────────────
-CLI + EMERGE_DEFAULT_OPTS            (ResolveSnapshot, SolveIntent) [planned]   FetchUnits (EffectPlan)
- -> optional `upgrade --sync`         -> Stage A: CDCL SAT + warm-Solver loop    -> Parallel ebuild builds
- -> `pre-resolve` hooks               -> Layer 4: Post-select validation            (4-gate admission + FIFO)
- -> explicit cache/binhost refresh    -> Stage B: 5-class DAG + Tarjan SCC       -> Serialized MergeTransaction
- -> outer NeedsHydration /            -> ResolveOutcome::{Ready, NeedsHydration,    Stage -> Unlocked/Locked Windows
-    fixable-Conflict autounmask loop     Conflict} [planned]                        (Hooks unlocked; LockScope<'s, RANK>
-    (<= 8 `--autounmask-write` rounds)                                               confmem->plib->vdb + 2-Phase Commit)
-                                                                                 -> MtimeDb -> finalize_wave + `post-*`
+Phase 0 (Side-Effectful Prep)          Phase 1 (Pure Snapshot -> Plan)                Phase 2 (Imperative Wave)
+─────────────────────────────          ───────────────────────────────                ─────────────────────────
+CLI + EMERGE_DEFAULT_OPTS              resolve(&ResolveSnapshot, &ResolveRequest)     FetchUnits (EffectPlan)
+ -> optional `upgrade --sync`           -> Stage A: CDCL SAT + warm-Universe loop      -> Parallel ebuild builds
+ -> `pre-resolve` hooks                 -> Layer 4: Post-select validation                (4-gate admission + FIFO)
+ -> explicit cache/binhost refresh      -> Stage B: 5-class DAG + Tarjan SCC           -> Serialized MergeTransaction
+ -> outer NeedsHydration /              -> ResolveOutcome::{Ready, NeedsHydration,        Stage -> Unlocked/Locked Windows
+    fixable-Conflict autounmask loop       Conflict} [planned]                            (Hooks unlocked; LockScope<'s, RANK>
+    (<= 8 `--autounmask-write` rounds) depclean(&ResolveSnapshot, &DepcleanRequest)        confmem->plib->vdb + 2-Phase Commit)
+                                        -> DepcleanPlan [planned]                      -> MtimeDb -> finalize_wave + `post-*`
 ```
 
 - **`ResolveSnapshot` IR & `SolveIntent` `[planned]`:** Hard read-only boundary
-  between Phase 0 and Phase 1 (`SolveIntent = Resolve(ResolveRequest) |
-  Depclean(DepcleanRequest)`) — zero hidden write-on-read cache mutations
-  (`repo-index-*.bin`, binhost HTTP refresh) during resolution, enabling
-  deterministic offline `--dump-snapshot` / `mortis replay`.
+  between Phase 0 and Phase 1 via closed pure entrypoints
+  `resolve(&ResolveSnapshot, &ResolveRequest) -> ResolveOutcome` and
+  `depclean(&ResolveSnapshot, &DepcleanRequest) -> DepcleanPlan` — zero hidden
+  write-on-read cache mutations (`repo-index-*.bin`, binhost HTTP refresh)
+  during resolution; `SolveIntent = Resolve(ResolveRequest) |
+  Depclean(DepcleanRequest)` frames `--dump-snapshot` / `mortis replay`
+  bundles for deterministic offline replay.
 - **`mortis-kernel` Cordis boundary:** `[current]` provides spatial pre-I/O
   `EffectPlan` collision checks (`mortis-solver/src/fetch_bridge.rs`,
   `mortis-fetch/src/effect.rs`, `mortis-exec/src/plan_dag.rs`), ephemeral LIFO
@@ -50,7 +53,9 @@ CLI + EMERGE_DEFAULT_OPTS            (ResolveSnapshot, SolveIntent) [planned]   
   repeatable unlocked/locked windows (`DurableTx<Ctx>` + invariant HRTB
   `'s`-branded `LockScope<'s, MAX_RANK>` with conditional
   `lock_direct_if`/`advance::<R>()` + data-owning `DirectLock<'s, T, G, R>`
-  with `commit_and_unlock`/`unchanged_unlock`) matching
+  whose `commit_and_unlock` exclusively mints an opaque ZST `DirectCommitToken`
+  required by `store_unlocked` so mid-critical-section writes cannot bypass
+  `commit_and_unlock` via `Deref`, paired with `unchanged_unlock`) matching
   `mortis-merge/src/transaction.rs` to enforce `AGENTS.md` §3 lock ordering
   (`confmem -> preserved_libs_registry -> vdb_dir`), atomic rename immediately
   before direct-lock release, and unlocked lifecycle hooks.

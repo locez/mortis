@@ -19,7 +19,7 @@ the 800–999L band; 62% of the last 100 commits were parity patches):
 | --- | --- | --- |
 | **OS/FS/env duplication** | `resolve_in_root` 3×; `safe_fs` 4× (3,163L Rust + 285L Python); env scrubbers 5×+1 | **Active cross-root symlink escape** in `mortis-solver/src/depclean_libs.rs:489` (16L single-hop leaf check); 17-file `7ad1c6b` env fix |
 | **Parallel PMS parser** | 338L zero-alloc PMS lexer/validator in `mortis-solver/src/provider/binpkg_validate.rs:387-724` | Duplicates `mortis-pms` grammar outside L0 |
-| **Solver monolith & policy drift** | `provider/` 10,487L; `PortageProvider` 28 fields, `ProviderState` 18 caches, `CandidateMeta` 20 fields (6 VDB pref fields + `binpkg_no_equiv_ebuild`); 7 outer passes + 2 full rebuild loops in `solve.rs` (974L) | **2 live VDB-trigger drifts** (`preferred_visible_subslot` vs `build_pkg_slot_candidates` at `candidates.rs:516,528`); **2 live `depclean_dynamic.rs` drifts** (EAPI < 5 `IUSE_EFFECTIVE` & missing syntax checks) |
+| **Solver monolith & policy drift** | `provider/` 10,487L; `PortageProvider` 28 fields, `ProviderState` 18 caches, `CandidateMeta` 20 fields (6 VDB pref fields + `binpkg_no_equiv_ebuild`); 7 outer passes + 2 full rebuild loops in `solve.rs` (974L) | **2 live VDB-trigger drifts** (`candidates.rs::preferred_visible_subslot` vs `build_pkg_slot_candidates`); **2 live `depclean_dynamic.rs` drifts** (EAPI < 5 `IUSE_EFFECTIVE` & missing syntax checks) |
 | **CLI & Python sprawl** | `ResolveRequest` 38 fields (incl. redundant `autounmask_license`); 8,391L across 16 CLI/opt/resume files; `merge_helper.py` 1,460L | Adding 1 Portage flag touches 6–8 files across 3 crates; 507L cold-path `--merge=portage` bloats the native hook bridge |
 | **Kernel vs. IO reality** | `EffectPlan` used in 3 narrow dedup sites; `Journal` in 3 ephemeral cleanup sites; **~95%+ persistent IO bypasses `mortis-kernel`** | Hidden writes during "reads" (`repo-index-*.bin`, binhost HTTP cache); lock-order/crash invariants enforced only by convention |
 
@@ -49,7 +49,7 @@ flowchart LR
     subgraph P1["Phase 1: Pure Core (Zero Disk/Net/Subprocess IO)"]
         snap["ResolveSnapshot (read-only IR)"]
         sat["Stage A Warm-Universe Solver + Stage B DAG"]
-        out["ResolveOutcome::{Ready, NeedsHydration, Conflict}"]
+        out["ResolveOutcome::{Ready, NeedsHydration, Conflict} | DepcleanPlan"]
         snap --> sat --> out
     end
     subgraph P2["Phase 2: Imperative Wave Execution"]
@@ -75,7 +75,8 @@ flowchart LR
    assembly, and move `Manifest` + `!distdir.join(name).is_file()` download-size estimation
    (`crates/mortis-solver/src/dag/mod.rs:877-925`) to a **lightweight post-Phase-1 enrichment step
    over selected `Ebuild`s only** (avoiding eager full-tree `Manifest` scans across ~19k packages
-   while keeping `solve(&ResolveSnapshot, &SolveIntent) -> ResolveOutcome` 100% pure).
+   while keeping Phase 1 entrypoints `resolve(&ResolveSnapshot, &ResolveRequest) -> ResolveOutcome`
+   and `depclean(&ResolveSnapshot, &DepcleanRequest) -> Result<DepcleanPlan, PlanError>` 100% pure).
 3. **Explicit outer loops:** `pre-resolve` config regeneration (`mortis/src/startup.rs`),
    Stage 1/2 overlay hydration (`mortis-solver/src/hydrate.rs`), and `--autounmask-write`
    (`mortis/src/hook_exec/autounmask.rs`) remain explicit Phase-0 drivers wrapping Phase 1 via
@@ -85,7 +86,8 @@ flowchart LR
 
 `ResolveSnapshot` lives in **L1 `mortis-store`** (which depends on L0 `mortis-pms` and
 `mortis-plan` and owns `RepoIndex`/`VdbIndex`/`BinpkgIndex`), keeping the `L0 -> L1 -> L2` DAG
-strictly acyclic; `SolveIntent` and `ResolveOutcome` live in **L2 `mortis-solver`** (typed `Cpn`,
+strictly acyclic; the two pure Phase-1 entrypoints (`resolve` and `depclean`), `ResolveOutcome`,
+and the snapshot-bundle framing enum `SolveIntent` live in **L2 `mortis-solver`** (typed `Cpn`,
 zero L0 bloat):
 
 ```rust
@@ -102,14 +104,19 @@ pub struct ResolveSnapshot {
 }
 
 // crates/mortis-solver/src/lib.rs (L2)
-pub enum SolveIntent {
-    Resolve(ResolveRequest),
-    Depclean(DepcleanRequest),
-}
+pub fn resolve(snap: &ResolveSnapshot, req: &ResolveRequest) -> ResolveOutcome;
+pub fn depclean(snap: &ResolveSnapshot, req: &DepcleanRequest) -> Result<DepcleanPlan, PlanError>;
+
 pub enum ResolveOutcome {
     Ready(Box<ResolvePlan>),
     NeedsHydration(BTreeSet<Cpn>),           // Stage 2 demand-driven overlay misses
     Conflict(Box<ConflictReport>),
+}
+
+/// Framing enum strictly for `--dump-snapshot` / `mortis replay` bundle serialization.
+pub enum SolveIntent {
+    Resolve(ResolveRequest),
+    Depclean(DepcleanRequest),
 }
 ```
 
@@ -150,7 +157,7 @@ three honest, non-overlapping primitives:
 | `EffectPlan<E>` | `effect.rs` | Static pre-IO deduplication & collision rejection | `DistfileEffect`, `FetchEffect`, `ActionEffect` |
 | `Journal` | `journal.rs` | Volatile in-memory LIFO cleanup for ephemeral artifacts | Fetch set-aside restore, FIFO jobserver pipe, `fs_ops_attrs` single staging temp file |
 | `Capabilities`/`Fiber`/`weave` | `coeffect.rs` | Deterministic CLI service-locator DI wiring | `mortis/src/wiring.rs` |
-| **`DurableTx` + `LockScope` (NEW, <200L)** | **`tx.rs`** | **HRTB `'s`-branded unlocked/locked-window typestate enforcing monotonic lock hierarchy, conditional rank advancement, unlocked hooks, and data-owning direct-lock rename-before-unlock** | `mortis-merge/src/{transaction.rs, transaction_unmerge.rs, preserved.rs, protect.rs, elf/registry.rs}` |
+| **`DurableTx` + `LockScope` (NEW, <200L)** | **`tx.rs`** | **HRTB `'s`-branded unlocked/locked-window typestate enforcing monotonic lock hierarchy, conditional rank advancement, unlocked hooks, and `DirectCommitToken`-gated direct-lock rename-before-unlock** | `mortis-merge/src/{transaction.rs, transaction_unmerge.rs, preserved.rs, protect.rs, elf/registry.rs}` |
 
 Real `mortis-merge/src/transaction.rs` interleaves **5+ separate locked windows** with unlocked
 external hooks (Step 0 `vdb` snapshot -> unlocked binpkg phases -> Step 1 `plib->vdb` preflight ->
@@ -169,9 +176,15 @@ use core::ops::{Deref, DerefMut};
 /// Invariant lifetime brand preventing any `LockScope` or lock guard from escaping `with_locked`.
 type Brand<'s> = PhantomData<fn(&'s ()) -> &'s ()>;
 
+/// Opaque zero-sized proof token constructible ONLY inside `DirectLock::commit_and_unlock`.
+/// Required by `ConfMem::store_unlocked` and `PreservedLibRegistry::store_unlocked` so callers
+/// holding `&T` via `Deref` cannot perform a mid-critical-section write outside unlock.
+pub struct DirectCommitToken(());
+
 /// Direct-locked resource owning `(data: T, guard: G)` (matching `ConfMem::load_locked` /
-/// `PreservedLibRegistry::load_locked`). `store_unlocked` is callable ONLY by consuming `self`
-/// via `commit_and_unlock`, guaranteeing atomic rename occurs immediately before unlock.
+/// `PreservedLibRegistry::load_locked`). Because `DirectLock: Deref<Target = T>`, atomic
+/// persistence requires the opaque `DirectCommitToken` minted solely by `commit_and_unlock`,
+/// guaranteeing atomic rename occurs immediately before unlock.
 #[must_use = "direct locks must exit via commit_and_unlock() or unchanged_unlock()"]
 pub struct DirectLock<'s, T, G, const R: u8> { data: T, guard: G, _brand: Brand<'s> }
 impl<'s, T, G, const R: u8> Deref for DirectLock<'s, T, G, R> {
@@ -182,8 +195,11 @@ impl<'s, T, G, const R: u8> DerefMut for DirectLock<'s, T, G, R> {
     fn deref_mut(&mut self) -> &mut T { &mut self.data }
 }
 impl<'s, T, G, const R: u8> DirectLock<'s, T, G, R> {
-    pub fn commit_and_unlock<E>(self, store_atomic: impl FnOnce(&T) -> Result<(), E>) -> Result<(), E> {
-        let res = store_atomic(&self.data);
+    pub fn commit_and_unlock<E>(
+        self,
+        store_atomic: impl FnOnce(&T, DirectCommitToken) -> Result<(), E>,
+    ) -> Result<(), E> {
+        let res = store_atomic(&self.data, DirectCommitToken(()));
         drop(self.guard); // strictly after atomic rename (AGENTS.md §3 & transaction.rs:514)
         res
     }
@@ -252,13 +268,17 @@ impl<Ctx> DurableTx<Ctx> {
 ```
 
 In `mortis-merge`, domain ranks bind via zero-cost constants (`CONFMEM = 1`, `PLIB = 2`,
-`VDB = 3`). Every `AGENTS.md` §3 rule becomes a **compile-time error**: acquiring `CONFMEM(1)`
-after `VDB(3)` fails `const { assert!(1 > 3) }`; returning a lock guard or stashing it in `Ctx`
-fails HRTB `'s` invariance; calling `tx.run_hook(...)` inside `with_locked` fails borrow checking;
-and Step 8a (`preserved.rs:265-275`) calls `scope.lock_direct_if::<PLIB, ..>(need_plib, ...)?` ->
-`scope2.lock::<VDB, ..>(...)?` -> `plib.commit_and_unlock(|reg| reg.store_unlocked(&reg_path))?`
-**before** primary VDB rename while `vdb` remains held, then drops `vdb` cleanly before Step 9
-unlocked `pkg_postinst`.
+`VDB = 3`), and direct-locked stores require the opaque proof token
+(`ConfMem::store_unlocked(&self, path, _tok: DirectCommitToken)` and
+`PreservedLibRegistry::store_unlocked(&self, path, _tok: DirectCommitToken)`) so callers holding
+`&T` through `Deref` cannot perform a mid-critical-section write outside `commit_and_unlock`.
+Every `AGENTS.md` §3 rule becomes a **compile-time error**: acquiring `CONFMEM(1)` after `VDB(3)`
+fails `const { assert!(1 > 3) }`; returning a lock guard or stashing it in `Ctx` fails HRTB `'s`
+invariance; calling `tx.run_hook(...)` inside `with_locked` fails borrow checking; and Step 8a
+(`preserved.rs:265-275`) calls `scope.lock_direct_if::<PLIB, ..>(need_plib, ...)?` ->
+`scope2.lock::<VDB, ..>(...)?` ->
+`plib.commit_and_unlock(|reg, tok| reg.store_unlocked(&reg_path, tok))?` **before** primary VDB
+rename while `vdb` remains held, then drops `vdb` cleanly before Step 9 unlocked `pkg_postinst`.
 
 ---
 
@@ -309,8 +329,9 @@ complementary structural walls**:
    - `policy/disposition.rs`: Single `eval_vdb_disposition(ctx, vdb, top_replacement) -> VdbDisposition`
      replacing the 6 VDB fields (`5 bool`s + `repo_change_preferred: Option<SolvableId>`) and 3×
      duplicated ladders across `preferred_visible_subslot`, `build_pkg_slot_candidates`, and
-     `sort_candidates` — **fixes both live drift bugs** (`candidates.rs:516` `==` vs `>=` on
-     `same_ver_rebuild`, and `candidates.rs:528` missing `want_check &&` on `rebuilt_binpkg`).
+     `sort_candidates` — **fixes both live drift bugs** (`candidates.rs::preferred_visible_subslot`
+     vs `build_pkg_slot_candidates`: `==` vs `>=` on `same_ver_rebuild`, and missing `want_check &&`
+     on `rebuilt_binpkg`).
      Triggers compose simultaneously (e.g. under `--newrepo -u`, if `exact_origin` fails SAT, a
      strictly higher version still beats VDB via `VdbTriggers::UPGRADE_VER` while a same-version
      foreign repo does not):
@@ -341,8 +362,10 @@ complementary structural walls**:
    Phase 0 or Phase 2 to apply.
 
 4. **Quarantine 4 — Isolated Convergence Passes:**
-   Each irreducible post-CDCL pass in `solve.rs` is a standalone, bounded pure function over the
-   same warm `Solver` (see Pillar 3) — zero shared mutable flags leaking between passes.
+   Each irreducible post-CDCL pass in `solve.rs` is a standalone, bounded pure function retaining
+   a warm `PortageUniverse`: Layers 1–2 share one warm `Solver`, while rare Layer 3 verifiers
+   reset only lightweight `SolverSession` (see Pillar 3) — zero shared mutable flags leaking
+   between passes.
 
 ### 2.3 CLI, `ResolveRequest`, and Python Bridge Containment
 
@@ -465,10 +488,10 @@ or poisoning `ConflictReport` with synthetic `Root` edges**.
 | **D2** | `_implicit_libc_deps` + `virtual/os-headers` ASAP + `sys-apps/portage` `RDEPEND` cycle shield | **MUST ADOPT (Wave 3)** | **Runtime safety:** dynamically resolve `virtual/os-headers` -> `virtual/libc` providers in Stage B `dag/graph.rs`, add implicit build-time ordering edges from post-`libc` builds to `libc`, and mark `sys-apps/portage` `RDEPEND` edges unrelaxable (`relax_tier = None`) since Mortis invokes Portage `ebuild`/`merge_helper.py` mid-wave. |
 | **D3** | `complete_if_new_slot` on brand-new slot installs | **ADOPT (Wave 3)** | Extend `rdep_guard.rs` so brand-new slot installs (`libfoo:2` alongside installed `libfoo:1`) also trigger kept-VDB dependency scanning when `--rebuild-if-new-slot=y`. |
 | **D4** | `_greedy_slots(..., blocker_lookahead=True)` on unslotted multi-slot root targets | **VERIFY & FORMALIZE (Wave 3)** | Add parity tests proving whether CDCL + `soft_requirements` already drops cross-slot-blocked older installed slots cleanly; document exact rule in `SEMANTICS.md`. |
-| **D5** | 3-root cross-compilation (`BROOT` vs `ESYSROOT` vs `EROOT`) & `--root-deps` | **DEFERRED (Future Roadmap)** | Keep 2-root (`BROOT` read-only check vs `ROOT`) for v0.5; tracked as a future-release roadmap item in `COMPATIBILITY.md:136-137` (not a §5 rejection). |
+| **D5** | 3-root cross-compilation (`BROOT` vs `ESYSROOT` vs `EROOT`) & `--root-deps` | **DEFERRED (Future Roadmap)** | Keep 2-root (`BROOT` read-only check vs `ROOT`) for v0.5; tracked as a future-release roadmap item in `docs/COMPATIBILITY.md` §5 (not a §5 rejection). |
 | **D6** | 7-level inline autounmask escalation + mid-search USE-flip restarts | **FORMALIZE DIFFERENCE** | Keep Mortis's cleaner post-UNSAT CDCL proof-core autounmask (`SEMANTICS.md` §6); never clone mid-search mutation. |
-| **D7** | `--ignore-soname-deps=n` (`DbapiProvidesIndex`) | **DEFERRED (Future Roadmap)** | Non-default Portage feature tracked for a future release in `COMPATIBILITY.md:136-137`; ELF safety is already guaranteed natively via `preserved-libs` + `depclean-lib-check`. |
-| **D8** | Niche CLI flags (`--nodeps`, `--onlydeps`, `--update-if-installed`, `--quickpkg-direct`, etc.) | **ALIGN WITH `COMPATIBILITY.md`** | `COMPATIBILITY.md:130` already lists `--nodeps`, `--onlydeps`, `--update-if-installed`, `--useoldpkg-atoms`, `--rebuild-if-new-{rev,ver}`, `--rebuild-if-unbuilt`, `--with-test-deps`, `--use-ebuild-visibility`, `--complete-graph-if-new-{ver,use}`, `--changed-deps-report`, etc. as intentionally omitted; add only missing `--quickpkg-direct` to §5. |
+| **D7** | `--ignore-soname-deps=n` (`DbapiProvidesIndex`) | **DEFERRED (Future Roadmap)** | Non-default Portage feature tracked for a future release in `docs/COMPATIBILITY.md` §5; ELF safety is already guaranteed natively via `preserved-libs` + `depclean-lib-check`. |
+| **D8** | Niche CLI flags (`--nodeps`, `--onlydeps`, `--update-if-installed`, `--quickpkg-direct`, etc.) | **ALIGN WITH `COMPATIBILITY.md`** | `docs/COMPATIBILITY.md` §5 already lists `--nodeps`, `--onlydeps`, `--update-if-installed`, `--useoldpkg-atoms`, `--rebuild-if-new-{rev,ver}`, `--rebuild-if-unbuilt`, `--with-test-deps`, `--use-ebuild-visibility`, `--complete-graph-if-new-{ver,use}`, `--changed-deps-report`, etc. as intentionally omitted; add only missing `--quickpkg-direct` to §5. |
 | **D9** | Path-as-target args (`.ebuild`, `/usr/bin/foo`) & bare-PN `acct-*`/`virtual` tie-break | **SPLIT** | Reject path-as-target in `COMPATIBILITY.md` §4/§5 (use `mortis belongs`); verify/adopt `acct-*`/`virtual` bare-PN deprioritization in `mortis-solver/src/target.rs` (Wave 3). |
 | **D10** | Legacy EAPI < 4 `PROVIDE` virtuals | **REJECT** | Dead in `::gentoo`; log explicitly in `COMPATIBILITY.md` §5. |
 
@@ -481,9 +504,9 @@ verification gates before merge.
 | Wave | Scope & Target Files | Live Bugs Fixed / Subtraction Goal | Mandatory Verification Gates (`AGENTS.md` §5) |
 | --- | --- | --- | --- |
 | **Wave 1**<br>*Foundation & Grammar SSoT* | Create `crates/mortis-store/src/sys/{mod,root_path,safe_fs,pgrp,env_scrub}.rs`; migrate `merge`, `solver`, `exec`, `mortis` callers; move 338L fast PMS validator from `binpkg_validate.rs` into `crates/mortis-pms/src/validate.rs`; sync `crates/mortis-pms/Cargo.toml:3` (`EAPI 0-8` -> `EAPI 0-9`). | **Fixes `depclean_libs.rs:489` cross-root symlink escape**; deletes 3× `resolve_in_root`, 4× `safe_fs`, 5× env scrubbers; **net `-1,500..2,000L`**. | `fmt`, `clippy`, `doc`, `cargo test --workspace --locked`, `release-smoke`, parity `overlays-config`, `sync`, `depclean`, `merge --unroot always`. |
-| **Wave 2**<br>*Snapshot IR, `PortageUniverse`, & `policy/`* | Make `load_repos*` strictly read-only; extract explicit cache-warm & binhost-refresh steps in Phase 0; add `ResolveSnapshot` + string-keyed `SnapshotWireDto` (`mortis-pms` stays 0-dep, 0 new `Cargo.lock` crates, `packages_patches.rs` fast path preserved) + `--dump-snapshot` / `mortis replay`; move `Manifest`/`DISTDIR` download sizes to post-Phase-1 enrichment; create `mortis-solver/src/universe.rs` (`PortageUniverse`) and `policy/{visibility,disposition,routing,rank}.rs`; wire `depclean`/`why`/`deps_tree` onto `PortageUniverse`. | **Fixes 2 live `preferred_visible_subslot` drift bugs** (`candidates.rs:516,528`) and **2 live `depclean_dynamic.rs` drifts**; eliminates 6 VDB flags on `CandidateMeta` & hidden read-path disk writes. | All Wave 1 gates + parity `sat`, `matrix`, `tree`, `depclean` + offline snapshot-replay roundtrip & sanitization tests. |
+| **Wave 2**<br>*Snapshot IR, `PortageUniverse`, & `policy/`* | Make `load_repos*` strictly read-only; extract explicit cache-warm & binhost-refresh steps in Phase 0; add `ResolveSnapshot` + string-keyed `SnapshotWireDto` (`mortis-pms` stays 0-dep, 0 new `Cargo.lock` crates, `packages_patches.rs` fast path preserved) + `--dump-snapshot` / `mortis replay`; move `Manifest`/`DISTDIR` download sizes to post-Phase-1 enrichment; create `mortis-solver/src/universe.rs` (`PortageUniverse`) and `policy/{visibility,disposition,routing,rank}.rs`; wire `depclean`/`why`/`deps_tree` onto `PortageUniverse`. | **Fixes 2 live VDB-trigger drift bugs** (`candidates.rs::preferred_visible_subslot` vs `build_pkg_slot_candidates`) and **2 live `depclean_dynamic.rs` drifts**; eliminates 6 VDB flags on `CandidateMeta` & hidden read-path disk writes. | All Wave 1 gates + parity `sat`, `matrix`, `tree`, `depclean` + offline snapshot-replay roundtrip & sanitization tests. |
 | **Wave 3**<br>*Minimal 4-Layer Warm-Universe Solver + D2/D3/D4/(D1)* | Refactor `provider/solve.rs` & `encode.rs` into the 4-layer warm-`PortageUniverse` / fresh-`SolverSession` topology (`ChoiceGroupKind::{AnyOf, MultiSlotAtom}`, `owner_meta` gating, `unsat_groups` vs `evaded_groups`, deleting Steps 2/3 & full `PortageUniverse` rebuilds); **fix live partial-`--emptytree` bug in `rdep_guard.rs:84`**; implement **D2** (`dag/graph.rs`), **D3** (`rdep_guard.rs`), **D4** verification + **D9** bare-PN check; implement **D1** Layer-4B guard once signed off; add `--quickpkg-direct`, D9 path-as-target, and D10 `PROVIDE` to `COMPATIBILITY.md` §5 (keeping D5/D7 in roadmap). | Eliminates redundant `PortageUniverse` rebuilds across Layer 3 passes; fixes live partial-`--emptytree` `rdep_guard.rs:84` bug; closes `virtual/os-headers`->`virtual/libc` & `sys-apps/portage` cycle-safety gap; replaces brittle Portage line comments with `SEMANTICS.md` `RuleId`s. | Full `AGENTS.md` §5 suite (`fmt`, `clippy`, `doc`, `test`, Python unit tests, `check-cooldown`, `release-smoke`, ALL parity suites incl. `sat`, `matrix`, `tree`, `depclean`, `merge`, `binhost-merge`). |
-| **Wave 4**<br>*Cordis `DurableTx`, CLI/Request Cleanup & Python Slim* | Add `<200L` HRTB-branded `crates/mortis-kernel/src/tx.rs` (`DurableTx`, `LockScope`, `DirectLock`) and migrate `crates/mortis-merge/src/{transaction.rs, transaction_unmerge.rs, preserved.rs, protect.rs, elf/registry.rs}`; group `ResolveRequest` into `#[serde(flatten)]` sub-policies (retiring legacy `autounmask_license`); extend existing `crates/mortis/src/flag_defs.rs` (806L) to also drive `args_solver`/`default_opts`/`resume_opts`; split 507L `--merge=portage` out of `merge_helper.py` into `portage_merge_fallback.py` + move `environment.bz2` extraction to Rust. | Compile-time enforcement of `AGENTS.md` §3 lock hierarchy, non-escaping guards, unlocked hooks & direct-lock rename-before-unlock; shrinks `merge_helper.py` `1,460L -> ~280L`; cuts CLI flag surgery from 6–8 files to 1–2 files; **net `-2,000+L`**. | Full `AGENTS.md` §5 suite + `py_compile` on all Python helpers + `merge` / `binhost-merge` parity under both `--merge=native` and `--merge=portage` + `--resume` CLI suite. |
+| **Wave 4**<br>*Cordis `DurableTx`, CLI/Request Cleanup & Python Slim* | Add `<200L` HRTB-branded `crates/mortis-kernel/src/tx.rs` (`DurableTx`, `LockScope`, `DirectLock`, `DirectCommitToken`) and migrate `crates/mortis-merge/src/{transaction.rs, transaction_unmerge.rs, preserved.rs, protect.rs, elf/registry.rs}`; group `ResolveRequest` into `#[serde(flatten)]` sub-policies (retiring legacy `autounmask_license`); extend existing `crates/mortis/src/flag_defs.rs` (806L) to also drive `args_solver`/`default_opts`/`resume_opts`; split 507L `--merge=portage` out of `merge_helper.py` into `portage_merge_fallback.py` + move `environment.bz2` extraction to Rust. | Compile-time enforcement of `AGENTS.md` §3 lock hierarchy, non-escaping guards, unlocked hooks & direct-lock rename-before-unlock; shrinks `merge_helper.py` `1,460L -> ~280L`; cuts CLI flag surgery from 6–8 files to 1–2 files; **net `-2,000+L`**. | Full `AGENTS.md` §5 suite + `py_compile` on all Python helpers + `merge` / `binhost-merge` parity under both `--merge=native` and `--merge=portage` + `--resume` CLI suite. |
 | **Wave 5**<br>*Deferred / Conditional* | **Only when a real 2nd CI consumer exists** (e.g., LocezOS declarative `StrictPms` profile): introduce a small compile-time `SolverPolicyProfile` over `PortageUniverse` + `policy/` (disabling `--dynamic-deps`, binpkg ban loops, non-deep `rdep_guard`, `EMERGE_DEFAULT_OPTS`). | Explicitly avoids speculative "two-brain" untested boolean flags until a second profile runs in CI. | Dual-profile CI matrix (`PortageCompat` + `StrictPms`) + full `AGENTS.md` §5 suite. |
 
 ---
