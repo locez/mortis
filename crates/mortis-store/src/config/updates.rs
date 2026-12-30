@@ -223,9 +223,17 @@ fn slot_matches_old(cur: &Slot, old: &Slot) -> bool {
 
 fn apply_slot_move(cur: &Slot, old: &Slot, new: &Slot) -> Slot {
     if old.subslot.is_none() && new.subslot.is_none() {
+        // Match Portage `dbapi/__init__.py::move_slot_ent`: preserve `subslot`
+        // only when distinct from both the old and new main slots (`0/0 -> 1`,
+        // `0/1 -> 1`, `0/foo -> 1/foo`).
+        let subslot = cur
+            .subslot
+            .as_deref()
+            .filter(|&sub| sub != cur.slot && sub != new.slot)
+            .map(str::to_owned);
         Slot {
             slot: new.slot.clone(),
-            subslot: cur.subslot.clone(),
+            subslot,
         }
     } else {
         new.clone()
@@ -300,12 +308,40 @@ mod tests {
     }
 
     #[test]
-    fn slotmove_preserves_subslot_when_only_main_slot_moves() {
+    fn slotmove_preserves_subslot_only_when_distinct_from_old_and_new_slot() {
         let updates = RepoUpdates {
             entries: RepoUpdates::parse_str("slotmove dev-libs/foo 0 1\n"),
         };
         let cpv: Cpv = "dev-libs/foo-1.0".parse().unwrap();
-        let s_sub: Slot = "0/7".parse().unwrap();
-        assert_eq!(updates.rewrite_slot(&cpv, &s_sub).to_string(), "1/7");
+        assert_eq!(
+            updates
+                .rewrite_slot(&cpv, &"0".parse().unwrap())
+                .to_string(),
+            "1"
+        );
+        assert_eq!(
+            updates
+                .rewrite_slot(&cpv, &"0/0".parse().unwrap())
+                .to_string(),
+            "1"
+        );
+        assert_eq!(
+            updates
+                .rewrite_slot(&cpv, &"0/1".parse().unwrap())
+                .to_string(),
+            "1"
+        );
+        assert_eq!(
+            updates
+                .rewrite_slot(&cpv, &"0/foo".parse().unwrap())
+                .to_string(),
+            "1/foo"
+        );
+        assert_eq!(
+            updates
+                .rewrite_slot(&cpv, &"0/7".parse().unwrap())
+                .to_string(),
+            "1/7"
+        );
     }
 }

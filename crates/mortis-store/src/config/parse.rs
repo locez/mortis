@@ -3,12 +3,13 @@
 //! `/var/lib/portage/preserved_libs_registry` JSON).
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, OpenOptions};
-use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::fs;
+use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::StoreError;
+pub(super) use crate::read_regular_file_capped;
 
 /// Hard size ceiling for individual Portage config files (`make.conf`,
 /// `repos.conf`, `package.*`, `sets.conf`, `preserved_libs_registry`).
@@ -398,62 +399,6 @@ pub(crate) fn grab_file(path: &Path, recursive: bool) -> Result<Vec<String>, Sto
         }
     }
     Ok(out)
-}
-
-/// Opens `path` non-blockingly, verifies it is a regular file (`S_IFREG`),
-/// optionally filters on `(dev, ino)` before reading, and enforces a hard
-/// `max_bytes` upper bound on both `fstat` size and bytes streamed (blocking
-/// FIFO hangs and `/dev/zero` or oversized-file OOM).
-pub(super) fn read_regular_file_capped(
-    path: &Path,
-    max_bytes: u64,
-    what: &str,
-    accept_inode: impl FnOnce((u64, u64)) -> bool,
-) -> Result<Option<Vec<u8>>, StoreError> {
-    let io_err = |source| StoreError::Io {
-        path: path.to_path_buf(),
-        source,
-    };
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)
-        .map_err(io_err)?;
-    let meta = file.metadata().map_err(io_err)?;
-    if !meta.is_file() {
-        return Err(StoreError::Parse {
-            what: what.to_owned(),
-            line: None,
-            reason: format!("{} is not a regular file", path.display()),
-        });
-    }
-    if !accept_inode((meta.dev(), meta.ino())) {
-        return Ok(None);
-    }
-    if meta.len() > max_bytes {
-        return Err(StoreError::Parse {
-            what: what.to_owned(),
-            line: None,
-            reason: format!(
-                "{} exceeds {max_bytes}-byte size limit ({} bytes)",
-                path.display(),
-                meta.len()
-            ),
-        });
-    }
-    let cap = usize::try_from(meta.len().min(max_bytes)).unwrap_or(0);
-    let mut buf = Vec::with_capacity(cap);
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(io_err)?;
-    if buf.len() as u64 > max_bytes {
-        return Err(StoreError::Parse {
-            what: what.to_owned(),
-            line: None,
-            reason: format!("{} exceeds {max_bytes}-byte size limit", path.display()),
-        });
-    }
-    Ok(Some(buf))
 }
 
 /// Reads a regular config file as UTF-8 (lossy, matching Portage

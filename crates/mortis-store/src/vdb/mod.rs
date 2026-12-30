@@ -16,12 +16,14 @@ use mortis_pms::{
 };
 
 use crate::config::join_under;
-use crate::{StoreError, parse_iuse_lenient, parse_keywords_lenient};
+use crate::{StoreError, parse_iuse_lenient, parse_keywords_lenient, read_file_capped};
 
 pub use owners::{vdb_packages_owning, vdb_packages_owning_in_eroot};
 
 const METADATA_FORMAT_1: &str = "#format=1";
 const DIR_MTIME_PREFIX: &str = "#dir_mtime=";
+/// Upper bound for individual VDB metadata files read into memory (16 MiB).
+const MAX_VDB_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Exact 23 metadata keys consolidated into Portage 3.0.83 `#format=1`
 /// `metadata` (`portage/dbapi/vartree.py` `_METADATA_FILE_FIELDS`, ASCII-sorted).
@@ -101,7 +103,11 @@ pub fn read_vdb_field(pkg_dir: &Path, key: &str) -> Option<String> {
 /// preserved before overlaying any individual per-field files present on disk.
 pub fn read_vdb_consolidated_seed(pkg_dir: &Path) -> BTreeMap<String, String> {
     let mut fields = BTreeMap::new();
-    let Ok(bytes) = fs::read(pkg_dir.join("metadata")) else {
+    let Ok(bytes) = read_file_capped(
+        &pkg_dir.join("metadata"),
+        MAX_VDB_FILE_BYTES,
+        "VDB metadata",
+    ) else {
         return fields;
     };
     let text = String::from_utf8_lossy(&bytes);
@@ -611,7 +617,7 @@ fn parse_consolidated_metadata(
     dir_mtime_ns: i128,
     mut on_field: impl FnMut(&str, &str),
 ) -> bool {
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(bytes) = read_file_capped(path, MAX_VDB_FILE_BYTES, "VDB metadata") else {
         return false;
     };
     let text = String::from_utf8_lossy(&bytes);
@@ -661,7 +667,7 @@ fn read_individual_fields(pkg_dir: &Path) -> BTreeMap<String, String> {
 }
 
 fn read_opt_trimmed(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
+    let bytes = read_file_capped(path, MAX_VDB_FILE_BYTES, "VDB field").ok()?;
     let text = String::from_utf8_lossy(&bytes);
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
     Some(normalized)

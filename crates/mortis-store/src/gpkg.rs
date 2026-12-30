@@ -24,6 +24,11 @@ pub const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 /// Upper bound for detached `*.sig` signature members read into memory (64 KiB).
 pub const MAX_SIGNATURE_BYTES: u64 = 64 * 1024;
 const MAX_CONTROL_BYTES: u64 = MAX_MANIFEST_BYTES;
+/// Maximum consecutive tar extended headers (`L`/`x`/`g`) before a member
+/// (matching `mortis-merge/src/archive/pax.rs`).
+const MAX_EXT_HEADERS_PER_ENTRY: usize = 64;
+/// Maximum outer tar regular members accepted in a single `.gpkg.tar` container.
+const MAX_GPKG_MEMBERS: usize = 1024;
 
 /// Inspects a `.gpkg.tar` outer tar container (including GNU longname and
 /// PAX `x`/`g` extended headers) and returns `Ok(true)` if the archive
@@ -204,10 +209,12 @@ fn read_gpkg_members(
     let mut pos = 0u64;
     let mut prefix: Option<String> = None;
     let mut members: BTreeMap<String, TarMember> = BTreeMap::new();
-    let mut next_name: Option<String> = None;
+    let mut next_pax_path: Option<String> = None;
+    let mut next_gnu_name: Option<String> = None;
     let mut next_size: Option<u64> = None;
     let mut global_path: Option<String> = None;
     let mut global_size: Option<u64> = None;
+    let mut ext_headers = 0usize;
     let mut hdr = [0u8; TAR_BLOCK];
 
     while pos < file_len {
@@ -237,39 +244,47 @@ fn read_gpkg_members(
         };
         match hdr[156] {
             b'L' if !is_ustar => {
+                ext_headers += 1;
+                if ext_headers > MAX_EXT_HEADERS_PER_ENTRY {
+                    return Err(parse_err("excessive consecutive tar extended headers"));
+                }
                 pos = advance_past_payload(raw_entry, file_len)?;
                 let bytes = read_bytes(file, path, raw_entry, "GNU longname")?;
-                let trimmed = bytes.strip_suffix(b"\0").unwrap_or(&bytes);
-                next_name = Some(
-                    std::str::from_utf8(trimmed)
+                let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1);
+                next_gnu_name = Some(
+                    std::str::from_utf8(&bytes[..end])
                         .map_err(|_| parse_err("non-UTF-8 GNU longname"))?
                         .to_owned(),
                 );
             }
             b'x' if is_ustar => {
+                ext_headers += 1;
+                if ext_headers > MAX_EXT_HEADERS_PER_ENTRY {
+                    return Err(parse_err("excessive consecutive tar extended headers"));
+                }
                 pos = advance_past_payload(raw_entry, file_len)?;
                 let bytes = read_bytes(file, path, raw_entry, "PAX header")?;
-                let (pax_path, pax_size) = parse_pax(&bytes)?;
-                if pax_path.is_some() {
-                    next_name = pax_path;
-                }
-                if pax_size.is_some() {
-                    next_size = pax_size;
-                }
+                parse_pax(&bytes, &mut next_pax_path, &mut next_size)?;
             }
             b'g' if is_ustar => {
+                ext_headers += 1;
+                if ext_headers > MAX_EXT_HEADERS_PER_ENTRY {
+                    return Err(parse_err("excessive consecutive tar extended headers"));
+                }
                 pos = advance_past_payload(raw_entry, file_len)?;
                 let bytes = read_bytes(file, path, raw_entry, "PAX global header")?;
-                let (pax_path, pax_size) = parse_pax(&bytes)?;
-                if pax_path.is_some() {
-                    global_path = pax_path;
-                }
-                if pax_size.is_some() {
-                    global_size = pax_size;
-                }
+                parse_pax(&bytes, &mut global_path, &mut global_size)?;
             }
             b'0' | 0 => {
-                let full_name = match next_name.take().or_else(|| global_path.clone()) {
+                ext_headers = 0;
+                if members.len() >= MAX_GPKG_MEMBERS {
+                    return Err(parse_err("gpkg exceeds maximum member count"));
+                }
+                // Match `mortis-merge/src/archive/pax.rs`: PAX `b'x'` path always
+                // takes precedence over GNU `b'L'` regardless of header order.
+                let pax_path = next_pax_path.take();
+                let gnu_name = next_gnu_name.take();
+                let full_name = match pax_path.or(gnu_name).or_else(|| global_path.clone()) {
                     Some(name) => name,
                     None => header_name(&hdr, is_ustar)?,
                 };
@@ -297,7 +312,7 @@ fn read_gpkg_members(
         }
     }
 
-    if next_name.is_some() || next_size.is_some() {
+    if next_pax_path.is_some() || next_gnu_name.is_some() || next_size.is_some() {
         return Err(parse_err("dangling tar extended header at EOF"));
     }
     if !members.contains_key(GPKG_VERSION_FILE) {
@@ -307,6 +322,11 @@ fn read_gpkg_members(
 }
 
 fn split_gpkg_path(full_name: &str) -> Result<(&str, &str), StoreError> {
+    if full_name.contains(['\0', '\n', '\r']) {
+        return Err(parse_err(format!(
+            "invalid gpkg member path: '{full_name}'"
+        )));
+    }
     let Some((dir, base)) = full_name.split_once('/') else {
         return Err(parse_err(format!(
             "invalid gpkg member path: '{full_name}'"
@@ -482,33 +502,54 @@ fn parse_octal(field: &[u8]) -> Result<u64, StoreError> {
     Ok(val)
 }
 
-fn parse_pax(mut data: &[u8]) -> Result<(Option<String>, Option<u64>), StoreError> {
-    let mut path = None;
-    let mut size = None;
+fn parse_pax_ascii_uint<T: std::str::FromStr>(s: &str, err: &'static str) -> Result<T, StoreError> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(parse_err(err));
+    }
+    s.parse().map_err(|_| parse_err(err))
+}
+
+fn parse_pax(
+    mut data: &[u8],
+    path: &mut Option<String>,
+    size: &mut Option<u64>,
+) -> Result<(), StoreError> {
     while !data.is_empty() {
         let sp = data
             .iter()
             .position(|&b| b == b' ')
             .ok_or_else(|| parse_err("malformed PAX record"))?;
-        let len: usize = std::str::from_utf8(&data[..sp])
-            .map_err(|_| parse_err("non-UTF-8 PAX length"))?
-            .parse()
-            .map_err(|_| parse_err("invalid PAX length"))?;
+        let len_str =
+            std::str::from_utf8(&data[..sp]).map_err(|_| parse_err("non-UTF-8 PAX length"))?;
+        let len: usize = parse_pax_ascii_uint(len_str, "invalid PAX length")?;
         if len < sp + 2 || len > data.len() || data[len - 1] != b'\n' {
             return Err(parse_err("invalid PAX record length"));
         }
-        let body = std::str::from_utf8(&data[sp + 1..len - 1])
-            .map_err(|_| parse_err("non-UTF-8 PAX record"))?;
-        if let Some((k, v)) = body.split_once('=') {
+        let body = &data[sp + 1..len - 1];
+        let eq = body
+            .iter()
+            .position(|&b| b == b'=')
+            .ok_or_else(|| parse_err("malformed PAX record"))?;
+        let k = std::str::from_utf8(&body[..eq]).map_err(|_| parse_err("non-UTF-8 PAX key"))?;
+        if k.is_empty() {
+            return Err(parse_err("empty PAX key"));
+        }
+        if matches!(k, "path" | "size") {
+            let v = std::str::from_utf8(&body[eq + 1..])
+                .map_err(|_| parse_err("non-UTF-8 PAX value"))?;
             match k {
-                "path" => path = Some(v.to_owned()),
-                "size" => size = Some(v.parse().map_err(|_| parse_err("invalid PAX size"))?),
+                "path" => *path = (!v.is_empty()).then(|| v.to_owned()),
+                "size" => {
+                    *size = (!v.is_empty())
+                        .then(|| parse_pax_ascii_uint(v, "invalid PAX size"))
+                        .transpose()?;
+                }
                 _ => {}
             }
         }
         data = &data[len..];
     }
-    Ok((path, size))
+    Ok(())
 }
 
 fn has_subslice(haystack: &[u8], needle: &[u8]) -> bool {

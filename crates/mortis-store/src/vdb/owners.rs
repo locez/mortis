@@ -1,11 +1,13 @@
 //! Lazy VDB `CONTENTS` file-owner scanner mirroring Portage `OwnerSet`
 //! (`@module-rebuild`, `@x11-module-rebuild`) with merged-usr symlink aliasing.
 
-use std::fs;
 use std::path::Path;
 
 use crate::config::join_under;
-use crate::contents::{MERGED_USR_DIRS, OwnerAliases, extract_contents_path};
+use crate::contents::{
+    MAX_CONTENTS_FILE_BYTES, MERGED_USR_DIRS, OwnerAliases, extract_contents_path,
+};
+use crate::read_file_capped;
 
 use super::{VdbIndex, VdbPkg};
 
@@ -190,7 +192,8 @@ fn pkg_matches_owner_rules(
         .join(&pkg.cpv.category)
         .join(pkg.cpv.pf())
         .join("CONTENTS");
-    let Ok(bytes) = fs::read(&contents_path) else {
+    let Ok(bytes) = read_file_capped(&contents_path, MAX_CONTENTS_FILE_BYTES, "VDB CONTENTS")
+    else {
         return false;
     };
     let text = String::from_utf8_lossy(&bytes);
@@ -395,6 +398,8 @@ fn match_char_class(pat: &[char], ch: char) -> Option<(bool, usize)> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::super::load_vdb;
     use super::super::tests::TempVdb;
     use super::*;

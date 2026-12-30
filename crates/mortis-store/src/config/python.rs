@@ -1,8 +1,9 @@
 //! Hardened system `python3` resolution and Portage environment setup shared
 //! by embedded Python helpers (`hydrate.rs`, `set_plugin.rs`).
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -22,7 +23,91 @@ const SCRUB_PYTHON_ENV: &[&str] = &[
     "PYTHONPROFILEIMPORTTIME",
     "PYTHONDEVMODE",
     "PYTHONBREAKPOINT",
+    "EPYTHON",
 ];
+
+/// Ambient shell, sandbox, and Make variables scrubbed before spawning Python
+/// Portage helpers (which invoke Bash for `portdb.aux_get` and ebuild helpers).
+const SCRUB_SHELL_ENV: &[&str] = &[
+    "BASH_ENV",
+    "ENV",
+    "IFS",
+    "CDPATH",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "SANDBOX_ACTIVE",
+    "SANDBOX_ON",
+    "PORTAGE_QUIET",
+    "EBUILD_DEFAULT_OPTS",
+    "MAKEFLAGS",
+    "GNUMAKEFLAGS",
+    "MFLAGS",
+];
+
+/// Dynamic-linker, glibc, and runtime-injection variables scrubbed when
+/// spawning Python helpers as root (`euid == 0`), in addition to all `LD_*`
+/// keys matched by prefix.
+const SCRUB_ROOT_ENV: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_AUDIT",
+    "LD_LIBRARY_PATH",
+    "LD_ORIGIN_PATH",
+    "LD_DYNAMIC_WEAK",
+    "GCONV_PATH",
+    "LOCPATH",
+    "NLSPATH",
+    "MALLOC_TRACE",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "PERL5DB",
+    "RUBYOPT",
+    "RUBYLIB",
+    "NODE_OPTIONS",
+];
+
+use crate::hooks::is_effective_root;
+
+fn should_scrub_prefix_env(key: &OsStr, effective_root: bool) -> bool {
+    let bytes = key.as_bytes();
+    bytes.starts_with(b"BASH_FUNC_")
+        || bytes.starts_with(b"PYTHON")
+        || (effective_root && bytes.starts_with(b"LD_"))
+}
+
+fn scrub_python_helper_env_with<'a>(
+    cmd: &mut Command,
+    effective_root: bool,
+    ambient_keys: impl IntoIterator<Item = &'a OsStr>,
+) {
+    for var in SCRUB_PYTHON_ENV {
+        cmd.env_remove(var);
+    }
+    for var in SCRUB_SHELL_ENV {
+        cmd.env_remove(var);
+    }
+    for key in ambient_keys {
+        if should_scrub_prefix_env(key, effective_root) {
+            cmd.env_remove(key);
+        }
+    }
+    let staged: Vec<OsString> = cmd
+        .get_envs()
+        .filter(|&(k, v)| v.is_some() && should_scrub_prefix_env(k, effective_root))
+        .map(|(k, _)| k.to_os_string())
+        .collect();
+    for key in staged {
+        cmd.env_remove(&key);
+    }
+    if effective_root {
+        for var in SCRUB_ROOT_ENV {
+            cmd.env_remove(var);
+        }
+    }
+    cmd.env("PYTHONNOUSERSITE", "1")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env("PYTHONSAFEPATH", "1");
+}
 
 fn is_executable_file(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
@@ -89,17 +174,19 @@ pub(crate) fn resolve_system_python_with(
 
 /// Builds a hardened `python3 -I -X utf8` [`Command`] rooted at `/` so CWD
 /// modules (`portage.py`, `json.py`), active virtualenvs, `PYTHONPATH`,
-/// `PYTHONUSERBASE`, and hostile `PYTHON*` variables cannot hijack or corrupt
-/// embedded Portage helpers.
+/// `PYTHONUSERBASE`, `EPYTHON`, hostile `PYTHON*`/`BASH_FUNC_*`/shell variables,
+/// and (under `euid == 0`) `LD_*`/glibc/runtime injection variables cannot
+/// hijack or corrupt embedded Portage helpers.
 pub(crate) fn python_helper_command(eprefix: &str) -> Command {
     let bin = resolve_system_python(eprefix);
     let mut cmd = Command::new(bin);
     cmd.args(["-I", "-X", "utf8"]).current_dir("/");
-    for var in SCRUB_PYTHON_ENV {
-        cmd.env_remove(var);
-    }
-    cmd.env("PYTHONNOUSERSITE", "1")
-        .env("PYTHONDONTWRITEBYTECODE", "1");
+    let ambient: Vec<OsString> = std::env::vars_os().map(|(k, _)| k).collect();
+    scrub_python_helper_env_with(
+        &mut cmd,
+        is_effective_root(),
+        ambient.iter().map(OsString::as_os_str),
+    );
     cmd
 }
 
@@ -245,5 +332,97 @@ mod tests {
         assert_eq!(envs2.get("ROOT"), Some(&Some("/mnt/root".into())));
         assert_eq!(envs2.get("SYSROOT"), Some(&None));
         assert_eq!(envs2.get("EPREFIX"), Some(&Some("/opt/gentoo".into())));
+    }
+
+    #[test]
+    fn scrub_python_helper_env_clears_shell_python_bash_func_and_root_ld_vars() {
+        let ambient = [
+            OsStr::new("BASH_FUNC_evil%%"),
+            OsStr::new("LD_PRELOAD"),
+            OsStr::new("LD_CUSTOM_INJECT"),
+            OsStr::new("PYTHONMALLOC"),
+            OsStr::new("PATH"),
+        ];
+
+        // Non-root scrubs shell/Python/EPYTHON/BASH_FUNC_* and pins PYTHONSAFEPATH,
+        // without stripping arbitrary LD_* (e.g. Portage sandbox LD_PRELOAD).
+        let mut non_root = Command::new("/usr/bin/python3");
+        scrub_python_helper_env_with(&mut non_root, false, ambient);
+        let non_root_envs: std::collections::BTreeMap<String, Option<String>> = non_root
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for key in [
+            "PYTHONPATH",
+            "EPYTHON",
+            "PYTHONMALLOC",
+            "BASH_ENV",
+            "ENV",
+            "IFS",
+            "CDPATH",
+            "SHELLOPTS",
+            "BASHOPTS",
+            "BASH_FUNC_evil%%",
+        ] {
+            assert_eq!(
+                non_root_envs.get(key),
+                Some(&None),
+                "non-root scrubber must remove {key}"
+            );
+        }
+        assert_eq!(non_root_envs.get("PYTHONSAFEPATH"), Some(&Some("1".into())));
+        assert_eq!(
+            non_root_envs.get("PYTHONNOUSERSITE"),
+            Some(&Some("1".into()))
+        );
+        assert_eq!(
+            non_root_envs.get("PYTHONDONTWRITEBYTECODE"),
+            Some(&Some("1".into()))
+        );
+        assert!(!non_root_envs.contains_key("LD_CUSTOM_INJECT"));
+
+        // Effective root additionally scrubs all LD_* and glibc/runtime preload vars.
+        let mut root_cmd = Command::new("/usr/bin/python3");
+        root_cmd.env("LD_STAGED", "/tmp/evil.so");
+        scrub_python_helper_env_with(&mut root_cmd, true, ambient);
+        let root_envs: std::collections::BTreeMap<String, Option<String>> = root_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for key in [
+            "LD_PRELOAD",
+            "LD_AUDIT",
+            "LD_LIBRARY_PATH",
+            "LD_CUSTOM_INJECT",
+            "LD_STAGED",
+            "GCONV_PATH",
+            "LOCPATH",
+            "NLSPATH",
+            "MALLOC_TRACE",
+            "PERL5OPT",
+            "RUBYOPT",
+            "NODE_OPTIONS",
+            "BASH_FUNC_evil%%",
+            "BASH_ENV",
+            "EPYTHON",
+            "PYTHONPATH",
+        ] {
+            assert_eq!(
+                root_envs.get(key),
+                Some(&None),
+                "root scrubber must remove {key}"
+            );
+        }
+        assert!(!root_envs.contains_key("PATH"));
     }
 }

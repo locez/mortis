@@ -28,26 +28,43 @@ pub mod vdb;
 pub use gpkg::gpkg_has_signature;
 
 use std::fmt;
-use std::fs::File;
+use std::fs::OpenOptions;
 use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use mortis_pms::{IuseEntry, Keyword, parse_iuse, parse_keywords};
 
-/// Reads a file into memory enforcing a hard `max_bytes` upper bound on both
-/// `fstat` size and bytes actually streamed (so FIFOs or concurrently growing
-/// files cannot trigger OOM).
-pub(crate) fn read_file_capped(
+/// Opens `path` non-blockingly, verifies it is a regular file (`S_IFREG`),
+/// optionally filters on `(dev, ino)` before reading, and enforces a hard
+/// `max_bytes` upper bound on both `fstat` size and bytes streamed (blocking
+/// FIFO hangs, `/dev/zero`, `/proc/kcore` symlinks, and multi-GiB sparse files).
+pub(crate) fn read_regular_file_capped(
     path: &Path,
     max_bytes: u64,
     what: &str,
-) -> Result<Vec<u8>, StoreError> {
+    accept_inode: impl FnOnce((u64, u64)) -> bool,
+) -> Result<Option<Vec<u8>>, StoreError> {
     let io_err = |source| StoreError::Io {
         path: path.to_path_buf(),
         source,
     };
-    let file = File::open(path).map_err(io_err)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .map_err(io_err)?;
     let meta = file.metadata().map_err(io_err)?;
+    if !meta.is_file() {
+        return Err(StoreError::Parse {
+            what: what.to_owned(),
+            line: None,
+            reason: format!("{} is not a regular file", path.display()),
+        });
+    }
+    if !accept_inode((meta.dev(), meta.ino())) {
+        return Ok(None);
+    }
     if meta.len() > max_bytes {
         return Err(StoreError::Parse {
             what: what.to_owned(),
@@ -71,7 +88,17 @@ pub(crate) fn read_file_capped(
             reason: format!("{} exceeds {max_bytes}-byte size limit", path.display()),
         });
     }
-    Ok(buf)
+    Ok(Some(buf))
+}
+
+/// Reads a regular file into memory non-blockingly, enforcing a hard `max_bytes`
+/// upper bound on both `fstat` size and bytes actually streamed.
+pub(crate) fn read_file_capped(
+    path: &Path,
+    max_bytes: u64,
+    what: &str,
+) -> Result<Vec<u8>, StoreError> {
+    Ok(read_regular_file_capped(path, max_bytes, what, |_| true)?.unwrap_or_default())
 }
 
 /// Parses `KEYWORDS` token-by-token on fallback so a single malformed token

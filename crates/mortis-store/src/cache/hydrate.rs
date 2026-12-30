@@ -83,14 +83,16 @@ for raw_line in sys.stdin.read().splitlines():
     if not raw_line:
         continue
     if raw_line.startswith("@MAIN\t"):
-        main_repo_hint = raw_line.split("\t", 1)[1].strip()
+        parts = raw_line.split("\t")
+        if len(parts) == 2 and parts[1].strip():
+            main_repo_hint = parts[1].strip()
         continue
     if raw_line.startswith("@REPO\t"):
-        parts = raw_line.split("\t", 4)
+        parts = raw_line.split("\t")
         if len(parts) == 5 and parts[1] and parts[2]:
             desired_repos[parts[1]] = (parts[2], parts[3], parts[4])
         continue
-    parts = raw_line.split("\t", 2)
+    parts = raw_line.split("\t")
     if len(parts) == 3:
         items.append((parts[0], parts[1], parts[2]))
         if parts[0] and parts[1] and parts[0] not in desired_repos:
@@ -227,6 +229,70 @@ else:
 out.flush()
 "#;
 
+fn reject_ipc_control(field: &str, value: &str) -> Result<(), StoreError> {
+    if value
+        .bytes()
+        .any(|b| matches!(b, b'\t' | b'\n' | b'\r' | 0))
+    {
+        return Err(StoreError::Parse {
+            what: "portage hydrator".into(),
+            line: None,
+            reason: format!("forbidden control character in hydrator IPC {field}"),
+        });
+    }
+    Ok(())
+}
+
+fn build_hydrate_payload(
+    config: &PortageConfig,
+    items: &[UncachedEbuild],
+) -> Result<String, StoreError> {
+    let mut payload = String::with_capacity(items.len() * 80 + config.repos.len() * 64);
+    if !config.main_repo.is_empty() {
+        reject_ipc_control("main_repo", &config.main_repo)?;
+        payload.push_str("@MAIN\t");
+        payload.push_str(&config.main_repo);
+        payload.push('\n');
+    }
+    for repo in &config.repos {
+        if repo.name.is_empty() || !repo.location.is_dir() {
+            continue;
+        }
+        let loc = repo.location.to_string_lossy();
+        reject_ipc_control("repo name", &repo.name)?;
+        reject_ipc_control("repo location", &loc)?;
+        for m in &repo.masters {
+            reject_ipc_control("repo masters", m)?;
+        }
+        for e in &repo.eclass_overrides {
+            reject_ipc_control("repo eclass_overrides", e)?;
+        }
+        payload.push_str("@REPO\t");
+        payload.push_str(&repo.name);
+        payload.push('\t');
+        payload.push_str(&loc);
+        payload.push('\t');
+        payload.push_str(&repo.masters.join(" "));
+        payload.push('\t');
+        payload.push_str(&repo.eclass_overrides.join(" "));
+        payload.push('\n');
+    }
+    for item in items {
+        let loc = item.repo_location.to_string_lossy();
+        reject_ipc_control("item repo", &item.repo)?;
+        reject_ipc_control("item repo_location", &loc)?;
+        let cpv_str = item.cpv.to_string();
+        reject_ipc_control("item cpv", &cpv_str)?;
+        payload.push_str(&item.repo);
+        payload.push('\t');
+        payload.push_str(&loc);
+        payload.push('\t');
+        payload.push_str(&cpv_str);
+        payload.push('\n');
+    }
+    Ok(payload)
+}
+
 impl EbuildHydrator for PortageHydrator {
     fn hydrate(
         &self,
@@ -237,35 +303,7 @@ impl EbuildHydrator for PortageHydrator {
             return Ok(HydrateOutput::default());
         }
 
-        let mut payload = String::with_capacity(items.len() * 80 + config.repos.len() * 64);
-        if !config.main_repo.is_empty() {
-            payload.push_str("@MAIN\t");
-            payload.push_str(&config.main_repo);
-            payload.push('\n');
-        }
-        for repo in &config.repos {
-            if repo.name.is_empty() || !repo.location.is_dir() {
-                continue;
-            }
-            payload.push_str("@REPO\t");
-            payload.push_str(&repo.name);
-            payload.push('\t');
-            payload.push_str(&repo.location.to_string_lossy());
-            payload.push('\t');
-            payload.push_str(&repo.masters.join(" "));
-            payload.push('\t');
-            payload.push_str(&repo.eclass_overrides.join(" "));
-            payload.push('\n');
-        }
-        for item in items {
-            let loc = item.repo_location.to_string_lossy();
-            payload.push_str(&item.repo);
-            payload.push('\t');
-            payload.push_str(&loc);
-            payload.push('\t');
-            payload.push_str(&item.cpv.to_string());
-            payload.push('\n');
-        }
+        let payload = build_hydrate_payload(config, items)?;
 
         let mut cmd = build_hydrate_command(config);
 
@@ -508,5 +546,98 @@ mod tests {
                 OsStr::new("-c")
             ]
         );
+    }
+
+    #[test]
+    fn hydrate_payload_rejects_control_char_ipc_injection() {
+        use crate::config::RepoConfig;
+
+        let existing_dir = std::env::temp_dir();
+        let ok_item = UncachedEbuild {
+            repo: "ov".into(),
+            repo_location: existing_dir.clone(),
+            cpv: "app-misc/foo-1.0".parse().unwrap(),
+            ebuild_path: existing_dir.join("foo-1.0.ebuild"),
+        };
+
+        let make_repo =
+            |name: &str, loc: PathBuf, masters: Vec<&str>, ec_ov: Vec<&str>| RepoConfig {
+                name: name.into(),
+                location: loc,
+                masters: masters.into_iter().map(str::to_owned).collect(),
+                eclass_overrides: ec_ov.into_iter().map(str::to_owned).collect(),
+                ..Default::default()
+            };
+
+        // Tab, newline, and carriage return in repo name/location/masters/eclass_overrides/main_repo
+        for bad in ["evil\t/tmp", "evil\n@REPO\tgentoo", "evil\r"] {
+            let cfg_name = PortageConfig {
+                repos: vec![make_repo(bad, existing_dir.clone(), vec![], vec![])],
+                ..Default::default()
+            };
+            assert!(
+                matches!(
+                    build_hydrate_payload(&cfg_name, std::slice::from_ref(&ok_item)),
+                    Err(StoreError::Parse { .. })
+                ),
+                "repo name {bad:?} must be rejected"
+            );
+
+            let cfg_masters = PortageConfig {
+                repos: vec![make_repo("ov", existing_dir.clone(), vec![bad], vec![])],
+                ..Default::default()
+            };
+            assert!(matches!(
+                build_hydrate_payload(&cfg_masters, std::slice::from_ref(&ok_item)),
+                Err(StoreError::Parse { .. })
+            ));
+
+            let cfg_ec = PortageConfig {
+                repos: vec![make_repo("ov", existing_dir.clone(), vec![], vec![bad])],
+                ..Default::default()
+            };
+            assert!(matches!(
+                build_hydrate_payload(&cfg_ec, std::slice::from_ref(&ok_item)),
+                Err(StoreError::Parse { .. })
+            ));
+
+            let cfg_main = PortageConfig {
+                main_repo: bad.into(),
+                ..Default::default()
+            };
+            assert!(matches!(
+                build_hydrate_payload(&cfg_main, std::slice::from_ref(&ok_item)),
+                Err(StoreError::Parse { .. })
+            ));
+
+            let bad_item_repo = UncachedEbuild {
+                repo: bad.into(),
+                ..ok_item.clone()
+            };
+            assert!(matches!(
+                PortageHydrator.hydrate(&PortageConfig::default(), &[bad_item_repo]),
+                Err(StoreError::Parse { .. })
+            ));
+
+            let bad_item_loc = UncachedEbuild {
+                repo_location: PathBuf::from(format!("/tmp/{bad}")),
+                ..ok_item.clone()
+            };
+            assert!(matches!(
+                PortageHydrator.hydrate(&PortageConfig::default(), &[bad_item_loc]),
+                Err(StoreError::Parse { .. })
+            ));
+        }
+
+        // Real directory whose path contains a tab must also be rejected in @REPO location.
+        let tab_dir = std::env::temp_dir().join(format!("mortis-tab\tdir-{}", std::process::id()));
+        std::fs::create_dir_all(&tab_dir).unwrap();
+        let cfg_loc = PortageConfig {
+            repos: vec![make_repo("ov", tab_dir.clone(), vec![], vec![])],
+            ..Default::default()
+        };
+        let res = build_hydrate_payload(&cfg_loc, &[ok_item]);
+        let _ = std::fs::remove_dir_all(&tab_dir);
+        assert!(matches!(res, Err(StoreError::Parse { .. })));
     }
 }

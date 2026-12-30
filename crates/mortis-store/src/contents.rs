@@ -11,8 +11,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use mortis_pms::Cpv;
 
-use crate::StoreError;
 use crate::config::join_under;
+use crate::{StoreError, read_file_capped};
+
+/// Upper bound for individual VDB `CONTENTS` files read into memory (64 MiB).
+pub(crate) const MAX_CONTENTS_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Canonical top-level system directories checked for merged-usr / merged-sbin
 /// symlink equivalence when matching paths against VDB `CONTENTS`.
@@ -290,10 +293,12 @@ pub fn read_vdb_contents(root: &Path, cpv: &Cpv) -> Result<Vec<ContentsEntry>, S
         .join(&cpv.category)
         .join(cpv.pf())
         .join("CONTENTS");
-    let bytes = match fs::read(&path) {
+    let bytes = match read_file_capped(&path, MAX_CONTENTS_FILE_BYTES, "VDB CONTENTS") {
         Ok(b) => b,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => return Err(StoreError::Io { path, source }),
+        Err(StoreError::Io { source, .. }) if source.kind() == ErrorKind::NotFound => {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(err),
     };
     let text = String::from_utf8_lossy(&bytes);
     Ok(text.lines().filter_map(parse_contents_line).collect())
@@ -497,7 +502,8 @@ fn scan_category_owners(
             continue;
         };
         let contents_path = ent.path().join("CONTENTS");
-        let Ok(bytes) = fs::read(&contents_path) else {
+        let Ok(bytes) = read_file_capped(&contents_path, MAX_CONTENTS_FILE_BYTES, "VDB CONTENTS")
+        else {
             continue;
         };
         let text = String::from_utf8_lossy(&bytes);

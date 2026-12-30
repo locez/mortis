@@ -11,13 +11,16 @@ use std::time::SystemTime;
 
 use mortis_pms::{Cpv, Slot, parse_iuse, parse_keywords};
 
-use crate::StoreError;
 use crate::config::{PortageConfig, RepoConfig, join_under};
 use crate::digest::HashAlgo;
+use crate::{StoreError, read_file_capped};
 
 use super::{RepoPkg, UncachedEbuild};
 
 const NON_CATEGORY_DIRS: [&str; 5] = ["metadata", "profiles", "eclass", "licenses", "scripts"];
+/// Upper bound for individual `md5-cache`, `/var/cache/edb/dep`, `.ebuild`, and
+/// `.eclass` files read into memory (16 MiB).
+const MAX_CACHE_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
 pub(super) enum ScanMode {
     /// Fast path: `<repo>/metadata/md5-cache/<cat>/<pf>` (zero `.ebuild` walks).
@@ -347,7 +350,12 @@ pub(super) fn lookup_vdb_query(
     let pf = cpv.pf();
     match cache_root {
         RepoCacheRoot::Md5Cache(dir) => {
-            let bytes = fs::read(dir.join(&cpv.category).join(&pf)).ok()?;
+            let bytes = read_file_capped(
+                &dir.join(&cpv.category).join(&pf),
+                MAX_CACHE_FILE_BYTES,
+                "md5-cache",
+            )
+            .ok()?;
             parse_md5_cache_entry(cpv, repo_name, &String::from_utf8_lossy(&bytes)).ok()
         }
         RepoCacheRoot::DepCache {
@@ -365,7 +373,8 @@ pub(super) fn lookup_vdb_query(
             }
             for root in roots.iter().chain(pregen_md5_cache.iter()) {
                 let cache_path = root.join(&cpv.category).join(&pf);
-                let Ok(bytes) = fs::read(&cache_path) else {
+                let Ok(bytes) = read_file_capped(&cache_path, MAX_CACHE_FILE_BYTES, "dep-cache")
+                else {
                     continue;
                 };
                 let text = String::from_utf8_lossy(&bytes);
@@ -498,10 +507,13 @@ fn scan_md5_cache_category(
         let Ok(cpv) = cpv_str.parse::<Cpv>() else {
             continue;
         };
-        let Ok(bytes) = fs::read(&path) else {
-            had_io_error = true;
-            warnings.push(format!("failed to read cache file {}", path.display()));
-            continue;
+        let bytes = match read_file_capped(&path, MAX_CACHE_FILE_BYTES, "md5-cache") {
+            Ok(b) => b,
+            Err(e) => {
+                had_io_error = true;
+                warnings.push(format!("failed to read cache file {}: {e}", path.display()));
+                continue;
+            }
         };
         let text = String::from_utf8_lossy(&bytes);
         match parse_md5_cache_entry(&cpv, &job.repo_name, &text) {
@@ -567,7 +579,9 @@ fn scan_overlay_category(
                 .chain(pregen_md5_cache)
             {
                 let cache_path = cache_root.join(&job.category).join(&pf);
-                let Ok(cache_bytes) = fs::read(&cache_path) else {
+                let Ok(cache_bytes) =
+                    read_file_capped(&cache_path, MAX_CACHE_FILE_BYTES, "dep-cache")
+                else {
                     continue;
                 };
                 let text = String::from_utf8_lossy(&cache_bytes);
@@ -604,20 +618,27 @@ fn scan_overlay_category(
     (pkgs, uncached, warnings)
 }
 
+fn is_valid_eclass_name(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+}
+
 fn lookup_eclass_meta<K: Eq + std::hash::Hash>(
     cache: &mut HashMap<K, Option<EclassMeta>>,
     key: K,
     name: &str,
     eclass_dirs: &[PathBuf],
 ) -> Option<EclassMeta> {
+    if !is_valid_eclass_name(name) {
+        return None;
+    }
     if let Some(cached) = cache.get(&key) {
         return cached.clone();
     }
     let fname = format!("{name}.eclass");
     let computed = eclass_dirs.iter().find_map(|dir| {
         let p = dir.join(&fname);
+        let bytes = read_file_capped(&p, MAX_CACHE_FILE_BYTES, "eclass").ok()?;
         let meta = fs::metadata(&p).ok()?;
-        let bytes = fs::read(&p).ok()?;
         Some(EclassMeta {
             md5: HashAlgo::Md5.hex_digest(&bytes),
             mtime: meta.mtime(),
@@ -663,7 +684,7 @@ fn is_cache_fresh(
     }
 
     let ebuild_fresh = if let Some(expected) = cached_md5 {
-        fs::read(ebuild_path)
+        read_file_capped(ebuild_path, MAX_CACHE_FILE_BYTES, "ebuild")
             .ok()
             .is_some_and(|bytes| expected.eq_ignore_ascii_case(&HashAlgo::Md5.hex_digest(&bytes)))
     } else if let Some(recorded) = cached_mtime {

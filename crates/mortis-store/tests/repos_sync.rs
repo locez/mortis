@@ -84,8 +84,8 @@ fn repos_conf_inherits_default_sync_fields_and_respects_overrides_and_layout() {
             .any(|w| w.contains("pending") && w.contains("does not exist"))
     );
 
-    // Verify `[gentoo]` inherited all `[DEFAULT]` fields and `sync_depth` fell
-    // back to `clone-depth = 1`.
+    // Verify `[gentoo]` inherited all `[DEFAULT]` fields and `sync_depth` stays
+    // independent from `clone-depth` (Portage `repository/config.py:318-319`).
     let g = cfg.repo("gentoo").unwrap();
     assert_eq!(g.sync_type.as_deref(), Some("git"));
     assert_eq!(
@@ -93,7 +93,7 @@ fn repos_conf_inherits_default_sync_fields_and_respects_overrides_and_layout() {
         Some("https://github.com/gentoo-mirror/gentoo.git")
     );
     assert_eq!(g.clone_depth, Some(1));
-    assert_eq!(g.sync_depth, Some(1));
+    assert_eq!(g.sync_depth, None);
     assert_eq!(g.sync_git_verify_commit_signature, Some(true));
     assert_eq!(
         g.sync_openpgp_key_path.as_deref(),
@@ -161,8 +161,47 @@ fn repos_conf_inherits_default_sync_fields_and_respects_overrides_and_layout() {
         p.sync_uri.as_deref(),
         Some("https://example.org/pending.git")
     );
-    assert_eq!(p.sync_depth, Some(1));
+    assert_eq!(p.clone_depth, Some(1));
+    assert_eq!(p.sync_depth, None);
     assert!(p.auto_sync);
+}
+
+#[test]
+fn clone_depth_and_sync_depth_remain_independent() {
+    let tmp = TempRoot::new("depth-independent");
+    let r_clone_only = tmp.0.join("repos/r-clone");
+    let r_sync_only = tmp.0.join("repos/r-sync");
+    let r_both = tmp.0.join("repos/r-both");
+
+    tmp.write(
+        "etc/portage/repos.conf",
+        &format!(
+            concat!(
+                "[DEFAULT]\n",
+                "main-repo = r-clone\n",
+                "[r-clone]\nlocation = {}\nclone-depth = 10\n",
+                "[r-sync]\nlocation = {}\nsync-depth = 3\n",
+                "[r-both]\nlocation = {}\nclone-depth = 10\nsync-depth = 0\n",
+            ),
+            r_clone_only.display(),
+            r_sync_only.display(),
+            r_both.display(),
+        ),
+    );
+
+    let opts = LoadOptions {
+        config_root: tmp.0.clone(),
+        root: tmp.0.clone(),
+        ..Default::default()
+    };
+    let (_, repos, _) = load_sync_repos(&opts).unwrap();
+    let by_name = |name: &str| repos.iter().find(|r| r.name == name).unwrap();
+    assert_eq!(by_name("r-clone").clone_depth, Some(10));
+    assert_eq!(by_name("r-clone").sync_depth, None);
+    assert_eq!(by_name("r-sync").clone_depth, None);
+    assert_eq!(by_name("r-sync").sync_depth, Some(3));
+    assert_eq!(by_name("r-both").clone_depth, Some(10));
+    assert_eq!(by_name("r-both").sync_depth, Some(0));
 }
 
 #[test]

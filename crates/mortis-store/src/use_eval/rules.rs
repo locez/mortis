@@ -554,6 +554,13 @@ pub fn expand_colon_syntax(tokens: &[String]) -> Vec<String> {
     out
 }
 
+/// Matches Portage `portage/package/ebuild/config.py:2909, 2918`: USE wildcard
+/// expansion applies ONLY to `_*`-suffixed tokens (`foo_*` -> prefix `"foo_"`),
+/// never arbitrary `foo*` or bare `*`.
+fn wildcard_underscore_prefix(tok: &str) -> Option<&str> {
+    tok.ends_with("_*").then(|| &tok[..tok.len() - 1])
+}
+
 pub(super) fn apply_use_tokens(
     flags: &mut BTreeSet<String>,
     tokens: &[String],
@@ -567,11 +574,11 @@ pub(super) fn apply_use_tokens(
         if tok == "-*" {
             flags.clear();
         } else if let Some(neg) = tok.strip_prefix('-') {
-            if let Some(prefix) = neg.strip_suffix('*') {
+            if let Some(prefix) = wildcard_underscore_prefix(neg) {
                 flags.retain(|f| !f.starts_with(prefix));
             }
             flags.remove(neg);
-        } else if let Some(prefix) = tok.strip_suffix('*') {
+        } else if let Some(prefix) = wildcard_underscore_prefix(tok) {
             for cand in iuse_effective {
                 if cand.starts_with(prefix) {
                     flags.insert(cand.clone());
@@ -591,7 +598,7 @@ pub(crate) fn apply_simple_incremental<'a>(
         if tok == "-*" {
             set.clear();
         } else if let Some(neg) = tok.strip_prefix('-') {
-            if let Some(prefix) = neg.strip_suffix('*') {
+            if let Some(prefix) = wildcard_underscore_prefix(neg) {
                 set.retain(|f| !f.starts_with(prefix));
             } else {
                 set.remove(neg);

@@ -2,7 +2,6 @@
 //! `PORTAGE_BINHOST` loaders.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::StoreError;
@@ -300,8 +299,15 @@ pub(super) fn load_repos_conf(
         .map(|(k, v)| (k.as_str(), v))
         .collect();
 
-    let mut repos_by_name: BTreeMap<String, BuiltRepo> = BTreeMap::new();
+    let mut direct_repos: Vec<(String, BuiltRepo)> = Vec::new();
+    let mut aliased_repos: Vec<(String, BuiltRepo)> = Vec::new();
     for (section, map) in ini {
+        if !is_valid_repo_name(&section) {
+            warnings.push(format!(
+                "section '{section}' in repos.conf is not a valid PMS repository name; skipping"
+            ));
+            continue;
+        }
         let interp = |s: &str| {
             interp_ini_value(
                 s,
@@ -335,11 +341,52 @@ pub(super) fn load_repos_conf(
                 .layout_repo_name
                 .clone()
                 .or_else(|| read_repo_name(&built.repo.location));
-            if let Some(disk_name) = disk_name
-                && disk_name != built.repo.name
-            {
-                built.repo.name = disk_name;
+            if let Some(disk_name) = disk_name {
+                if !is_valid_repo_name(&disk_name) {
+                    if !include_missing {
+                        warnings.push(format!(
+                            "section '{section}' in repos.conf has invalid repository name '{disk_name}' set inside repository; skipping"
+                        ));
+                        continue;
+                    }
+                    // In sync mode (`load_sync_repos`, matching Portage `_sync_mode`),
+                    // keep the section name so `mortis sync` can repair a corrupted
+                    // on-disk `profiles/repo_name` or `layout.conf`.
+                } else if disk_name != built.repo.name {
+                    // Match Portage `portage/repository/config.py:1091, 1122-1135`:
+                    // reject repos whose on-disk name differs from their
+                    // `repos.conf` section unless the section is in `aliases`
+                    // (except in sync mode, where we keep the section name so
+                    // sync can converge a locally corrupted working tree).
+                    if built.repo.aliases.iter().any(|a| a == &section) {
+                        built.repo.name = disk_name;
+                    } else if !include_missing {
+                        warnings.push(format!(
+                            "section '{section}' in repos.conf has name different from repository name '{disk_name}' set inside repository; skipping"
+                        ));
+                        continue;
+                    }
+                }
             }
+        }
+        if built.repo.name == section {
+            direct_repos.push((section, built));
+        } else {
+            aliased_repos.push((section, built));
+        }
+    }
+
+    // Match Portage `portage/repository/config.py:1137-1170`: register all
+    // unaliased sections first, then aliased renames, and NEVER overwrite an
+    // existing repository entry.
+    let mut repos_by_name: BTreeMap<String, BuiltRepo> = BTreeMap::new();
+    for (section, built) in direct_repos.into_iter().chain(aliased_repos) {
+        if repos_by_name.contains_key(&built.repo.name) {
+            warnings.push(format!(
+                "repository name '{}', defined for section '{}', conflicts with existing repository; skipping",
+                built.repo.name, section
+            ));
+            continue;
         }
         repos_by_name.insert(built.repo.name.clone(), built);
     }
@@ -370,14 +417,39 @@ pub(super) fn load_repos_conf(
         }
     }
 
+    // Register all canonical names before aliases so an alias can never shadow
+    // an existing repository name (`portage/repository/config.py:1143-1166`).
     let mut alias_to_canon: BTreeMap<String, String> = BTreeMap::new();
-    for (canon, built) in &repos_by_name {
+    for canon in repos_by_name.keys() {
         alias_to_canon.insert(canon.clone(), canon.clone());
-        for alias in &built.repo.aliases {
-            alias_to_canon
-                .entry(alias.clone())
-                .or_insert_with(|| canon.clone());
-        }
+    }
+    let canon_names: BTreeSet<String> = repos_by_name.keys().cloned().collect();
+    for (canon, built) in &mut repos_by_name {
+        built.repo.aliases.retain(|alias| {
+            if !is_valid_repo_name(alias) {
+                warnings.push(format!(
+                    "repository '{canon}' declares invalid alias '{alias}'; ignoring"
+                ));
+                return false;
+            }
+            if alias == canon {
+                return false;
+            }
+            if canon_names.contains(alias) {
+                warnings.push(format!(
+                    "repository alias '{alias}', defined for repository '{canon}', overrides existing repository; ignoring"
+                ));
+                return false;
+            }
+            if let Some(existing) = alias_to_canon.get(alias) {
+                warnings.push(format!(
+                    "repository alias '{alias}', defined for repository '{canon}', conflicts with repository '{existing}'; ignoring"
+                ));
+                return false;
+            }
+            alias_to_canon.insert(alias.clone(), canon.clone());
+            true
+        });
     }
     let main_repo = alias_to_canon.get(&main_repo).cloned().unwrap_or(main_repo);
     let has_main = repos_by_name.contains_key(&main_repo);
@@ -490,7 +562,7 @@ fn build_repo_config(
     interp: &impl Fn(&str) -> String,
     warnings: &mut Vec<String>,
 ) -> BuiltRepo {
-    let layout = fs::read_to_string(location.join("metadata/layout.conf"))
+    let layout = read_lossy(&location.join("metadata/layout.conf"))
         .map(|s| parse_kv_file(&s))
         .unwrap_or_default();
     let explicit_priority = get_ini_opt(ini, defaults, "priority").and_then(|s| s.parse().ok());
@@ -546,7 +618,7 @@ fn build_repo_config(
         .get("profile-formats")
         .map(|s| s.split_whitespace().map(str::to_owned).collect())
         .unwrap_or_default();
-    let repo_profiles_eapi = fs::read_to_string(location.join("profiles/eapi"))
+    let repo_profiles_eapi = read_lossy(&location.join("profiles/eapi"))
         .ok()
         .and_then(|s| s.lines().next().map(|l| l.trim().to_owned()))
         .filter(|e| e.parse::<u32>().is_ok_and(|n| n >= 9));
@@ -563,9 +635,7 @@ fn build_repo_config(
     let sync_type = get_ini_opt(ini, defaults, "sync-type").map(str::to_owned);
     let sync_uri = get_ini_opt(ini, defaults, "sync-uri").map(interp);
     let clone_depth = get_ini_opt(ini, defaults, "clone-depth").and_then(|s| s.parse::<u32>().ok());
-    let sync_depth = get_ini_opt(ini, defaults, "sync-depth")
-        .and_then(|s| s.parse::<u32>().ok())
-        .or(clone_depth);
+    let sync_depth = get_ini_opt(ini, defaults, "sync-depth").and_then(|s| s.parse::<u32>().ok());
     let sync_git_verify_commit_signature =
         get_ini_opt(ini, defaults, "sync-git-verify-commit-signature").and_then(parse_ini_bool);
     let sync_openpgp_key_path = get_ini_opt(ini, defaults, "sync-openpgp-key-path")
@@ -687,8 +757,17 @@ pub(super) fn apply_portage_rsync_extra_opts(
     }
 }
 
+/// Validates a repository name against PMS §3.1.5 (`[A-Za-z0-9_][A-Za-z0-9_-]*`).
+fn is_valid_repo_name(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
 fn read_repo_name(location: &Path) -> Option<String> {
-    fs::read_to_string(location.join("profiles/repo_name"))
+    read_lossy(&location.join("profiles/repo_name"))
         .ok()
         .and_then(|s| s.lines().next().map(|l| l.trim().to_owned()))
         .filter(|s| !s.is_empty())

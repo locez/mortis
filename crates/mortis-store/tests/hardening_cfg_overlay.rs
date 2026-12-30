@@ -791,7 +791,7 @@ fn cfg12_repos_conf_eprefix_rsync_extra_opts_repo_name_and_aliases() {
     fx.env_overrides.insert("EPREFIX".into(), "/opt/pfx".into());
     fx.write(
         "opt/pfx/repos/prefixed/metadata/layout.conf",
-        "masters =\nrepo-name = canonical-main\naliases = gentoo-alias\n",
+        "masters =\nrepo-name = canonical-main\naliases = section-name gentoo-alias\n",
     );
     fx.write("opt/pfx/repos/prefixed/profiles/base/eapi", "8\n");
     fx.write(
