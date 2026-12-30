@@ -594,14 +594,34 @@ fn e1_02_03_04_05_06_07_12_sync_tool_and_privdrop_env_hardening() {
         assert_eq!(val, "<unset>", "apply_sync_user_drop failed to scrub {var}");
     }
 
-    // 5. E1-07: non-traversable 0700 TMPDIR falls back to /tmp for another user.
-    let fx = SyncFixture::new("e1-07-tmpdir");
-    let priv_tmp = fx.path("priv-tmp");
-    let open_tmp = fx.path("open-tmp");
+    // 5. E1-07: non-traversable 0700 TMPDIR (leaf or ancestor) falls back to /tmp
+    //    for another user, while a world-traversable dir under /tmp is preserved.
+    //    Anchor under `/tmp` rather than `std::env::temp_dir()` because `emerge src_test`
+    //    points `TMPDIR` inside `0700` `/var/tmp/portage/<cat>/`.
+    struct TmpDirGuard(PathBuf);
+    impl Drop for TmpDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let tmp_root = TmpDirGuard(Path::new("/tmp").join(format!(
+        "mortis-sync-test-e1-07-tmpdir-{}",
+        std::process::id()
+    )));
+    let _ = fs::remove_dir_all(&tmp_root.0);
+    let priv_tmp = tmp_root.0.join("priv-tmp");
+    let open_tmp = tmp_root.0.join("open-tmp");
+    let priv_parent = tmp_root.0.join("priv-parent");
+    let nested_open = priv_parent.join("open-child");
     fs::create_dir_all(&priv_tmp).unwrap();
     fs::create_dir_all(&open_tmp).unwrap();
+    fs::create_dir_all(&nested_open).unwrap();
+    // Explicit 0755 on test root defends against strict umask (e.g. 0077).
+    fs::set_permissions(&tmp_root.0, Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(&priv_tmp, Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(&open_tmp, Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&nested_open, Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&priv_parent, Permissions::from_mode(0o700)).unwrap();
     let other_user = SyncUserSpec {
         uid: current_effective_uid().saturating_add(1),
         gid: 65534,
@@ -611,6 +631,10 @@ fn e1_02_03_04_05_06_07_12_sync_tool_and_privdrop_env_hardening() {
     };
     assert_eq!(
         select_temp_base_for_user(&priv_tmp, Some(&other_user)),
+        PathBuf::from("/tmp")
+    );
+    assert_eq!(
+        select_temp_base_for_user(&nested_open, Some(&other_user)),
         PathBuf::from("/tmp")
     );
     assert_eq!(
