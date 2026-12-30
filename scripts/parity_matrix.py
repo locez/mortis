@@ -1585,38 +1585,105 @@ def _run_safety_matrix_m89_m96(
     (pu_dir_e / "zzz-local").write_text(">=dev-libs/au-ov-1.0 -feat\n")
     _verify_autounmask_to_emerge("M96e-autounmask-write-versioned-specificity-to-emerge", ep96e, ["app-misc/au-ov-app"])
 
-    # M96c & M96d: -arch and empty EAPI 8 LICENSE must NEVER autounmask-write ** or __const__/empty-any-of
+    def _cfg_contains(cfg_path: Path, tok: str) -> bool:
+        if cfg_path.is_file():
+            return tok in cfg_path.read_text()
+        if cfg_path.is_dir():
+            return any(tok in f.read_text() for f in cfg_path.rglob("*") if f.is_file())
+        return False
+
+    emerge_au_base = ["emerge", "-pv", "--color=n", "--ignore-default-opts", "-1", "--dynamic-deps=n"]
+    mortis_au_base = [
+        str(mortis_bin), "weave", "--autounmask-write", "--autounmask-continue=n",
+        "--no-hooks", "--ignore-default-opts", "--json", "-1", "--dynamic-deps=n",
+    ]
+
+    # M96c: KEYWORDS="-<arch>" stacks incrementally to [] (Portage KeywordsManager.getKeywords, KW-2):
+    # - With --autounmask-keep-masks=y (AU-1), BOTH emerge and mortis refuse proposing/writing `**`.
+    # - With default --autounmask=y / --autounmask-write, BOTH propose/write `=app-misc/au-neg-arch-1.0 **`
+    #   and subsequently resolve identically.
     ep96c, repo96c, _ = _init_safety_root(sbase / "m96c", arch, chost, extra_make='ACCEPT_LICENSE="-* MIT"\n')
     _write_ebuild_and_cache(repo96c, "app-misc", "au-neg-arch-1.0", keywords=f"-{arch}")
-    _write_ebuild_and_cache(repo96c, "app-misc", "au-empty-lic-1.0", iuse="ssl", license="|| ( ssl? ( MIT ) )")
-    for tag, target, forbidden_file, forbidden_tok in (
-        ("M96c-autounmask-refuses-minus-arch", "app-misc/au-neg-arch", "package.accept_keywords", "**"),
-        ("M96d-autounmask-refuses-empty-eapi8-license", "app-misc/au-empty-lic", "package.license", "empty-any-of"),
+    tag96c = "M96c-autounmask-minus-arch-and-keep-masks"
+    em_env96c = {**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(ep96c)}
+    expected_kw_line = "=app-misc/au-neg-arch-1.0 **"
+    pak96c = ep96c / "etc/portage/package.accept_keywords"
+
+    pe_keep = run_cmd([*emerge_au_base, "--autounmask=y", "--autounmask-keep-masks=y", "app-misc/au-neg-arch"], env=em_env96c)
+    pau_keep = run_cmd([*mortis_au_base, "--autounmask-keep-masks=y", "app-misc/au-neg-arch"], env=em_env96c)
+    doc_keep = json.loads(pau_keep.stdout)
+    keep_changes = (doc_keep.get("conflict") or {}).get("config_changes") or []
+    keep_leaked = _cfg_contains(pak96c, "**")
+    if (
+        pe_keep.returncode == 0
+        or expected_kw_line in (pe_keep.stdout + pe_keep.stderr)
+        or pau_keep.returncode == 0
+        or doc_keep.get("autounmask_applied")
+        or keep_changes
+        or keep_leaked
     ):
-        base_e = {**clean_env, **nonroot}
-        em_env = {**base_e, "PORTAGE_OVERRIDE_EPREFIX": str(ep96c)}
-        pe = run_cmd(["emerge", "-pv", "--color=n", "--ignore-default-opts", "-1", "--dynamic-deps=n", target], env=em_env)
-        pau = run_cmd(
-            [
-                str(mortis_bin), "weave", "--autounmask-write", "--autounmask-continue=n",
-                "--no-hooks", "--ignore-default-opts", "--json",
-                "-1", "--dynamic-deps=n", target,
-            ],
-            env=em_env,
+        msg = (
+            f"[{tag96c}] --autounmask-keep-masks=y unexpectedly proposed/wrote '**': "
+            f"emerge_rc={pe_keep.returncode} mortis_rc={pau_keep.returncode} "
+            f"applied={doc_keep.get('autounmask_applied')} changes={keep_changes!r} leaked={keep_leaked}"
         )
-        doc = json.loads(pau.stdout)
-        cfg_path = ep96c / "etc/portage" / forbidden_file
-        leaked = False
-        if cfg_path.is_file():
-            leaked = forbidden_tok in cfg_path.read_text()
-        elif cfg_path.is_dir():
-            leaked = any(forbidden_tok in f.read_text() for f in cfg_path.rglob("*") if f.is_file())
-        if pe.returncode == 0 or pau.returncode == 0 or doc.get("autounmask_applied") or leaked:
-            msg = f"[{tag}] unexpected autounmask/accept: emerge_rc={pe.returncode} mortis_rc={pau.returncode} applied={doc.get('autounmask_applied')} leaked={leaked}"
+        print(f"  [FAIL] {msg}")
+        failures.append(msg)
+    else:
+        pe_au = run_cmd([*emerge_au_base, "--autounmask=y", "app-misc/au-neg-arch"], env=em_env96c)
+        pau_au = run_cmd([*mortis_au_base, "app-misc/au-neg-arch"], env=em_env96c)
+        doc_au = json.loads(pau_au.stdout)
+        applied_kw = any(
+            c.get("kind") == "keyword"
+            and c.get("atom") == "=app-misc/au-neg-arch-1.0"
+            and c.get("keyword") == "**"
+            for c in doc_au.get("applied_changes", [])
+        )
+        written_kw = _cfg_contains(pak96c, expected_kw_line)
+        emerge_proposed = expected_kw_line in (pe_au.stdout + pe_au.stderr)
+        if (
+            pe_au.returncode == 0
+            or not emerge_proposed
+            or pau_au.returncode == 0
+            or not doc_au.get("autounmask_applied")
+            or not applied_kw
+            or not written_kw
+        ):
+            msg = (
+                f"[{tag96c}] default --autounmask did not propose/write '**': "
+                f"emerge_rc={pe_au.returncode} emerge_proposed={emerge_proposed} "
+                f"mortis_rc={pau_au.returncode} applied={doc_au.get('autounmask_applied')} "
+                f"applied_kw={applied_kw} written_kw={written_kw}"
+            )
             print(f"  [FAIL] {msg}")
             failures.append(msg)
         else:
-            print(f"  [OK] {tag}: both rejected (emerge rc={pe.returncode}, mortis applied=False, no {forbidden_tok!r} written)")
+            failures.extend(
+                compare_sat_case(
+                    tag96c,
+                    [*emerge_au_base, "app-misc/au-neg-arch"],
+                    [str(mortis_bin), "resolve", "--ignore-default-opts", "--json", "-1", "--dynamic-deps=n", "app-misc/au-neg-arch"],
+                    emerge_env=em_env96c,
+                    mortis_env=em_env96c,
+                    check_repo=True,
+                )
+            )
+
+    # M96d: empty EAPI 8 LICENSE must NEVER autounmask-write __const__/empty-any-of
+    ep96d, repo96d, _ = _init_safety_root(sbase / "m96d", arch, chost, extra_make='ACCEPT_LICENSE="-* MIT"\n')
+    _write_ebuild_and_cache(repo96d, "app-misc", "au-empty-lic-1.0", iuse="ssl", license="|| ( ssl? ( MIT ) )")
+    tag96d = "M96d-autounmask-refuses-empty-eapi8-license"
+    em_env96d = {**clean_env, **nonroot, "PORTAGE_OVERRIDE_EPREFIX": str(ep96d)}
+    pe96d = run_cmd([*emerge_au_base, "app-misc/au-empty-lic"], env=em_env96d)
+    pau96d = run_cmd([*mortis_au_base, "app-misc/au-empty-lic"], env=em_env96d)
+    doc96d = json.loads(pau96d.stdout)
+    leaked96d = _cfg_contains(ep96d / "etc/portage/package.license", "empty-any-of")
+    if pe96d.returncode == 0 or pau96d.returncode == 0 or doc96d.get("autounmask_applied") or leaked96d:
+        msg = f"[{tag96d}] unexpected autounmask/accept: emerge_rc={pe96d.returncode} mortis_rc={pau96d.returncode} applied={doc96d.get('autounmask_applied')} leaked={leaked96d}"
+        print(f"  [FAIL] {msg}")
+        failures.append(msg)
+    else:
+        print(f"  [OK] {tag96d}: both rejected (emerge rc={pe96d.returncode}, mortis applied=False, no 'empty-any-of' written)")
 
     return failures
 
