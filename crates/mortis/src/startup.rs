@@ -314,6 +314,10 @@ pub(crate) enum PreResolvePhase {
 
 /// Runs hook discovery (`fail_closed = euid == 0 || !read_only`) and
 /// `pre-resolve` hooks for a command (`docs/HOOKS.md` §2.1, §2.4, §3.1, §3.4.1).
+///
+/// Initializes `HookContext.root` from `initial_config.root` when Portage
+/// configuration loaded cleanly (honoring `make.conf` `ROOT`, PAR-9) before
+/// falling back to `effective_root_or_slash(&cfg.root)`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_pre_resolve_phase(
     command: &str,
@@ -321,24 +325,23 @@ pub(crate) fn run_pre_resolve_phase(
     no_hooks: bool,
     read_only: bool,
     targets: &[String],
-    initial_config_ok: bool,
+    initial_config: Option<&PortageConfig>,
     output: Output,
     color: ColorChoice,
 ) -> Result<PreResolvePhase, String> {
     let fail_closed = is_effective_root() || !read_only;
     let discovery =
         hook_exec::discover_for_command(&cfg.config_root, no_hooks, fail_closed, color)?;
-    let ctx = HookContext::new(
-        command,
-        effective_root_or_slash(&cfg.root),
-        &cfg.config_root,
-    );
+    let effective_root = initial_config
+        .map(|c| effective_root_or_slash(&c.root))
+        .unwrap_or_else(|| effective_root_or_slash(&cfg.root));
+    let ctx = HookContext::new(command, effective_root, &cfg.config_root);
     match hook_exec::run_pre_resolve(
         &discovery,
         &ctx,
         read_only,
         targets,
-        initial_config_ok,
+        initial_config.is_some(),
         color,
     ) {
         Ok(outcome) => Ok(PreResolvePhase::Continue {
@@ -440,13 +443,14 @@ pub(crate) fn cold_start_writable<A: WritableStartupArgs>(
     }
 
     let (_, _, output, _, color) = args.preflight_fields();
+    let command_label = args.command_label();
     let (discovery, ctx, pre_outcome) = match run_pre_resolve_phase(
-        args.command_label(),
+        command_label,
         cfg,
         args.no_hooks(),
         args.is_read_only(),
         baseline.targets(),
-        initial_config_ok,
+        initial_config.as_ref().ok(),
         output,
         color,
     )? {
@@ -458,7 +462,7 @@ pub(crate) fn cold_start_writable<A: WritableStartupArgs>(
         PreResolvePhase::Stop(code) => return Ok(ColdStartOutcome::Stop(code)),
     };
 
-    let config = if pre_outcome.any_changed || !initial_config_ok {
+    let (config, ctx) = if pre_outcome.any_changed || !initial_config_ok {
         let reloaded = wiring::load_portage_config(cfg)?;
         args = A::replay_defaults(&baseline, &reloaded, preflight_downgraded_pretend);
         if !args.is_read_only() {
@@ -469,9 +473,14 @@ pub(crate) fn cold_start_writable<A: WritableStartupArgs>(
                 return Ok(ColdStartOutcome::Stop(1));
             }
         }
-        reloaded
+        let refreshed_ctx = HookContext::new(
+            command_label,
+            effective_root_or_slash(&reloaded.root),
+            &reloaded.config_root,
+        );
+        (reloaded, refreshed_ctx)
     } else {
-        initial_config.expect("initial_config_ok was true")
+        (initial_config.expect("initial_config_ok was true"), ctx)
     };
 
     Ok(ColdStartOutcome::Ready(Box::new(ColdStartReady {
@@ -509,7 +518,7 @@ pub(crate) fn cold_start_readonly<A>(
         no_hooks,
         read_only,
         targets,
-        initial_config_ok,
+        initial_config.as_ref().ok(),
         output,
         color_of(&args),
     )? {
@@ -521,12 +530,17 @@ pub(crate) fn cold_start_readonly<A>(
         PreResolvePhase::Stop(code) => return Ok(ColdStartOutcome::Stop(code)),
     };
 
-    let config = if pre_outcome.any_changed || !initial_config_ok {
+    let (config, ctx) = if pre_outcome.any_changed || !initial_config_ok {
         let reloaded = wiring::load_portage_config(cfg)?;
         args = replay(&reloaded);
-        reloaded
+        let refreshed_ctx = HookContext::new(
+            command,
+            effective_root_or_slash(&reloaded.root),
+            &reloaded.config_root,
+        );
+        (reloaded, refreshed_ctx)
     } else {
-        initial_config.expect("initial_config_ok was true")
+        (initial_config.expect("initial_config_ok was true"), ctx)
     };
 
     Ok(ColdStartOutcome::Ready(Box::new(ColdStartReady {

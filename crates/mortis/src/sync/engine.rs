@@ -6,26 +6,24 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::fs::{self, OpenOptions, Permissions};
+use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, fchown};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use mortis_exec::EmergeLog;
 use mortis_plan::{RepoSyncResult, RepoSyncStatus, SCHEMA_VERSION, SyncReport};
 use mortis_store::cache::warm_repo_snapshot;
 use mortis_store::config::{LoadOptions, PortageConfig, RepoConfig, load_sync_repos};
 use mortis_store::fuzzy::suggest;
 use mortis_store::hooks::is_effective_root;
 use mortis_store::lock::{LockGuard, is_path_writable};
-use mortis_store::user_db;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 use super::SyncOptions;
 use super::dash::{SyncDashboard, SyncVerboseNotes, write_sync_human, write_sync_json};
 use super::diff::{WARMED_SNAPSHOT_NOTE, capture_pre_sync_baseline, compute_post_sync_diff};
+use super::emerge_log::{SyncEmergeLogger, now_unix_secs};
 use super::git::sync_git;
 use super::postsync::{PostSyncOutcome, run_global_postsync_hooks, run_postsync_hooks};
 use super::proc::{ActiveProcessRegistry, SyncCtx, collect_make_conf_proxy_envs};
@@ -105,101 +103,6 @@ impl StageReporter {
     pub(crate) fn set(&self, stage: &str) {
         self.dash.on_stage(self.index, stage);
     }
-}
-
-/// Best-effort Portage-compatible `emerge.log` sync completion recorder
-/// targeting [`EmergeLog::from_config`]'s resolved path.
-#[derive(Debug)]
-pub(super) struct SyncEmergeLogger {
-    path: PathBuf,
-    last_ts: Mutex<u64>,
-}
-
-impl SyncEmergeLogger {
-    fn from_config(cfg: &PortageConfig) -> Self {
-        Self {
-            path: EmergeLog::from_config(cfg).path().to_path_buf(),
-            last_ts: Mutex::new(0),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn for_path(path: PathBuf) -> Self {
-        Self {
-            path,
-            last_ts: Mutex::new(0),
-        }
-    }
-
-    /// Appends a monotonic `( === sync, === Sync completed for <repo>)` pair
-    /// under Portage's direct `emerge.log` OFD lock (`wantnewlockfile=False`)
-    /// for `qlop -s` / `emlop` parity. Best-effort: unwritable paths, symlinks,
-    /// and non-regular files (e.g. FIFOs) degrade cleanly without following
-    /// symlinks or modifying existing inode permissions/ownership.
-    pub(super) fn log_sync_completed(&self, repo_name: &str, started_ts: u64) {
-        let Ok(mut last) = self.last_ts.lock() else {
-            return;
-        };
-        let end_ts = now_unix_secs();
-        let start = started_ts.max(*last);
-        let end = end_ts.max(start);
-        *last = end;
-
-        if let Some(parent) = self.path.parent()
-            && !parent.as_os_str().is_empty()
-            && fs::create_dir_all(parent).is_err()
-        {
-            return;
-        }
-        // Atomically distinguish fresh creation (`O_CREAT | O_EXCL`) from
-        // opening an existing regular file, refusing symlinks (`O_NOFOLLOW`)
-        // and never blocking on FIFOs (`O_NONBLOCK`).
-        let (mut file, created) = match OpenOptions::new()
-            .append(true)
-            .create_new(true)
-            .mode(0o660)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.path)
-        {
-            Ok(file) => (file, true),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => match OpenOptions::new()
-                .append(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&self.path)
-            {
-                Ok(file) => (file, false),
-                Err(_) => return,
-            },
-            Err(_) => return,
-        };
-        let Ok(meta) = file.metadata() else {
-            return;
-        };
-        if !meta.file_type().is_file() {
-            return;
-        }
-        if created && is_effective_root() {
-            let root = Path::new("/");
-            let uid = user_db::lookup_uid(root, "portage");
-            if let Some(gid) = user_db::lookup_gid(root, "portage") {
-                let _ = fchown(&file, uid, Some(gid));
-            }
-            let _ = file.set_permissions(Permissions::from_mode(0o660));
-        }
-        let Ok(_lock) = LockGuard::acquire_direct(&self.path) else {
-            return;
-        };
-        let entry = format!("{start}:  === sync\n{end}: === Sync completed for {repo_name}\n");
-        let _ = file.write_all(entry.as_bytes());
-        let _ = file.flush();
-    }
-}
-
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
 }
 
 /// Selects repositories to synchronize from `configured` according to
@@ -627,6 +530,35 @@ enum ParallelOutcome {
     Signal { signal_name: &'static str, code: u8 },
 }
 
+fn make_repo_result(
+    repo: &RepoConfig,
+    status: RepoSyncStatus,
+    elapsed_ms: u64,
+    message: Option<String>,
+    warnings: Vec<String>,
+) -> RepoSyncResult {
+    RepoSyncResult {
+        repo: repo.name.clone(),
+        location: repo.location.clone(),
+        sync_type: repo.sync_type.clone(),
+        sync_uri: repo.sync_uri.clone(),
+        status,
+        elapsed_ms,
+        message,
+        warnings,
+    }
+}
+
+fn skipped_cancelled_result(repo: RepoConfig) -> RepoSyncResult {
+    make_repo_result(
+        &repo,
+        RepoSyncStatus::Skipped,
+        0,
+        Some("cancelled".to_owned()),
+        Vec::new(),
+    )
+}
+
 async fn run_parallel_with_signals(
     selected: Vec<RepoConfig>,
     ctx: SyncCtx,
@@ -636,32 +568,35 @@ async fn run_parallel_with_signals(
 ) -> ParallelOutcome {
     let sigs = register_term_signals();
 
+    let total_repos = selected.len();
     let sem = Arc::new(Semaphore::new(jobs));
     let postsync_lock = Arc::new(AsyncMutex::new(()));
-    let mut handles = Vec::with_capacity(selected.len());
+    let mut native_handles = Vec::new();
+    let mut emaint_repos = Vec::new();
 
+    // Partition native (`git`, direct `rsync`) and `emaint`-delegated repos:
+    // `emaint sync -r <repo>` unconditionally executes `/etc/portage/postsync.d/*`
+    // at completion (`portage/emaint/modules/sync/sync.py:249-250`). Running all
+    // native repos first in parallel and then serializing `emaint` repos prevents
+    // `postsync.d/*` from firing mid-sync while native repos are still running or
+    // overlapping concurrently across multiple `emaint` invocations (PAR-8).
     for (index, repo) in selected.into_iter().enumerate() {
+        if uses_emaint_backend(&repo, &ctx) {
+            emaint_repos.push((index, repo));
+            continue;
+        }
         let sem = Arc::clone(&sem);
         let postsync_lock = Arc::clone(&postsync_lock);
         let emerge_log = Arc::clone(&emerge_log);
         let hooks_only = repo.sync_hooks_only_on_change;
         let ctx = ctx.clone();
         let dash = dash.clone();
-        handles.push(tokio::spawn(async move {
+        native_handles.push(tokio::spawn(async move {
             let _permit = sem.acquire_owned().await;
             if ctx.procs.is_cancelled() {
                 return (
                     index,
-                    RepoSyncResult {
-                        repo: repo.name,
-                        location: repo.location,
-                        sync_type: repo.sync_type,
-                        sync_uri: repo.sync_uri,
-                        status: RepoSyncStatus::Skipped,
-                        elapsed_ms: 0,
-                        message: Some("cancelled".to_owned()),
-                        warnings: Vec::new(),
-                    },
+                    skipped_cancelled_result(repo),
                     Vec::new(),
                     false,
                     hooks_only,
@@ -683,11 +618,35 @@ async fn run_parallel_with_signals(
 
     let procs = Arc::clone(&ctx.procs);
     let wait_all = async move {
-        let mut indexed = Vec::with_capacity(handles.len());
-        for handle in handles {
+        let mut indexed = Vec::with_capacity(total_repos);
+        for handle in native_handles {
             if let Ok(item) = handle.await {
                 indexed.push(item);
             }
+        }
+        for (index, repo) in emaint_repos {
+            let hooks_only = repo.sync_hooks_only_on_change;
+            if ctx.procs.is_cancelled() {
+                indexed.push((
+                    index,
+                    skipped_cancelled_result(repo),
+                    Vec::new(),
+                    false,
+                    hooks_only,
+                ));
+                continue;
+            }
+            let (res, notes, ran_via_emaint) = sync_one_repo(
+                index,
+                &repo,
+                &ctx,
+                &dash,
+                &postsync_lock,
+                &emerge_log,
+                hooks_only,
+            )
+            .await;
+            indexed.push((index, res, notes, ran_via_emaint, hooks_only));
         }
         indexed.sort_by_key(|(idx, _, _, _, _)| *idx);
         let mut results = Vec::with_capacity(indexed.len());
@@ -708,10 +667,11 @@ async fn run_parallel_with_signals(
             per_repo_notes.push(notes);
         }
 
-        // `emaint sync -r <repo>` already runs `/etc/portage/postsync.d/*`
-        // internally whenever hooks are enabled for that repo; run global
-        // `postsync.d/*` once here only when at least one native repo triggered
-        // hooks AND no `emaint` invocation already executed global `postsync.d`.
+        // All native repos completed before any `emaint` repo ran, so if an
+        // `emaint` invocation ran global `postsync.d/*` it already observed
+        // every updated native repo; otherwise run global `postsync.d/*` once
+        // here (covering native-only syncs and mixed runs where `emaint`
+        // failed or skipped hooks via `sync-hooks-only-on-change`).
         let global_postsync =
             if any_native_hooks_enabled && !any_emaint_ran_global && !ctx.procs.is_cancelled() {
                 let out = run_global_postsync_hooks(&ctx, |script| {
@@ -833,16 +793,13 @@ async fn sync_one_repo(
             Ok(None) => {
                 dash.on_finished(index, RepoSyncStatus::Skipped);
                 return (
-                    RepoSyncResult {
-                        repo: repo.name.clone(),
-                        location: repo.location.clone(),
-                        sync_type: repo.sync_type.clone(),
-                        sync_uri: repo.sync_uri.clone(),
-                        status: RepoSyncStatus::Skipped,
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                        message: Some("cancelled".to_owned()),
-                        warnings: Vec::new(),
-                    },
+                    make_repo_result(
+                        repo,
+                        RepoSyncStatus::Skipped,
+                        started.elapsed().as_millis() as u64,
+                        Some("cancelled".to_owned()),
+                        Vec::new(),
+                    ),
                     Vec::new(),
                     false,
                 );
@@ -850,16 +807,13 @@ async fn sync_one_repo(
             Err(err) => {
                 dash.on_finished(index, RepoSyncStatus::Failed);
                 return (
-                    RepoSyncResult {
-                        repo: repo.name.clone(),
-                        location: repo.location.clone(),
-                        sync_type: repo.sync_type.clone(),
-                        sync_uri: repo.sync_uri.clone(),
-                        status: RepoSyncStatus::Failed,
-                        elapsed_ms: started.elapsed().as_millis() as u64,
-                        message: Some(err),
-                        warnings: Vec::new(),
-                    },
+                    make_repo_result(
+                        repo,
+                        RepoSyncStatus::Failed,
+                        started.elapsed().as_millis() as u64,
+                        Some(err),
+                        Vec::new(),
+                    ),
                     Vec::new(),
                     false,
                 );
@@ -941,16 +895,13 @@ async fn sync_one_repo(
 
     dash.on_finished(index, status);
     (
-        RepoSyncResult {
-            repo: repo.name.clone(),
-            location: repo.location.clone(),
-            sync_type: repo.sync_type.clone(),
-            sync_uri: repo.sync_uri.clone(),
+        make_repo_result(
+            repo,
             status,
-            elapsed_ms: started.elapsed().as_millis() as u64,
+            started.elapsed().as_millis() as u64,
             message,
             warnings,
-        },
+        ),
         notes,
         ran_via_emaint,
     )

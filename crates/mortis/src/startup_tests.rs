@@ -328,3 +328,50 @@ fn e2_07_root_normalization_collapses_empty_whitespace_relative_and_slashes() {
     assert_eq!(loaded_explicit.root, PathBuf::from("/"));
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn par9_run_pre_resolve_phase_uses_initial_config_root_when_loaded() {
+    let cfg = SolverConfig {
+        config_root: PathBuf::from("/nonexistent-mortis-par9-cfg"),
+        root: PathBuf::new(),
+        repo_overrides: Vec::new(),
+    };
+    let loaded = PortageConfig {
+        config_root: cfg.config_root.clone(),
+        root: PathBuf::from("/mnt/make-conf-stage3"),
+        ..PortageConfig::default()
+    };
+
+    // When `initial_config` loaded with `make.conf` `ROOT`, `HookContext.root` MUST reflect it.
+    let PreResolvePhase::Continue { ctx, .. } = run_pre_resolve_phase(
+        "weave",
+        &cfg,
+        true,
+        true,
+        &[],
+        Some(&loaded),
+        Output::Human,
+        ColorChoice::Never,
+    )
+    .unwrap() else {
+        panic!("expected Continue");
+    };
+    assert_eq!(ctx.root, PathBuf::from("/mnt/make-conf-stage3"));
+    assert_eq!(ctx.config_root, cfg.config_root);
+
+    // Cold-start fallback (initial_config = None) falls back cleanly to "/".
+    let PreResolvePhase::Continue { ctx: cold_ctx, .. } = run_pre_resolve_phase(
+        "weave",
+        &cfg,
+        true,
+        true,
+        &[],
+        None,
+        Output::Human,
+        ColorChoice::Never,
+    )
+    .unwrap() else {
+        panic!("expected Continue");
+    };
+    assert_eq!(cold_ctx.root, PathBuf::from("/"));
+}

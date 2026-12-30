@@ -561,3 +561,137 @@ fn sync_ctx_propagates_eprefix_and_baseline_reads_prefixed_edb_dep() {
         baseline.packages
     );
 }
+
+#[test]
+fn par8_mixed_emaint_and_native_sync_runs_global_postsync_after_all_repos_and_serializes_emaint() {
+    let fx = SyncFixture::new("par8-mixed-global");
+    let (uri, _, work) = fx.init_bare_git_repo("overlay");
+    let loc_git = fx.path("repos/overlay");
+    let loc_web1 = fx.path("repos/web1");
+    let loc_web2 = fx.path("repos/web2");
+    let timeline = fx.path("timeline.log");
+    let repo_hook_done = fx.path("git-repo-hook.done");
+    let emaint_lock = fx.path("emaint-active.lockdir");
+
+    // 1. Slow native `repo.postsync.d` (80 ms) writes `git-repo-hook.done` and logs to `timeline`.
+    //    Fast mock `emaint` runs `postsync.d` and checks that BOTH the native git repo's
+    //    synced file AND its `repo.postsync.d` marker ALREADY EXIST before `emaint` runs!
+    fx.write_script(
+        "etc/portage/repo.postsync.d/10-slow-native",
+        &format!(
+            "#!/bin/sh\n/bin/sleep 0.08\necho done > '{}'\necho \"repo-hook:$1\" >> '{}'\n",
+            repo_hook_done.display(),
+            timeline.display(),
+        ),
+        true,
+    );
+    fx.write_script(
+        "etc/portage/postsync.d/10-global",
+        &format!(
+            "#!/bin/sh\necho 'mortis-global' >> '{}'\n",
+            timeline.display()
+        ),
+        true,
+    );
+
+    let mock_bin = fx.path("mock-bin");
+    fx.write_script(
+        "mock-bin/emaint",
+        &format!(
+            "#!/bin/sh\n\
+             if ! mkdir '{ld}' 2>/dev/null; then\n\
+               echo 'EMAINT_CONCURRENT_OVERLAP' >&2\n\
+               exit 99\n\
+             fi\n\
+             /bin/sleep 0.04\n\
+             if [ -f '{git_file}' ] && [ -f '{hook_done}' ]; then\n\
+               echo \"emaint-global:$3:native-ready\" >> '{tl}'\n\
+             else\n\
+               echo \"emaint-global:$3:PREMATURE\" >> '{tl}'\n\
+             fi\n\
+             rmdir '{ld}'\n\
+             echo 'Sync complete'\n",
+            ld = emaint_lock.display(),
+            git_file = loc_git.join("profiles/repo_name").display(),
+            hook_done = repo_hook_done.display(),
+            tl = timeline.display(),
+        ),
+        true,
+    );
+
+    // Put `web1` and `web2` BEFORE `overlay` in repos.conf and use `-j 4` to prove
+    // scheduling finishes native `overlay` BEFORE spawning serialized `emaint` repos.
+    fx.write_repos_conf(
+        "mixed.conf",
+        &format!(
+            "[DEFAULT]\nmain-repo = web1\n\n\
+             [web1]\nlocation = {}\nsync-type = webrsync\n\n\
+             [web2]\nlocation = {}\nsync-type = webrsync\n\n\
+             [overlay]\nlocation = {}\nsync-type = git\nsync-uri = {uri}\n",
+            loc_web1.display(),
+            loc_web2.display(),
+            loc_git.display(),
+        ),
+    );
+    let mut opts = fx.sync_opts();
+    opts.jobs = 4;
+    let SyncRunOutcome::Completed { report: r1, .. } =
+        execute_sync(&opts, false, Some(prepend_path_dir(&mock_bin))).unwrap()
+    else {
+        panic!("expected Completed");
+    };
+    assert!(r1.is_success(), "{r1:?}");
+    let repo_order: Vec<&str> = r1.repos.iter().map(|r| r.repo.as_str()).collect();
+    assert_eq!(repo_order, vec!["web1", "overlay", "web2"]);
+    let events: Vec<String> = fs::read_to_string(&timeline)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            "repo-hook:overlay".to_owned(),
+            "emaint-global:web1:native-ready".to_owned(),
+            "emaint-global:web2:native-ready".to_owned(),
+        ],
+        "native repo + repo.postsync.d must finish before emaint runs global postsync.d"
+    );
+
+    // 2. When `emaint` skips global hooks (`sync-hooks-only-on-change = yes` + UpToDate)
+    //    or fails while native `overlay` updates, mortis MUST run global `postsync.d` once
+    //    after all repos finish.
+    let _ = fs::remove_file(&timeline);
+    fx.commit_and_push(&work, "updated.txt", "v2\n", "v2");
+    fx.write_script(
+        "mock-bin/emaint",
+        "#!/bin/sh\necho 'Already up to date.'\nexit 0\n",
+        true,
+    );
+    fx.write_repos_conf(
+        "mixed.conf",
+        &format!(
+            "[DEFAULT]\nmain-repo = web1\n\n\
+             [web1]\nlocation = {}\nsync-type = webrsync\nsync-hooks-only-on-change = yes\n\n\
+             [overlay]\nlocation = {}\nsync-type = git\nsync-uri = {uri}\n",
+            loc_web1.display(),
+            loc_git.display(),
+        ),
+    );
+    let SyncRunOutcome::Completed { report: r2, .. } =
+        execute_sync(&opts, false, Some(prepend_path_dir(&mock_bin))).unwrap()
+    else {
+        panic!("expected Completed");
+    };
+    assert!(r2.is_success(), "{r2:?}");
+    let events2: Vec<String> = fs::read_to_string(&timeline)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        events2,
+        vec!["repo-hook:overlay".to_owned(), "mortis-global".to_owned()],
+        "global postsync.d must run when emaint skipped hooks on unchanged repo"
+    );
+}

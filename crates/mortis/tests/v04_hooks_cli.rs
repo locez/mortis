@@ -682,3 +682,187 @@ fn e3_03_cli_hook_scrubs_bash_env_bash_func_and_aligns_roots() {
         format!("unset|unset|{}|{}", fx.root_str(), fx.root_str())
     );
 }
+
+#[test]
+fn par9_make_conf_root_propagates_and_refreshes_across_lifecycle_hooks() {
+    let fx = CliFixture::with_portage("v04-hooks", "par9-makeconf-root");
+    fx.add_pkg("app-misc", "ok-1.0", "amd64", "MIT", "", "");
+    fx.add_pkg("app-misc", "kw-1.0", "~amd64", "MIT", "", "");
+
+    let stage1 = fx.dir.join("stage-root-1");
+    let stage2 = fx.dir.join("stage-root-2");
+    for stage in [&stage1, &stage2] {
+        fs::create_dir_all(stage.join("var/db/pkg/app-misc/orphan-1.0")).unwrap();
+        let vdb = stage.join("var/db/pkg/app-misc/orphan-1.0");
+        fs::write(vdb.join("SLOT"), "0\n").unwrap();
+        fs::write(vdb.join("EAPI"), "8\n").unwrap();
+        fs::write(vdb.join("DEFINED_PHASES"), "-\n").unwrap();
+        fs::write(vdb.join("CONTENTS"), "").unwrap();
+        fs::write(vdb.join("repository"), "test\n").unwrap();
+        fs::create_dir_all(stage.join("var/lib/portage")).unwrap();
+        fs::write(stage.join("var/lib/portage/world"), "app-misc/orphan\n").unwrap();
+    }
+
+    // Configure ROOT strictly in make.conf (no --root CLI flag, no ROOT env var).
+    fs::write(
+        fx.dir.join("etc/portage/make.conf"),
+        format!(
+            "ACCEPT_KEYWORDS=\"amd64\"\nACCEPT_LICENSE=\"@FREE\"\nROOT=\"{}\"\n",
+            stage1.display()
+        ),
+    )
+    .unwrap();
+
+    let pre_log = fx.dir.join("pre.json");
+    let pre_env = fx.dir.join("pre.env");
+    let cw_log = fx.dir.join("cw.json");
+    let cw_env = fx.dir.join("cw.env");
+    let post_log = fx.dir.join("post.json");
+    let post_env = fx.dir.join("post.env");
+
+    let pre_script = fx.write_script(
+        "bin/pre-root",
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             cat > '{log}'\n\
+             printf '%s|%s\\n' \"$MORTIS_ROOT\" \"$ROOT\" > '{env}'\n\
+             printf '{{\"ok\":true,\"changed\":false}}\\n'\n",
+            log = pre_log.display(),
+            env = pre_env.display(),
+        ),
+    );
+    let cw_script = fx.write_script(
+        "bin/cw-root",
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             cat > '{log}'\n\
+             printf '%s|%s\\n' \"$MORTIS_ROOT\" \"$ROOT\" > '{env}'\n\
+             printf '{{\"ok\":false,\"message\":\"stop after capture\"}}\\n'\n",
+            log = cw_log.display(),
+            env = cw_env.display(),
+        ),
+    );
+    let post_script = fx.write_script(
+        "bin/post-root",
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             cat > '{log}'\n\
+             printf '%s|%s\\n' \"$MORTIS_ROOT\" \"$ROOT\" > '{env}'\n\
+             printf '{{\"ok\":true}}\\n'\n",
+            log = post_log.display(),
+            env = post_env.display(),
+        ),
+    );
+    fx.write_hook_conf(
+        "10-root-check.conf",
+        &format!(
+            "[hook]\nname = pre-check\nevents = pre-resolve\ncommand = {}\n",
+            pre_script.display()
+        ),
+    );
+    fx.write_hook_conf(
+        "20-cw-check.conf",
+        &format!(
+            "[hook]\nname = cw-check\nevents = config-writer\ncommand = {}\n",
+            cw_script.display()
+        ),
+    );
+    fx.write_hook_conf(
+        "30-post-check.conf",
+        &format!(
+            "[hook]\nname = post-check\nevents = post-prune\ncommand = {}\n",
+            post_script.display()
+        ),
+    );
+
+    let cfg_str = fx.root_str();
+    let s1_str = stage1.to_str().unwrap();
+    let s2_str = stage2.to_str().unwrap();
+
+    // 1. `resolve --config-root <cfg>` (no --root): `pre-resolve` receives `make.conf` ROOT (`stage1`).
+    let res = fx.run(
+        &["resolve", "--config-root", cfg_str, "--json", "app-misc/ok"],
+        &[],
+    );
+    assert_eq!(
+        res.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let pre_req: Value = serde_json::from_str(&fs::read_to_string(&pre_log).unwrap()).unwrap();
+    assert_eq!(pre_req["root"], s1_str);
+    assert_eq!(
+        fs::read_to_string(&pre_env).unwrap().trim(),
+        format!("{s1_str}|{s1_str}")
+    );
+
+    // 2. `weave --config-root <cfg> --autounmask-write` (no --root): BOTH `pre-resolve` and
+    //    `config-writer` receive `make.conf` ROOT (`stage1`).
+    let wv = fx.run(
+        &[
+            "weave",
+            "--config-root",
+            cfg_str,
+            "--autounmask-write",
+            "--json",
+            "app-misc/kw",
+        ],
+        &[],
+    );
+    assert_eq!(wv.status.code(), Some(1));
+    let cw_req: Value = serde_json::from_str(&fs::read_to_string(&cw_log).unwrap()).unwrap();
+    assert_eq!(cw_req["root"], s1_str);
+    assert_eq!(
+        fs::read_to_string(&cw_env).unwrap().trim(),
+        format!("{s1_str}|{s1_str}")
+    );
+
+    // 3. When `pre-resolve` rewrites `make.conf` `ROOT` from `stage1` -> `stage2` and returns
+    //    `changed: true`, `HookContext.root` MUST refresh from `reloaded.root` so `post-prune`
+    //    receives `stage2` (while `pre-resolve` saw `stage1`).
+    fx.write_script(
+        "bin/pre-root",
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             cat > '{log}'\n\
+             printf '%s|%s\\n' \"$MORTIS_ROOT\" \"$ROOT\" > '{env}'\n\
+             printf 'ACCEPT_KEYWORDS=\"amd64\"\\nACCEPT_LICENSE=\"@FREE\"\\nROOT=\"{s2}\"\\n' > '{mc}'\n\
+             printf '{{\"ok\":true,\"changed\":true}}\\n'\n",
+            log = pre_log.display(),
+            env = pre_env.display(),
+            s2 = s2_str,
+            mc = fx.dir.join("etc/portage/make.conf").display(),
+        ),
+    );
+
+    let pr = fx.run(
+        &["prune", "--config-root", cfg_str, "--json", "orphan"],
+        &[],
+    );
+    assert_eq!(
+        pr.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&pr.stdout),
+        String::from_utf8_lossy(&pr.stderr)
+    );
+    let pre_pr_req: Value = serde_json::from_str(&fs::read_to_string(&pre_log).unwrap()).unwrap();
+    assert_eq!(pre_pr_req["root"], s1_str);
+    let post_pr_req: Value = serde_json::from_str(&fs::read_to_string(&post_log).unwrap()).unwrap();
+    assert_eq!(
+        post_pr_req["root"], s2_str,
+        "post-prune must receive refreshed reloaded.root after pre-resolve changed make.conf ROOT"
+    );
+    assert_eq!(
+        fs::read_to_string(&post_env).unwrap().trim(),
+        format!("{s2_str}|{s2_str}")
+    );
+    // Verify prune actually unmerged from stage2 (leaving stage1 intact).
+    assert!(!stage2.join("var/db/pkg/app-misc/orphan-1.0").exists());
+    assert!(stage1.join("var/db/pkg/app-misc/orphan-1.0").exists());
+}

@@ -907,3 +907,147 @@ fn non_root_unwritable_repo_fails_preflight_before_spawning_workers() {
         "git must NOT be spawned when write preflight fails"
     );
 }
+
+#[test]
+fn par14_postsync_discovers_nested_subdirs_recursively_in_portage_order_skipping_vcs_and_dir_symlinks()
+ {
+    use std::os::unix::fs::symlink;
+
+    let fx = SyncFixture::new("par14-recursive-postsync");
+    let (uri, _, _) = fx.init_bare_git_repo("rec");
+    let loc = fx.path("repos/rec");
+    let repo_log = fx.path("repo-hooks.log");
+    let global_log = fx.path("global-hooks.log");
+
+    // External directory & file to verify symlinked regular script works while
+    // symlinked directory (and parent cycle) are NEVER traversed.
+    let outside_dir = fx.path("outside-dir");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fx.write_script(
+        "outside-dir/00-escape",
+        &format!("#!/bin/sh\necho ESCAPED >> '{}'\n", global_log.display()),
+        true,
+    );
+    let sym_target = fx.write_script(
+        "external-hook.sh",
+        &format!("#!/bin/sh\necho '18-sym' >> '{}'\n", global_log.display()),
+        true,
+    );
+
+    // Populate nested structure in `postsync.d` matching Portage `_recursive_file_list`:
+    // sorted DFS pre-order puts `10-sub/*` BEFORE `10-sub-after`.
+    for (rel, tag, exec) in [
+        ("etc/portage/postsync.d/05-top", "05-top", true),
+        ("etc/portage/postsync.d/10-sub/01-a", "10-sub/01-a", true),
+        (
+            "etc/portage/postsync.d/10-sub/02-deep/10-x",
+            "10-sub/02-deep/10-x",
+            true,
+        ),
+        ("etc/portage/postsync.d/10-sub/05-b", "10-sub/05-b", true),
+        ("etc/portage/postsync.d/10-sub/06-noexec", "noexec", false),
+        (
+            "etc/portage/postsync.d/10-sub/.hidden-dir/01-nope",
+            "hidden-dir",
+            true,
+        ),
+        ("etc/portage/postsync.d/10-sub/10-backup~", "backup", true),
+        ("etc/portage/postsync.d/10-sub-after", "10-sub-after", true),
+        ("etc/portage/postsync.d/CVS/01-vcs", "vcs-cvs", true),
+        ("etc/portage/postsync.d/RCS/01-vcs", "vcs-rcs", true),
+        ("etc/portage/postsync.d/SCCS/01-vcs", "vcs-sccs", true),
+        ("etc/portage/postsync.d/.git/01-vcs", "vcs-git", true),
+        ("etc/portage/postsync.d/20-last", "20-last", true),
+    ] {
+        fx.write_script(
+            rel,
+            &format!("#!/bin/sh\necho '{tag}' >> '{}'\n", global_log.display()),
+            exec,
+        );
+    }
+    symlink(
+        &outside_dir,
+        fx.path("etc/portage/postsync.d/15-escape-dir"),
+    )
+    .unwrap();
+    symlink("..", fx.path("etc/portage/postsync.d/10-sub/99-loop")).unwrap();
+    symlink(&sym_target, fx.path("etc/portage/postsync.d/18-sym-script")).unwrap();
+
+    // Also populate nested hook in `repo.postsync.d`.
+    fx.write_script(
+        "etc/portage/repo.postsync.d/nested/10-inner",
+        &format!(
+            "#!/bin/sh\necho \"nested|$1|$3\" >> '{}'\n",
+            repo_log.display()
+        ),
+        true,
+    );
+
+    let global_found = discover_global_postsync_scripts(&fx.root).unwrap();
+    let global_rel: Vec<String> = global_found
+        .iter()
+        .map(|p| {
+            p.strip_prefix(fx.path("etc/portage/postsync.d"))
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    assert_eq!(
+        global_rel,
+        vec![
+            "05-top",
+            "10-sub/01-a",
+            "10-sub/02-deep/10-x",
+            "10-sub/05-b",
+            "10-sub-after",
+            "18-sym-script",
+            "20-last",
+        ]
+    );
+
+    let repo_found = discover_postsync_scripts(&fx.root).unwrap();
+    assert_eq!(
+        repo_found,
+        vec![fx.path("etc/portage/repo.postsync.d/nested/10-inner")]
+    );
+
+    fx.write_repos_conf(
+        "rec.conf",
+        &format!(
+            "[DEFAULT]\nmain-repo = rec\n\n\
+             [rec]\nlocation = {}\nsync-type = git\nsync-uri = {uri}\n",
+            loc.display(),
+        ),
+    );
+    let SyncRunOutcome::Completed {
+        report,
+        global_postsync_failures,
+        ..
+    } = execute_sync(&fx.sync_opts(), false, None).unwrap()
+    else {
+        panic!("expected Completed");
+    };
+    assert!(report.is_success() && global_postsync_failures.is_empty());
+    assert_eq!(
+        fs::read_to_string(&repo_log).unwrap().trim(),
+        format!("nested|rec|{}", loc.display())
+    );
+    let ran_global: Vec<String> = fs::read_to_string(&global_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        ran_global,
+        vec![
+            "05-top",
+            "10-sub/01-a",
+            "10-sub/02-deep/10-x",
+            "10-sub/05-b",
+            "10-sub-after",
+            "18-sym",
+            "20-last",
+        ]
+    );
+}

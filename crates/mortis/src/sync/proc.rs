@@ -268,12 +268,11 @@ impl SyncCtx {
         if tool_env.wants_portage_roots() {
             apply_portage_root_env(&mut std_cmd, &self.config_root, &self.root, &self.eprefix);
         }
-        if is_effective_root()
-            && let Some(user) = sync_user
-        {
+        let effective_root = is_effective_root();
+        if effective_root && let Some(user) = sync_user {
             apply_sync_user_drop(&mut std_cmd, user, 0, true);
         }
-        apply_tool_env(&mut std_cmd, tool_env);
+        apply_tool_env(&mut std_cmd, tool_env, effective_root);
         if tool_env.wants_proxy_envs() {
             for (k, v) in &self.proxy_envs {
                 std_cmd.env(k, v);

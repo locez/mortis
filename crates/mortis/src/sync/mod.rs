@@ -5,6 +5,7 @@
 
 mod dash;
 mod diff;
+mod emerge_log;
 mod engine;
 mod env;
 mod git;
@@ -13,6 +14,7 @@ mod git_verify;
 mod postsync;
 mod proc;
 mod rsync;
+mod rsync_stage;
 
 #[cfg(test)]
 mod tests;

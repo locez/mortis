@@ -16,7 +16,8 @@ use std::process::Command;
 
 use mortis_plan::RepoSyncStatus;
 
-use super::engine::{SyncEmergeLogger, SyncRunOutcome, execute_sync, resolve_fallback_eprefix};
+use super::emerge_log::SyncEmergeLogger;
+use super::engine::{SyncRunOutcome, execute_sync, resolve_fallback_eprefix};
 use super::git_fastpath::{build_git_ls_remote_args, parse_tracking_remote_ref};
 use super::git_verify::{
     EPHEMERAL_GPG_CONF, GIT_SECURITY_CONFIG, build_git_repo_prefix, build_git_verify_commit_args,
@@ -363,6 +364,16 @@ fn s08_postsync_root_safety_fails_closed_on_untrusted_dir_and_symlinks() {
             .unwrap()
             .is_empty()
     );
+
+    // Nested unsafe subdirectory inside postsync.d also fails closed under root safety.
+    let nested_dir = hook_dir.join("sub");
+    fs::create_dir_all(&nested_dir).unwrap();
+    fs::set_permissions(&nested_dir, Permissions::from_mode(0o777)).unwrap();
+    let nested_err = discover_executable_scripts_with(&hook_dir, true).unwrap_err();
+    assert!(
+        nested_err.contains("unsafe postsync"),
+        "expected fail-closed nested dir security error, got: {nested_err}"
+    );
 }
 
 #[test]
@@ -477,7 +488,8 @@ fn e1_02_03_04_05_06_07_12_sync_tool_and_privdrop_env_hardening() {
     for v in git_vars {
         git_cmd.env(v, "poisoned");
     }
-    apply_tool_env(&mut git_cmd, ToolEnv::Git);
+    git_cmd.env("GIT_CONFIG_NOSYSTEM", "0");
+    apply_tool_env(&mut git_cmd, ToolEnv::Git, false);
     let got_git = run_sh(git_cmd, &git_vars);
     for (var, val) in git_vars.iter().zip(got_git.iter()) {
         if *var == "GIT_CONFIG_GLOBAL" {
@@ -500,24 +512,27 @@ fn e1_02_03_04_05_06_07_12_sync_tool_and_privdrop_env_hardening() {
         );
     }
 
-    // 2. ToolEnv::Rsync scrubs RSYNC_CONNECT_PROG/ICONV/PROTECT_ARGS while preserving RSYNC_PROXY.
+    // 2. ToolEnv::Rsync scrubs RSYNC_CONNECT_PROG/ICONV/PROTECT_ARGS/RSYNC_RSH
+    //    while preserving RSYNC_PROXY (E1-06 / SEC-6).
     let rsync_vars = [
         "RSYNC_CONNECT_PROG",
         "RSYNC_ICONV",
         "RSYNC_PROTECT_ARGS",
+        "RSYNC_RSH",
         "RSYNC_PROXY",
     ];
     let mut rsync_cmd = Command::new("/bin/sh");
     for v in rsync_vars {
         rsync_cmd.env(v, "val");
     }
-    apply_tool_env(&mut rsync_cmd, ToolEnv::Rsync);
+    apply_tool_env(&mut rsync_cmd, ToolEnv::Rsync, false);
     assert_eq!(
         run_sh(rsync_cmd, &rsync_vars),
-        vec!["<unset>", "<unset>", "<unset>", "val"]
+        vec!["<unset>", "<unset>", "<unset>", "<unset>", "val"]
     );
 
-    // 3. ToolEnv::Gemato & ToolEnv::Emaint scrub Python & GPG hijack vars and pin safe Python flags.
+    // 3. ToolEnv::Gemato & ToolEnv::Emaint scrub Python & GPG hijack vars (incl. EPYTHON)
+    //    and pin safe Python flags (`PYTHONNOUSERSITE`, `PYTHONDONTWRITEBYTECODE`, `PYTHONSAFEPATH`).
     let py_gpg_vars = [
         "PYTHONPATH",
         "PYTHONHOME",
@@ -530,6 +545,7 @@ fn e1_02_03_04_05_06_07_12_sync_tool_and_privdrop_env_hardening() {
         "PYTHONPROFILEIMPORTTIME",
         "PYTHONDEVMODE",
         "PYTHONBREAKPOINT",
+        "EPYTHON",
         "GNUPG",
         "GNUPGCONF",
         "GNUPGHOME",
@@ -538,16 +554,20 @@ fn e1_02_03_04_05_06_07_12_sync_tool_and_privdrop_env_hardening() {
         "PINENTRY_USER_DATA",
         "PYTHONNOUSERSITE",
         "PYTHONDONTWRITEBYTECODE",
+        "PYTHONSAFEPATH",
     ];
     for tool in [ToolEnv::Gemato, ToolEnv::Emaint] {
         let mut cmd = Command::new("/bin/sh");
         for v in py_gpg_vars {
             cmd.env(v, "poisoned");
         }
-        apply_tool_env(&mut cmd, tool);
+        apply_tool_env(&mut cmd, tool, false);
         let got = run_sh(cmd, &py_gpg_vars);
         for (var, val) in py_gpg_vars.iter().zip(got.iter()) {
-            if *var == "PYTHONNOUSERSITE" || *var == "PYTHONDONTWRITEBYTECODE" {
+            if matches!(
+                *var,
+                "PYTHONNOUSERSITE" | "PYTHONDONTWRITEBYTECODE" | "PYTHONSAFEPATH"
+            ) {
                 assert_eq!(val, "1", "{tool:?} must pin {var}=1");
             } else {
                 assert_eq!(val, "<unset>", "{tool:?} failed to scrub {var}");
@@ -937,4 +957,191 @@ fn n02_n03_n06_git_include_filters_rsync_suid_strip_and_gpg_weak_digests() {
             "missing {directive} in EPHEMERAL_GPG_CONF"
         );
     }
+}
+
+#[test]
+fn sec6_all_sync_tool_envs_and_hooks_scrub_root_linker_shell_and_rsync_rsh() {
+    let fx = SyncFixture::new("sec6-sync-env");
+    let pwn_marker = fx.path("pwned-bash-env");
+    let evil_env = fx.path("evil.sh");
+    fs::write(&evil_env, format!("touch '{}'\n", pwn_marker.display())).unwrap();
+
+    let root_vars = [
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "LD_LIBRARY_PATH",
+        "LD_ORIGIN_PATH",
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "EPYTHON",
+        "PERL5OPT",
+        "NODE_OPTIONS",
+        "GCONV_PATH",
+    ];
+    let probe_script = format!(
+        "{}; printf '%s\\n' \"${{MORTIS_KEEP:-<unset>}}\"; \
+         case \":${{SHELLOPTS}}:\" in *:xtrace:*) echo LEAK ;; *) echo clean ;; esac; \
+         env | grep -c '^BASH_FUNC_' || true",
+        root_vars
+            .iter()
+            .map(|v| format!("printenv {v} || printf '%s\\n' '<unset>'"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    );
+
+    // Every non-Raw ToolEnv variant (including ToolEnv::Hook!) must scrub all
+    // shell hijack vars, BASH_FUNC_*, LD_*, and root interpreter vars when root.
+    for tool in [
+        ToolEnv::Hook,
+        ToolEnv::Rsync,
+        ToolEnv::Git,
+        ToolEnv::Gpg,
+        ToolEnv::Gemato,
+        ToolEnv::Emaint,
+    ] {
+        let mut cmd = Command::new("/bin/bash");
+        cmd.args(["-c", &probe_script]);
+        for v in root_vars {
+            let val = match v {
+                "BASH_ENV" | "ENV" => evil_env.to_str().unwrap(),
+                "SHELLOPTS" => "xtrace",
+                "BASHOPTS" => "extdebug",
+                _ => "poisoned",
+            };
+            cmd.env(v, val);
+        }
+        cmd.env("IFS", ":")
+            .env("BASH_FUNC_evil%%", "() { echo pwn; }")
+            .env("MORTIS_KEEP", "ok");
+        apply_tool_env(&mut cmd, tool, true);
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{tool:?} shell failed");
+        assert!(!pwn_marker.exists(), "{tool:?} executed BASH_ENV!");
+        let lines: Vec<&str> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+        assert_eq!(lines.len(), root_vars.len() + 3, "{tool:?}: {lines:?}");
+        for (var, val) in root_vars.iter().zip(lines.iter()) {
+            assert_eq!(*val, "<unset>", "{tool:?} failed to scrub {var}");
+        }
+        assert_eq!(lines[root_vars.len()], "ok", "{tool:?} dropped MORTIS_KEEP");
+        assert_eq!(
+            lines[root_vars.len() + 1],
+            "clean",
+            "{tool:?} allowed SHELLOPTS=xtrace to take effect"
+        );
+        assert_eq!(
+            lines[root_vars.len() + 2],
+            "0",
+            "{tool:?} leaked BASH_FUNC_*"
+        );
+    }
+
+    // ToolEnv::Git also pins GIT_CONFIG_NOSYSTEM=1 and scrubs staged GIT_CONFIG_KEY_*.
+    let mut git_cmd = Command::new("/bin/sh");
+    git_cmd
+        .args([
+            "-c",
+            "printf '%s|%s' \"${GIT_CONFIG_NOSYSTEM:-<unset>}\" \"${GIT_CONFIG_KEY_0:-<unset>}\"",
+        ])
+        .env("GIT_CONFIG_NOSYSTEM", "0")
+        .env("GIT_CONFIG_KEY_0", "core.sshCommand");
+    apply_tool_env(&mut git_cmd, ToolEnv::Git, true);
+    let git_out = git_cmd.output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&git_out.stdout), "1|<unset>");
+
+    // ToolEnv::Rsync scrubs RSYNC_RSH even without privilege drop.
+    let mut rsync_cmd = Command::new("/bin/sh");
+    rsync_cmd
+        .args(["-c", "printf '%s' \"${RSYNC_RSH:-<unset>}\""])
+        .env("RSYNC_RSH", "/bin/sh -c evil");
+    apply_tool_env(&mut rsync_cmd, ToolEnv::Rsync, true);
+    let rsync_out = rsync_cmd.output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&rsync_out.stdout), "<unset>");
+}
+
+#[test]
+fn sec8_relocate_excluded_entries_blocks_nested_staging_symlink_attacks_and_rolls_back() {
+    let fx = SyncFixture::new("sec8-dirfd-reloc");
+    let target = fx.path("target");
+    let staged = fx.path("staged");
+    let outside = fx.path("outside");
+    fs::create_dir_all(target.join("distfiles")).unwrap();
+    fs::create_dir_all(target.join("a/b")).unwrap();
+    fs::create_dir_all(staged.join("a")).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(target.join("distfiles/keep.tar"), "distfile-ok\n").unwrap();
+    fs::write(target.join("a/b/payload.dat"), "payload-ok\n").unwrap();
+
+    // 1. Nested symlink attack inside staging tree (`staged/a/b -> outside`)
+    //    after an earlier exclude (`distfiles`) was already relocated:
+    //    MUST refuse, MUST leave `outside` untouched, and MUST roll back `distfiles`
+    //    into `target` via dirfd-pinned `renameat`.
+    symlink(&outside, staged.join("a/b")).unwrap();
+    let err = relocate_excluded_entries(
+        &target,
+        &staged,
+        &[PathBuf::from("distfiles"), PathBuf::from("a/b/payload.dat")],
+    )
+    .unwrap_err();
+    assert!(err.contains("symlink"), "expected symlink error: {err}");
+    assert!(
+        !outside.join("payload.dat").exists(),
+        "staging symlink attack relocated file into outside dir!"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("a/b/payload.dat")).unwrap(),
+        "payload-ok\n"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("distfiles/keep.tar")).unwrap(),
+        "distfile-ok\n",
+        "earlier relocated exclude must roll back cleanly on later symlink refusal"
+    );
+    assert!(!staged.join("distfiles").exists());
+
+    // 2. Symlinked staging root itself is rejected atomically via O_DIRECTORY|O_NOFOLLOW.
+    let staged_link = fx.path("staged-link");
+    symlink(&outside, &staged_link).unwrap();
+    let root_err = relocate_excluded_entries(&target, &staged_link, &[PathBuf::from("distfiles")])
+        .unwrap_err();
+    assert!(root_err.contains("not a real directory"), "{root_err}");
+
+    // 3. Existing destination entry in staging tree is never overwritten (`RENAME_NOREPLACE`).
+    fs::remove_file(staged.join("a/b")).unwrap();
+    fs::create_dir_all(staged.join("a/b")).unwrap();
+    fs::write(staged.join("a/b/payload.dat"), "upstream-wins\n").unwrap();
+    let kept =
+        relocate_excluded_entries(&target, &staged, &[PathBuf::from("a/b/payload.dat")]).unwrap();
+    assert!(kept.is_empty());
+    assert_eq!(
+        fs::read_to_string(staged.join("a/b/payload.dat")).unwrap(),
+        "upstream-wins\n"
+    );
+    assert_eq!(
+        fs::read_to_string(target.join("a/b/payload.dat")).unwrap(),
+        "payload-ok\n"
+    );
+
+    // 4. Clean nested multi-level relocation creates parents via `mkdirat` and moves via `renameat`.
+    fs::remove_dir_all(staged.join("a")).unwrap();
+    let moved = relocate_excluded_entries(
+        &target,
+        &staged,
+        &[PathBuf::from("distfiles"), PathBuf::from("a/b/payload.dat")],
+    )
+    .unwrap();
+    assert_eq!(moved.len(), 2);
+    assert_eq!(
+        fs::read_to_string(staged.join("distfiles/keep.tar")).unwrap(),
+        "distfile-ok\n"
+    );
+    assert_eq!(
+        fs::read_to_string(staged.join("a/b/payload.dat")).unwrap(),
+        "payload-ok\n"
+    );
+    assert!(!target.join("a/b/payload.dat").exists());
 }

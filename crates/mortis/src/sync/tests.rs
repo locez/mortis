@@ -938,3 +938,70 @@ fn repo_write_check_path_targets_git_dir_location_or_existing_ancestor() {
     fs::set_permissions(&ro_git_dir, fs::Permissions::from_mode(0o755)).unwrap();
     fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o755)).unwrap();
 }
+
+#[test]
+fn par13_clone_depth_and_sync_depth_remain_independent() {
+    let mut repo = sample_repo("overlay", true, Some("git"));
+
+    // 1. `clone-depth` unset with `sync-depth = 0`: clone MUST still use Portage
+    //    default `--depth 1` (never inheriting `sync-depth = 0`).
+    repo.clone_depth = None;
+    repo.sync_depth = Some(0);
+    let clone_default =
+        build_git_clone_args(&repo, "https://example.invalid/ov.git", &repo.location);
+    assert!(
+        clone_default
+            .windows(2)
+            .any(|w| w == [OsString::from("--depth"), OsString::from("1")]),
+        "unset clone-depth must default to --depth 1 even when sync-depth=0: {clone_default:?}"
+    );
+
+    // 2. `clone-depth` unset with `sync-depth = 7`: clone still uses `--depth 1`,
+    //    while fetch uses `--depth 7`.
+    repo.sync_depth = Some(7);
+    let clone_ign_sync =
+        build_git_clone_args(&repo, "https://example.invalid/ov.git", &repo.location);
+    assert!(
+        clone_ign_sync
+            .windows(2)
+            .any(|w| w == [OsString::from("--depth"), OsString::from("1")]),
+        "clone must not inherit sync-depth=7: {clone_ign_sync:?}"
+    );
+    let fetch_7 = build_git_fetch_args(&repo, "origin", false, true, None, &[]);
+    assert!(
+        fetch_7
+            .windows(2)
+            .any(|w| w == [OsString::from("--depth"), OsString::from("7")]),
+        "fetch must honor explicit sync-depth=7: {fetch_7:?}"
+    );
+
+    // 3. `clone-depth = 10` with `sync-depth` unset: clone uses `--depth 10`,
+    //    while fetch on a non-shallow volatile repo stays full-history (depth 0, no --depth).
+    repo.clone_depth = Some(10);
+    repo.sync_depth = None;
+    let clone_10 = build_git_clone_args(&repo, "https://example.invalid/ov.git", &repo.location);
+    assert!(
+        clone_10
+            .windows(2)
+            .any(|w| w == [OsString::from("--depth"), OsString::from("10")]),
+        "clone must honor clone-depth=10: {clone_10:?}"
+    );
+    assert_eq!(effective_fetch_depth(&repo, false, true), 0);
+    let fetch_full = build_git_fetch_args(&repo, "origin", false, true, None, &[]);
+    assert!(
+        !fetch_full.contains(&OsString::from("--depth")),
+        "fetch must not inherit clone-depth=10 on non-shallow volatile repo: {fetch_full:?}"
+    );
+
+    // 4. `clone-depth = 0` with `sync-depth = 5`: clone omits `--depth`, fetch uses `--depth 5`.
+    repo.clone_depth = Some(0);
+    repo.sync_depth = Some(5);
+    let clone_full = build_git_clone_args(&repo, "https://example.invalid/ov.git", &repo.location);
+    assert!(!clone_full.contains(&OsString::from("--depth")));
+    let fetch_5 = build_git_fetch_args(&repo, "origin", false, true, None, &[]);
+    assert!(
+        fetch_5
+            .windows(2)
+            .any(|w| w == [OsString::from("--depth"), OsString::from("5")])
+    );
+}

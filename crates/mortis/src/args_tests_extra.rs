@@ -643,3 +643,74 @@ fn config_validates_one_installed_target_and_only_config_options() {
         Ok(Command::Weave(_))
     ));
 }
+
+#[test]
+fn par12_negating_binpkg_flags_clears_implied_usepkg_unless_explicitly_set() {
+    let parse_resolve = |line: &str| match parse_line(line).unwrap() {
+        Command::Resolve(r) => r.request,
+        other => panic!("expected Resolve for {line:?}, got {other:?}"),
+    };
+
+    // Negating `-G`, `-K`, or `-g` clears implied `req.usepkg` (matching `_emerge.main.parse_opts`).
+    for line in [
+        "resolve -G --getbinpkgonly=n app-misc/foo",
+        "resolve -K --usepkgonly=n app-misc/foo",
+        "resolve -g --getbinpkg=n app-misc/foo",
+        "resolve -G --getbinpkg=n app-misc/foo",
+        "resolve -G --usepkg=n app-misc/foo",
+        "resolve -k --usepkg=n app-misc/foo",
+        "resolve -k --usepkg=n -g --getbinpkg=n app-misc/foo",
+        "resolve --usepkg=n -G --getbinpkgonly=n app-misc/foo",
+    ] {
+        let req = parse_resolve(line);
+        assert!(
+            !req.usepkg && !req.getbinpkg && !req.usepkgonly,
+            "{line:?} -> usepkg={} getbinpkg={} usepkgonly={}",
+            req.usepkg,
+            req.getbinpkg,
+            req.usepkgonly
+        );
+    }
+
+    // Explicit `-k` keeps `req.usepkg = true` when `-g`/`-K`/`-G` is later negated.
+    for line in [
+        "resolve -k -g --getbinpkg=n app-misc/foo",
+        "resolve -k -G --getbinpkgonly=n app-misc/foo",
+        "resolve -k -K --usepkgonly=n app-misc/foo",
+    ] {
+        let req = parse_resolve(line);
+        assert!(
+            req.usepkg && !req.getbinpkg && !req.usepkgonly,
+            "{line:?} -> usepkg={} getbinpkg={} usepkgonly={}",
+            req.usepkg,
+            req.getbinpkg,
+            req.usepkgonly
+        );
+    }
+
+    // Independent flag preservation: `-K -G --getbinpkgonly=n` keeps `-K`,
+    // `-g -G --getbinpkgonly=n` keeps `-g`, and `--usepkg=n -g/-K/-G` honors later flags.
+    let k_after_g = parse_resolve("resolve -K -G --getbinpkgonly=n app-misc/foo");
+    assert!(k_after_g.usepkg && k_after_g.usepkgonly && !k_after_g.getbinpkg);
+
+    let g_after_big_g = parse_resolve("resolve -g -G --getbinpkgonly=n app-misc/foo");
+    assert!(g_after_big_g.usepkg && g_after_big_g.getbinpkg && !g_after_big_g.usepkgonly);
+
+    let g_after_no_k = parse_resolve("resolve --usepkg=n -g app-misc/foo");
+    assert!(g_after_no_k.usepkg && g_after_no_k.getbinpkg && !g_after_no_k.usepkgonly);
+
+    let k_after_no_k = parse_resolve("resolve --usepkg=n -K app-misc/foo");
+    assert!(k_after_no_k.usepkg && k_after_no_k.usepkgonly && !k_after_no_k.getbinpkg);
+
+    let big_g_after_no_k = parse_resolve("resolve --usepkg=n -G app-misc/foo");
+    assert!(big_g_after_no_k.usepkg && big_g_after_no_k.usepkgonly && big_g_after_no_k.getbinpkg);
+
+    let big_g_no_konly = parse_resolve("resolve -G --usepkgonly=n app-misc/foo");
+    assert!(big_g_no_konly.usepkg && big_g_no_konly.usepkgonly && big_g_no_konly.getbinpkg);
+
+    // Same behavior across `weave` and `upgrade`.
+    let Command::Weave(w) = parse_line("weave -G --getbinpkgonly=n app-misc/foo").unwrap() else {
+        panic!("expected Weave");
+    };
+    assert!(!w.request.usepkg && !w.request.getbinpkg && !w.request.usepkgonly);
+}

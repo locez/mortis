@@ -82,6 +82,10 @@ pub(crate) fn parse_solver_tokens(
     let mut output = Output::Human;
     let mut verbosity = Verbosity::Normal;
     let mut color = ColorChoice::Auto;
+    let mut usepkg_flag = false;
+    let mut getbinpkg_flag = false;
+    let mut usepkgonly_flag = false;
+    let mut getbinpkgonly_flag = false;
     while let Some(arg) = parser.next()? {
         match arg {
             Short('h') | Long("help") => return Ok(SolverParse::Help(color)),
@@ -136,54 +140,45 @@ pub(crate) fn parse_solver_tokens(
                 explicit.selective = true;
             }
             Short('k') => {
-                req.usepkg = true;
+                usepkg_flag = true;
                 explicit.usepkg = true;
             }
             Long("usepkg") => {
                 let on = opt_yes_no(&mut parser, "usepkg")?;
-                req.usepkg = on;
+                usepkg_flag = on;
                 if !on {
-                    req.getbinpkg = false;
-                    req.usepkgonly = false;
+                    getbinpkg_flag = false;
+                    usepkgonly_flag = false;
+                    getbinpkgonly_flag = false;
                 }
                 explicit.usepkg = true;
             }
             Short('g') => {
-                req.getbinpkg = true;
-                req.usepkg = true;
+                getbinpkg_flag = true;
                 explicit.getbinpkg = true;
             }
             Long("getbinpkg") => {
                 let on = opt_yes_no(&mut parser, "getbinpkg")?;
-                req.getbinpkg = on;
-                if on {
-                    req.usepkg = true;
-                } else if explicit.getbinpkgonly && !explicit.usepkgonly {
-                    req.usepkgonly = false;
+                getbinpkg_flag = on;
+                if !on {
+                    getbinpkgonly_flag = false;
                 }
                 explicit.getbinpkg = true;
             }
             Short('K') => {
-                req.usepkgonly = true;
-                req.usepkg = true;
+                usepkgonly_flag = true;
                 explicit.usepkgonly = true;
             }
             Long("usepkgonly") => {
-                req.usepkgonly = opt_yes_no(&mut parser, "usepkgonly")?;
-                req.usepkg |= req.usepkgonly;
+                usepkgonly_flag = opt_yes_no(&mut parser, "usepkgonly")?;
                 explicit.usepkgonly = true;
             }
             Short('G') => {
-                req.usepkgonly = true;
-                req.getbinpkg = true;
-                req.usepkg = true;
+                getbinpkgonly_flag = true;
                 explicit.getbinpkgonly = true;
             }
             Long("getbinpkgonly") => {
-                let on = opt_yes_no(&mut parser, "getbinpkgonly")?;
-                req.usepkgonly = on;
-                req.getbinpkg = on;
-                req.usepkg |= on;
+                getbinpkgonly_flag = opt_yes_no(&mut parser, "getbinpkgonly")?;
                 explicit.getbinpkgonly = true;
             }
             Long("with-bdeps") => {
@@ -370,6 +365,14 @@ pub(crate) fn parse_solver_tokens(
             },
         }
     }
+    // Derive effective binpkg implications post-parse matching
+    // `_emerge.main.parse_opts` + `_emerge.actions.run_action` so negating
+    // `--getbinpkgonly=n`, `--usepkgonly=n`, or `--getbinpkg=n` after
+    // `-G`/`-K`/`-g` clears `req.usepkg` unless `-k`/`--usepkg=y` was given (PAR-12).
+    req.getbinpkg = getbinpkg_flag || getbinpkgonly_flag;
+    req.usepkgonly = usepkgonly_flag || getbinpkgonly_flag;
+    req.usepkg = usepkg_flag || req.getbinpkg || req.usepkgonly;
+
     if skipfirst && !resume {
         return Err("--skipfirst requires --resume".into());
     }

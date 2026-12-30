@@ -326,14 +326,13 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
             });
             let targets = probe_targets(emerge_args);
             let loaded_cfg = wiring::load_portage_config(&cfg).ok();
-            let initial_config_ok = loaded_cfg.is_some();
             if let PreResolvePhase::Stop(code) = run_pre_resolve_phase(
                 "fetch",
                 &cfg,
                 args.no_hooks,
                 read_only,
                 &targets,
-                initial_config_ok,
+                loaded_cfg.as_ref(),
                 args.output,
                 args.color,
             )? {

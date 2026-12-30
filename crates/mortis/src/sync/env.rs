@@ -69,6 +69,7 @@ const PYTHON_TOOL_SCRUB_VARS: &[&str] = &[
     "PYTHONPROFILEIMPORTTIME",
     "PYTHONDEVMODE",
     "PYTHONBREAKPOINT",
+    "EPYTHON",
 ];
 
 /// OpenPGP / GnuPG hijack & interactive-agent env vars scrubbed before
@@ -83,8 +84,13 @@ const GPG_SCRUB_VARS: &[&str] = &[
 ];
 
 /// Rsync command/filename-transcoding hijack env vars scrubbed on direct
-/// `rsync` runs (E1-06; intentionally keeps `RSYNC_PROXY`).
-const RSYNC_SCRUB_VARS: &[&str] = &["RSYNC_CONNECT_PROG", "RSYNC_ICONV", "RSYNC_PROTECT_ARGS"];
+/// `rsync` runs (E1-06 / SEC-6; intentionally keeps `RSYNC_PROXY`).
+const RSYNC_SCRUB_VARS: &[&str] = &[
+    "RSYNC_CONNECT_PROG",
+    "RSYNC_ICONV",
+    "RSYNC_PROTECT_ARGS",
+    "RSYNC_RSH",
+];
 
 /// Sensitive ambient env vars scrubbed whenever `apply_sync_user_drop`
 /// switches to a different UID (`user.uid != caller_euid`) (E1-05/06/07/12).
@@ -158,9 +164,15 @@ impl ToolEnv {
     }
 }
 
-/// Applies per-tool environment hardening onto `cmd` prior to explicit caller
-/// env overrides (e.g. `GNUPGHOME` for ephemeral verification keyrings).
-pub(crate) fn apply_tool_env(cmd: &mut StdCommand, tool: ToolEnv) {
+/// Applies canonical shell/root subprocess env scrubbing plus per-tool
+/// environment hardening onto `cmd` prior to explicit caller env overrides
+/// (e.g. `GNUPGHOME` for ephemeral verification keyrings).
+pub(crate) fn apply_tool_env(cmd: &mut StdCommand, tool: ToolEnv, effective_root: bool) {
+    #[cfg(test)]
+    if tool == ToolEnv::Raw {
+        return;
+    }
+    crate::hook_exec::scrub_subprocess_env(cmd, effective_root);
     match tool {
         ToolEnv::Git => {
             for var in GIT_REPO_OVERRIDE_VARS {
@@ -169,14 +181,25 @@ pub(crate) fn apply_tool_env(cmd: &mut StdCommand, tool: ToolEnv) {
             for var in GIT_CONFIG_HIJACK_VARS {
                 cmd.env_remove(var);
             }
-            for (k, _) in std::env::vars_os() {
+            let is_git_cfg_kv = |k: &std::ffi::OsStr| {
                 let bytes = k.as_bytes();
-                if bytes.starts_with(b"GIT_CONFIG_KEY_") || bytes.starts_with(b"GIT_CONFIG_VALUE_")
-                {
+                bytes.starts_with(b"GIT_CONFIG_KEY_") || bytes.starts_with(b"GIT_CONFIG_VALUE_")
+            };
+            for (k, _) in std::env::vars_os() {
+                if is_git_cfg_kv(&k) {
                     cmd.env_remove(&k);
                 }
             }
-            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+            let staged_git: Vec<OsString> = cmd
+                .get_envs()
+                .filter(|&(k, v)| v.is_some() && is_git_cfg_kv(k))
+                .map(|(k, _)| k.to_os_string())
+                .collect();
+            for k in staged_git {
+                cmd.env_remove(&k);
+            }
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1");
             cmd.env_remove("GPG_TTY")
                 .env_remove("GPG_AGENT_INFO")
                 .env_remove("PINENTRY_USER_DATA");
@@ -196,14 +219,20 @@ pub(crate) fn apply_tool_env(cmd: &mut StdCommand, tool: ToolEnv) {
                 cmd.env_remove(var);
             }
             cmd.env("PYTHONNOUSERSITE", "1")
-                .env("PYTHONDONTWRITEBYTECODE", "1");
+                .env("PYTHONDONTWRITEBYTECODE", "1")
+                .env("PYTHONSAFEPATH", "1");
             for var in GPG_SCRUB_VARS {
                 cmd.env_remove(var);
             }
         }
-        ToolEnv::Hook => {}
+        ToolEnv::Hook => {
+            // Canonical shell + root-privilege scrubbing (`BASH_ENV`, `ENV`,
+            // `IFS`, `CDPATH`, `SHELLOPTS`, `BASHOPTS`, `BASH_FUNC_*`, plus
+            // `LD_*`, `PYTHONPATH`, `EPYTHON`, etc. when effective root) is
+            // already applied above by `scrub_subprocess_env`.
+        }
         #[cfg(test)]
-        ToolEnv::Raw => {}
+        ToolEnv::Raw => unreachable!(),
     }
 }
 

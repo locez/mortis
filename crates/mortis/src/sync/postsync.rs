@@ -1,11 +1,12 @@
 //! Standard Portage `/etc/portage/repo.postsync.d/*` (per-repo) and
-//! `/etc/portage/postsync.d/*` (global) hook discovery and execution.
+//! `/etc/portage/postsync.d/*` (global) recursive hook discovery and execution.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use mortis_store::config::RepoConfig;
@@ -14,6 +15,15 @@ use mortis_store::hooks::{
 };
 
 use super::proc::{DEFAULT_HOOK_TIMEOUT, SyncCtx, ToolEnv};
+
+/// Maximum subdirectory nesting depth walked under `repo.postsync.d` /
+/// `postsync.d` to bound recursion against pathological directory trees.
+const MAX_POSTSYNC_DEPTH: usize = 32;
+
+/// Portage `portage.const.VCS_DIRS` skipped during recursive hook discovery
+/// (dot-prefixed entries like `.git`/`.hg`/`.svn`/`.bzr` are also filtered by
+/// `is_ignored_basename`).
+const VCS_DIRS: &[&[u8]] = &[b"CVS", b"RCS", b"SCCS", b".bzr", b".git", b".hg", b".svn"];
 
 /// Outcome of executing a post-sync script directory (`repo.postsync.d` or `postsync.d`).
 #[derive(Debug, Default)]
@@ -24,14 +34,20 @@ pub(crate) struct PostSyncOutcome {
     pub(crate) failures: Vec<String>,
 }
 
-/// Discovers executable scripts directly under `dir` in strict byte-wise
-/// lexicographic filename order.
+fn is_ignored_basename(bytes: &[u8]) -> bool {
+    bytes.starts_with(b".") || bytes.ends_with(b"~")
+}
+
+/// Discovers executable scripts recursively under `dir` in deterministic
+/// Portage `_recursive_file_list` byte-wise sorted DFS order
+/// (`portage/util/hooks.py:17-24` / PAR-14).
 ///
-/// Non-recursive; skips dotfiles (`.foo`), backup files ending in `~`,
-/// subdirectories (and broken symlinks), and non-executable files
-/// (`mode & 0o111 == 0`). When running as effective root, validates `dir` and
-/// every candidate script fail-closed via `verify_root_safe_dir` /
-/// `verify_root_safe_target` without symlink-following `fs::metadata`.
+/// Skips dotfiles (`.foo`), backup files ending in `~`, VCS directories
+/// (`CVS`, `RCS`, `SCCS`, `.git`, `.hg`, `.svn`, `.bzr`), broken symlinks,
+/// non-executable files (`mode & 0o111 == 0`), and symlinked directories
+/// (preventing symlink directory traversal/cycles). When running as effective
+/// root, validates `dir`, every traversed subdirectory, and every candidate
+/// script fail-closed via `verify_root_safe_dir` / `verify_root_safe_target`.
 pub(crate) fn discover_executable_scripts(dir: &Path) -> Result<Vec<PathBuf>, String> {
     discover_executable_scripts_with(dir, is_effective_root())
 }
@@ -58,24 +74,64 @@ pub(super) fn discover_executable_scripts_with(
         dir.to_path_buf()
     };
 
-    let rd = fs::read_dir(&scan_dir).map_err(|e| format!("reading {}: {e}", scan_dir.display()))?;
+    let mut out = Vec::new();
+    let mut visited_dirs = HashSet::new();
+    if let Ok(meta) = fs::symlink_metadata(&scan_dir) {
+        visited_dirs.insert((meta.dev(), meta.ino()));
+    }
+    walk_postsync_dir(
+        &scan_dir,
+        enforce_root_safety,
+        0,
+        &mut visited_dirs,
+        &mut out,
+    )?;
+    Ok(out)
+}
 
-    let mut entries: Vec<(Vec<u8>, PathBuf)> = Vec::new();
+fn walk_postsync_dir(
+    dir: &Path,
+    enforce_root_safety: bool,
+    depth: usize,
+    visited_dirs: &mut HashSet<(u64, u64)>,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let rd = fs::read_dir(dir).map_err(|e| format!("reading {}: {e}", dir.display()))?;
+    let mut children: Vec<(Vec<u8>, PathBuf)> = Vec::new();
     for item in rd {
-        let entry = item.map_err(|e| format!("reading {}: {e}", scan_dir.display()))?;
+        let entry = item.map_err(|e| format!("reading {}: {e}", dir.display()))?;
         let fname = entry.file_name();
         let bytes = fname.as_bytes();
-        if bytes.starts_with(b".") || bytes.ends_with(b"~") {
+        if is_ignored_basename(bytes) {
             continue;
         }
-        let path = entry.path();
-        if enforce_root_safety {
-            let Ok(lmeta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !lmeta.file_type().is_symlink() && lmeta.is_dir() {
+        children.push((bytes.to_vec(), entry.path()));
+    }
+    children.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (name_bytes, path) in children {
+        let Ok(lmeta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let is_symlink = lmeta.file_type().is_symlink();
+        if !is_symlink && lmeta.is_dir() {
+            if VCS_DIRS.contains(&name_bytes.as_slice()) || depth >= MAX_POSTSYNC_DEPTH {
                 continue;
             }
+            if !visited_dirs.insert((lmeta.dev(), lmeta.ino())) {
+                continue;
+            }
+            let next_dir = if enforce_root_safety {
+                verify_root_safe_dir(&path)
+                    .map_err(|e| format!("unsafe postsync directory {}: {e}", path.display()))?
+            } else {
+                path
+            };
+            walk_postsync_dir(&next_dir, enforce_root_safety, depth + 1, visited_dirs, out)?;
+            continue;
+        }
+
+        if enforce_root_safety {
             let resolved = match verify_root_safe_target(&path) {
                 Ok(p) => p,
                 Err(HookSecurityError::NotARegularFile { .. }) => continue,
@@ -94,20 +150,20 @@ pub(super) fn discover_executable_scripts_with(
             if !rmeta.is_file() || (rmeta.permissions().mode() & 0o111) == 0 {
                 continue;
             }
-            entries.push((bytes.to_vec(), resolved));
+            out.push(resolved);
         } else {
+            // Allow executable regular files (including symlinks resolving to
+            // regular files), while never traversing symlinked directories.
             let Ok(meta) = fs::metadata(&path) else {
                 continue;
             };
             if !meta.is_file() || (meta.permissions().mode() & 0o111) == 0 {
                 continue;
             }
-            entries.push((bytes.to_vec(), path));
+            out.push(path);
         }
     }
-
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
-    Ok(entries.into_iter().map(|(_, p)| p).collect())
+    Ok(())
 }
 
 /// Discovers executable per-repo post-sync scripts under
@@ -137,8 +193,10 @@ pub(crate) async fn run_postsync_hooks(repo: &RepoConfig, ctx: &SyncCtx) -> Post
         repo.sync_uri.as_deref().unwrap_or("").into(),
         repo.location.as_os_str().to_os_string(),
     ];
+    let base_dir = ctx.config_root.join("etc/portage/repo.postsync.d");
     run_discovered_scripts(
         discover_postsync_scripts(&ctx.config_root),
+        &base_dir,
         "repo.postsync.d",
         &args,
         ctx,
@@ -148,7 +206,7 @@ pub(crate) async fn run_postsync_hooks(repo: &RepoConfig, ctx: &SyncCtx) -> Post
 }
 
 /// Executes every discovered global `<config_root>/etc/portage/postsync.d/*`
-/// script in strict lexicographic order with 0 positional arguments.
+/// script in strict lexicographic DFS order with 0 positional arguments.
 ///
 /// Calls `on_start(script_name)` before spawning each script so the live TTY
 /// dashboard displays active hook progress. Captures stdout and stderr cleanly.
@@ -156,8 +214,10 @@ pub(crate) async fn run_global_postsync_hooks(
     ctx: &SyncCtx,
     on_start: impl FnMut(&str),
 ) -> PostSyncOutcome {
+    let base_dir = ctx.config_root.join("etc/portage/postsync.d");
     run_discovered_scripts(
         discover_global_postsync_scripts(&ctx.config_root),
+        &base_dir,
         "postsync.d",
         &[],
         ctx,
@@ -168,6 +228,7 @@ pub(crate) async fn run_global_postsync_hooks(
 
 async fn run_discovered_scripts(
     discovered: Result<Vec<PathBuf>, String>,
+    base_dir: &Path,
     dir_label: &str,
     args: &[OsString],
     ctx: &SyncCtx,
@@ -189,10 +250,17 @@ async fn run_discovered_scripts(
         if ctx.procs.is_cancelled() {
             break;
         }
-        let label = script.file_name().map_or_else(
-            || script.display().to_string(),
-            |n| n.to_string_lossy().into_owned(),
-        );
+        let label = script
+            .strip_prefix(base_dir)
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| {
+                script.file_name().map_or_else(
+                    || script.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                )
+            });
         on_start(&label);
 
         match ctx

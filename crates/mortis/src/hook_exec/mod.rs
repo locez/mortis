@@ -34,6 +34,7 @@ pub(crate) use events::{
     emit_pre_hook_abort, finish_post_hooks, hooks_disabled, run_post_deselect, run_post_prune,
     run_post_weave, run_pre_resolve,
 };
+pub(crate) use runner::scrub_subprocess_env;
 
 /// Normalized invocation metadata shared across all lifecycle hook events
 /// (`docs/HOOKS.md` §3.2 & §3.3).

@@ -70,9 +70,9 @@ pub(crate) fn effective_fetch_depth(repo: &RepoConfig, is_shallow: bool, volatil
 }
 
 /// Builds hardened arguments for `git clone` into `dest` (pure & testable),
-/// matching Portage's default `--depth 1` unless `clone-depth` / `sync-depth`
-/// is explicitly `0`, and adding `--no-checkout` when signature verification
-/// is enabled.
+/// matching Portage's default `--depth 1` unless `clone-depth` is explicitly
+/// `0` (kept strictly independent from `sync-depth` per Portage `git.py`),
+/// and adding `--no-checkout` when signature verification is enabled.
 pub(crate) fn build_git_clone_args(repo: &RepoConfig, uri: &str, dest: &Path) -> Vec<OsString> {
     let mut args: Vec<OsString> = Vec::with_capacity(16);
     push_git_security_flags(&mut args);
@@ -85,7 +85,7 @@ pub(crate) fn build_git_clone_args(repo: &RepoConfig, uri: &str, dest: &Path) ->
     {
         args.push("--no-checkout".into());
     }
-    let depth = repo.clone_depth.or(repo.sync_depth).unwrap_or(1);
+    let depth = repo.clone_depth.unwrap_or(1);
     if depth > 0 {
         args.push("--depth".into());
         args.push(depth.to_string().into());

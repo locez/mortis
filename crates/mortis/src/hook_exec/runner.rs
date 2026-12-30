@@ -268,6 +268,7 @@ const HOOK_ROOT_SCRUB_VARS: &[&str] = &[
     "PYTHONUSERBASE",
     "PYTHONINSPECT",
     "PYTHONBREAKPOINT",
+    "EPYTHON",
     "PERL5OPT",
     "PERL5LIB",
     "PERLLIB",
@@ -286,15 +287,14 @@ fn should_scrub_prefix_env(key: &std::ffi::OsStr, effective_root: bool) -> bool 
     bytes.starts_with(b"BASH_FUNC_") || (effective_root && bytes.starts_with(b"LD_"))
 }
 
-/// Applies E3-03 environment hygiene to a lifecycle hook command:
+/// Canonical subprocess environment scrubber shared by lifecycle hooks, sync
+/// tools/hooks, and Portage probe invocations (`AGENTS.md` §2):
 /// - Unconditionally removes shell startup/parsing hijack vars and all
-///   `BASH_FUNC_*` exported shell functions (via `vars_os`, safe on non-UTF-8).
+///   `BASH_FUNC_*` exported shell functions (both ambient and staged on `cmd`).
 /// - When `effective_root` is true, removes all `LD_*` dynamic-linker keys plus
-///   glibc and interpreter preload/injection vars.
-/// - Aligns `ROOT` and `PORTAGE_CONFIGROOT` with the resolved `HookContext`
-///   roots so CLI `--root`/`--config-root` overrides never conflict with
-///   inherited shell values.
-pub(crate) fn sanitize_hook_cmd_env(cmd: &mut Command, ctx: &HookContext, effective_root: bool) {
+///   glibc and interpreter preload/injection vars (`PYTHONPATH`, `EPYTHON`,
+///   `PERL5*`, `RUBY*`, `NODE_OPTIONS`, `GCONV_PATH`, etc.).
+pub(crate) fn scrub_subprocess_env(cmd: &mut Command, effective_root: bool) {
     for var in HOOK_SHELL_SCRUB_VARS {
         cmd.env_remove(var);
     }
@@ -316,6 +316,14 @@ pub(crate) fn sanitize_hook_cmd_env(cmd: &mut Command, ctx: &HookContext, effect
             cmd.env_remove(var);
         }
     }
+}
+
+/// Applies E3-03 environment hygiene to a lifecycle hook command via
+/// [`scrub_subprocess_env`] and aligns `ROOT` and `PORTAGE_CONFIGROOT` with
+/// the resolved `HookContext` roots so CLI `--root`/`--config-root` overrides
+/// never conflict with inherited shell values.
+pub(crate) fn sanitize_hook_cmd_env(cmd: &mut Command, ctx: &HookContext, effective_root: bool) {
+    scrub_subprocess_env(cmd, effective_root);
     cmd.env("ROOT", ctx.root_str())
         .env("PORTAGE_CONFIGROOT", ctx.config_root_str());
 }
