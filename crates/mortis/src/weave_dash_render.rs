@@ -104,6 +104,18 @@ fn row_label(name: &str, code: &str, style: Style) -> String {
     format!("{}{}", style.paint(code, name), " ".repeat(pad))
 }
 
+/// ANSI SGR color code per build phase.
+fn phase_color_code(phase: &str) -> &'static str {
+    match phase {
+        "unpack" => "37",    // white
+        "prepare" => "35",   // purple
+        "configure" => "33", // yellow
+        "compile" => "31",   // red
+        "install" => "32",   // green
+        _ => "36",           // cyan (test / unknown)
+    }
+}
+
 fn render_bar(filled: usize, style: Style) -> String {
     render_progress_bar(filled, BAR_WIDTH, style)
 }
@@ -401,7 +413,7 @@ fn push_build_lines(
         let phase_col = if phase_w > 0 {
             let p = build.phase.as_deref().unwrap_or("");
             let p_pad = " ".repeat(phase_w.saturating_sub(p.len()) + 2);
-            format!("{}{p_pad}", style.paint("36", p))
+            format!("{}{p_pad}", style.paint(phase_color_code(p), p))
         } else {
             String::new()
         };
@@ -450,7 +462,7 @@ fn merge_line(s: &LiveState, now: Instant, style: Style) -> String {
             "35",
         )
     } else {
-        (row_label("Merge", "32;1", style), "merging", "32;1", "32")
+        (row_label("Merge", "34;1", style), "merging", "34;1", "34")
     };
     if let Some((cpv, since)) = &s.merging {
         let ms =

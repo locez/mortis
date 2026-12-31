@@ -168,7 +168,7 @@ fn vertical_tree_dashboard_shows_progress_fetch_tree_build_tree_and_merge() {
     assert!(colored[5].contains("\x1b[2m  ├─ \x1b[0m"), "{}", colored[5]);
     assert!(colored[8].contains("\x1b[2m  └─ \x1b[0m"), "{}", colored[8]);
     assert!(
-        colored[9].contains("\x1b[32;1mmerging\x1b[0m"),
+        colored[9].contains("\x1b[34;1mmerging\x1b[0m"),
         "{}",
         colored[9]
     );
