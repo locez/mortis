@@ -1,312 +1,263 @@
-//! Stage A SAT solve orchestration, bounded VSIDS `|| ( )` preference
-//! tightening, speculative sub-slot rebuild pruning, complete-graph VDB guard
-//! iteration, and solution finalization.
+//! Stage A minimal 4-layer warm-universe / warm-`Solver` orchestration
+//! (`SOLVE-01..07`):
+//! - Layer 0: immutable [`SolveEnv`] computed once over warm `PortageUniverse`.
+//! - Layer 1: base CDCL satisfiability on a lightweight `SolverSession`.
+//! - Layer 2A: unified `ChoiceGroupKind::{AnyOf, MultiSlotAtom}` tightening on
+//!   the SAME warm `Solver` (permanent `unsat_groups` vs progress-cleared
+//!   `evaded_groups`).
+//! - Layer 2B: speculative sub-slot rebuild pruning on the SAME warm `Solver`.
+//! - Layer 3A/3B: monotonic soundness verifiers (`VIS-09` binpkg justification,
+//!   kept-VDB `rdep_guard`) retaining warm `SolveEnv` and resetting ONLY
+//!   lightweight `SolverSession`.
+//! - Layer 4A/4B: post-selection `REQUIRED_USE` (`VIS-10`, `SOLVE-06`) and D1
+//!   `packages_with_invalid_use_config` anti-downgrade guard (`SOLVE-07`),
+//!   followed by Stage B DAG ordering.
 
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use mortis_pms::{Cpn, SlotDep};
+use mortis_pms::Cpn;
 use resolvo::{
-    Condition, ConditionalRequirement, DenseIndex, Problem, SolvableId, Solver,
-    UnsolvableOrCancelled, VersionSetId,
+    ConditionalRequirement, DenseIndex, Problem, SolvableId, Solver, UnsolvableOrCancelled,
+    VersionSetId,
 };
 
 use super::encode::expand_chosen_branch_item;
-use super::{CandidateMeta, MissedHydration, PortageProvider, SolveOutcome, SolveOutput};
-use crate::intern::{SolvableEntry, VersionSetKey};
-use crate::model::{DepClass, GroundedAtom, GroundedExpr};
-use crate::policy::rank::MultislotAtomRankKey;
-use crate::sets::SetExpansionCache;
+use super::{
+    CandidateMeta, MissedHydration, PortageProvider, SolveEnv, SolveOutcome, SolveOutput,
+    SoundnessState,
+};
+use crate::intern::{ChoiceGroupKind, SolvableEntry, VersionSetKey};
+use crate::model::{DepClass, GroundedAtom};
 
-/// One tightenable unslotted/`*` multi-slot `Requirement::Union` candidate
-/// whose currently selected slot can be upgraded to a higher-ranked slot.
-struct MultislotUnionTrial {
-    parent_sid: Option<SolvableId>,
-    atom: GroundedAtom,
-    viable_slots: Vec<String>,
-    untried_prefix: Vec<String>,
-    prev_pos: usize,
-    trial_req: ConditionalRequirement,
-}
+/// Runs Stage A 4-layer SAT resolution over warm Layer-0 `env` followed by
+/// Stage B DAG ordering, returning the result paired with any uncached or
+/// unvalidated-`_md5_` overlay `Cpn`s touched during resolution.
+pub(crate) fn solve_and_order(env: &SolveEnv<'_>) -> (SolveOutcome, MissedHydration) {
+    let t_solve = std::time::Instant::now();
+    let mut soundness = SoundnessState::default();
+    let mut all_missed = MissedHydration {
+        uncached: env.init_missed_uncached.clone(),
+        unvalidated_md5: env.init_missed_unvalidated_md5.clone(),
+    };
 
-impl PortageProvider<'_> {
-    /// Runs Stage A SAT solve (with VSIDS tightening, speculative-rebuild
-    /// pruning, and kept-VDB reverse-dep protection) followed by Stage B DAG
-    /// ordering, returning the result paired with any uncached overlay `Cpn`s
-    /// touched during resolution (for Stage 2 hydration).
-    pub(crate) fn solve_and_order(
-        self,
-        set_cache: &mut SetExpansionCache<'_>,
-    ) -> (SolveOutcome, MissedHydration) {
-        let t_solve = std::time::Instant::now();
-        let mut complete_graph_vdb_idxs: HashSet<usize> = self.complete_graph_vdb_idxs.clone();
-        let mut complete_graph_guard_exprs: HashMap<usize, Vec<(DepClass, GroundedExpr)>> =
-            self.complete_graph_guard_exprs.clone();
-        let mut banned_unequiv_binpkg_idxs: HashSet<usize> =
-            self.banned_unequiv_binpkg_idxs.clone();
-        let mut provider = self;
-        let mut all_missed = MissedHydration::default();
+    const MAX_COMPLETE_GRAPH_PASSES: usize = 8;
+    const MAX_BINPKG_BAN_PASSES: usize = 16;
+    let mut complete_graph_passes: usize = 0;
+    let mut binpkg_ban_passes: usize = 0;
 
-        const MAX_COMPLETE_GRAPH_PASSES: usize = 8;
-        const MAX_BINPKG_BAN_PASSES: usize = 16;
-        let mut complete_graph_passes: usize = 0;
-        let mut binpkg_ban_passes: usize = 0;
-        loop {
-            let (reqs, soft_reqs) = match provider.build_root_requirements(set_cache) {
-                Ok(r) => r,
-                Err(err) => {
-                    let report = err.into_conflict_report();
-                    all_missed.extend_from(provider.take_missed_uncached());
-                    return (
-                        Err((report, t_solve.elapsed().as_millis() as u64, 0)),
-                        all_missed,
-                    );
-                }
-            };
+    loop {
+        // Lightweight `SolverSession` borrows immutable `&env` + `&soundness`
+        // with a fresh `ProviderState` and `SolverCache` (zero universe rebuilds).
+        let provider = PortageProvider::new(env, &soundness);
+        let (base_reqs, soft_reqs) = provider.build_session_root_requirements();
+        let mut solver = Solver::new(provider);
 
-            let mut solver = Solver::new(provider);
-            let initial = match solver.solve(
-                Problem::new()
-                    .requirements(reqs.clone())
-                    .soft_requirements(soft_reqs.clone()),
-            ) {
-                Ok(sol) => sol,
-                Err(UnsolvableOrCancelled::Unsolvable(conflict)) => {
-                    let report = crate::conflict::build_conflict_report(&conflict, &solver, &reqs);
-                    all_missed.extend_from(solver.provider().take_missed_uncached());
-                    return (
-                        Err((report, t_solve.elapsed().as_millis() as u64, 0)),
-                        all_missed,
-                    );
-                }
-                Err(UnsolvableOrCancelled::Cancelled(_)) => {
-                    let report = mortis_plan::ConflictReport {
+        // LAYER 1 — Base CDCL Satisfiability (warm `SolverCache` shared across Layers 1–2).
+        let mut solution = match solver.solve(
+            Problem::new()
+                .requirements(base_reqs.clone())
+                .soft_requirements(soft_reqs.clone()),
+        ) {
+            Ok(sol) => sol,
+            Err(UnsolvableOrCancelled::Unsolvable(conflict)) => {
+                let report = crate::conflict::build_conflict_report(&conflict, &solver, &base_reqs);
+                all_missed.extend_from(solver.provider().take_missed_uncached());
+                return (
+                    Err((report, t_solve.elapsed().as_millis() as u64, 0)),
+                    all_missed,
+                );
+            }
+            Err(UnsolvableOrCancelled::Cancelled(_)) => {
+                let report = mortis_plan::ConflictReport {
+                    reason: mortis_plan::ConflictReason::Unsatisfiable,
+                    summary: "resolution cancelled".to_owned(),
+                    explanation: String::new(),
+                    hints: Vec::new(),
+                    config_fixes: Vec::new(),
+                    config_changes: Vec::new(),
+                    has_unfixable_conjunctive: true,
+                    withheld_license_conflict: false,
+                    license_alternatives: Vec::new(),
+                };
+                all_missed.extend_from(solver.provider().take_missed_uncached());
+                return (
+                    Err((report, t_solve.elapsed().as_millis() as u64, 0)),
+                    all_missed,
+                );
+            }
+        };
+
+        // LAYER 2 — Ephemeral Lexicographic Optimization on SAME warm `Solver` (0 rebuilds).
+        let mut opt_constraints: Vec<VersionSetId> = Vec::new();
+        // 2A (`SOLVE-02`): Unified `ChoiceGroupKind::{AnyOf, MultiSlotAtom}` tightening.
+        tighten_choice_groups(
+            &mut solver,
+            &base_reqs,
+            &soft_reqs,
+            &mut opt_constraints,
+            &mut solution,
+        );
+        // 2B (`SOLVE-03`): Revert unneeded speculative `:=` / new-slot rebuilds back to VDB.
+        prune_speculative_rebuilds(
+            &mut solver,
+            &base_reqs,
+            &soft_reqs,
+            &mut opt_constraints,
+            &mut solution,
+        );
+
+        // LAYER 3A (`VIS-09` / `SOLVE-04`): Atom-scoped `_equiv_ebuild_visible`
+        // binpkg justification verifier (Portage `depgraph._select_pkg_highest_available_imp`).
+        let unjustified_binpkgs = solver
+            .provider()
+            .find_unjustified_unequiv_binpkgs(&solution);
+        if !unjustified_binpkgs.is_empty() {
+            all_missed.extend_from(solver.provider().take_missed_uncached());
+            if binpkg_ban_passes < MAX_BINPKG_BAN_PASSES {
+                binpkg_ban_passes += 1;
+                drop(solver);
+                soundness
+                    .banned_unequiv_binpkg_idxs
+                    .extend(unjustified_binpkgs);
+                continue;
+            }
+            let cpvs: Vec<String> = unjustified_binpkgs
+                .iter()
+                .map(|&bi| {
+                    solver.provider().universe.binpkgs.packages[bi]
+                        .cpv
+                        .to_string()
+                })
+                .collect();
+            let solve_ms = t_solve.elapsed().as_millis() as u64;
+            return (
+                Err((
+                    mortis_plan::ConflictReport {
                         reason: mortis_plan::ConflictReason::Unsatisfiable,
-                        summary: "resolution cancelled".to_owned(),
-                        explanation: String::new(),
-                        hints: Vec::new(),
+                        summary: format!(
+                            "unverified binpkg validation pass limit ({MAX_BINPKG_BAN_PASSES}) exceeded for {}",
+                            cpvs.join(", ")
+                        ),
+                        explanation: format!(
+                            "Refusing to fall back to binary package(s) without visible equivalent ebuilds: {}",
+                            cpvs.join(", ")
+                        ),
+                        hints: vec![
+                            "Pass --usepkgonly (-K/-G) or unmask/keyword the matching ebuild(s)"
+                                .to_owned(),
+                        ],
                         config_fixes: Vec::new(),
                         config_changes: Vec::new(),
                         has_unfixable_conjunctive: true,
                         withheld_license_conflict: false,
                         license_alternatives: Vec::new(),
-                    };
-                    all_missed.extend_from(solver.provider().take_missed_uncached());
-                    return (
-                        Err((report, t_solve.elapsed().as_millis() as u64, 0)),
-                        all_missed,
-                    );
-                }
-            };
-
-            // Invariant 3: bounded post-solve preference-tightening against CDCL
-            // VSIDS / decision-order drift (`|| ( )` groups and multi-slot unions)
-            // plus speculative sub-slot rebuild pruning.
-            let mut effective_reqs = reqs.clone();
-            let mut solution = initial;
-            let mut pinned_constraints: Vec<VersionSetId> = Vec::new();
-            let mut tried_groups: HashSet<u32> = HashSet::new();
-
-            tighten_any_of(
-                &mut solver,
-                &effective_reqs,
-                &soft_reqs,
-                &mut pinned_constraints,
-                &mut tried_groups,
-                &mut solution,
+                    },
+                    solve_ms,
+                    0,
+                )),
+                all_missed,
             );
-            if tighten_multislot_unions(
-                &mut solver,
-                &mut effective_reqs,
-                &soft_reqs,
-                &pinned_constraints,
-                &mut solution,
-            ) {
-                tighten_any_of(
-                    &mut solver,
-                    &effective_reqs,
-                    &soft_reqs,
-                    &mut pinned_constraints,
-                    &mut tried_groups,
-                    &mut solution,
-                );
-            }
-            // Run speculative sub-slot rebuild pruning only AFTER multislot
-            // unions and post-multislot `|| ()` tightening have settled so
-            // consumers are never prematurely pinned to VDB.
-            prune_speculative_rebuilds(
-                &mut solver,
-                &effective_reqs,
-                &soft_reqs,
-                &mut pinned_constraints,
-                &mut solution,
-            );
-
-            // Atom-scoped `_equiv_ebuild_visible` enforcement (`_emerge/depgraph.py:8059-8076`):
-            // under `-k`/`-g` (`!usepkgonly`), a `binpkg_no_equiv_ebuild` candidate
-            // may be selected only if at least one reachable active positive atom
-            // matches it AND has zero matching visible repo ebuilds. Otherwise ban
-            // the unrequested binpkg and re-solve so CDCL picks a valid alternative
-            // or emits the real conflict report.
-            let unjustified_binpkgs = solver
-                .provider()
-                .find_unjustified_unequiv_binpkgs(&solution);
-            if !unjustified_binpkgs.is_empty() {
-                all_missed.extend_from(solver.provider().take_missed_uncached());
-                if binpkg_ban_passes < MAX_BINPKG_BAN_PASSES {
-                    binpkg_ban_passes += 1;
-                    banned_unequiv_binpkg_idxs.extend(unjustified_binpkgs);
-                    provider = solver.provider().rebuild_with_passes(
-                        complete_graph_vdb_idxs.clone(),
-                        complete_graph_guard_exprs.clone(),
-                        banned_unequiv_binpkg_idxs.clone(),
-                        set_cache,
-                    );
-                    continue;
-                }
-                let cpvs: Vec<String> = unjustified_binpkgs
-                    .iter()
-                    .map(|&bi| {
-                        solver.provider().universe.binpkgs.packages[bi]
-                            .cpv
-                            .to_string()
-                    })
-                    .collect();
-                let solve_ms = t_solve.elapsed().as_millis() as u64;
-                return (
-                    Err((
-                        mortis_plan::ConflictReport {
-                            reason: mortis_plan::ConflictReason::Unsatisfiable,
-                            summary: format!(
-                                "unverified binpkg validation pass limit ({MAX_BINPKG_BAN_PASSES}) exceeded for {}",
-                                cpvs.join(", ")
-                            ),
-                            explanation: format!(
-                                "Refusing to fall back to binary package(s) without visible equivalent ebuilds: {}",
-                                cpvs.join(", ")
-                            ),
-                            hints: vec![
-                                "Pass --usepkgonly (-K/-G) or unmask/keyword the matching ebuild(s)"
-                                    .to_owned(),
-                            ],
-                            config_fixes: Vec::new(),
-                            config_changes: Vec::new(),
-                            has_unfixable_conjunctive: true,
-                            withheld_license_conflict: false,
-                            license_alternatives: Vec::new(),
-                        },
-                        solve_ms,
-                        0,
-                    )),
-                    all_missed,
-                );
-            }
-
-            // Portage `complete_if_new_ver` / `complete_if_new_use` / `--complete-graph`
-            // guard: if planned changes would break any kept installed VDB package's
-            // runtime deps, pull those VDB packages into SAT and re-solve. Fail closed
-            // if `MAX_COMPLETE_GRAPH_PASSES` still leaves broken kept VDB deps (D-14).
-            let newly_broken = solver.provider().find_broken_kept_vdb_deps(&solution);
-            if !newly_broken.is_empty() {
-                all_missed.extend_from(solver.provider().take_missed_uncached());
-                if complete_graph_passes < MAX_COMPLETE_GRAPH_PASSES {
-                    complete_graph_passes += 1;
-                    for (vdb_idx, exprs) in newly_broken {
-                        complete_graph_vdb_idxs.insert(vdb_idx);
-                        complete_graph_guard_exprs
-                            .entry(vdb_idx)
-                            .or_default()
-                            .extend(exprs);
-                    }
-                    provider = solver.provider().rebuild_with_passes(
-                        complete_graph_vdb_idxs.clone(),
-                        complete_graph_guard_exprs.clone(),
-                        banned_unequiv_binpkg_idxs.clone(),
-                        set_cache,
-                    );
-                    continue;
-                }
-                let broken_cpvs: Vec<String> = newly_broken
-                    .iter()
-                    .map(|(vi, _)| solver.provider().universe.vdb.packages[*vi].cpv.to_string())
-                    .collect();
-                let solve_ms = t_solve.elapsed().as_millis() as u64;
-                return (
-                    Err((
-                        mortis_plan::ConflictReport {
-                            reason: mortis_plan::ConflictReason::Unsatisfiable,
-                            summary: format!(
-                                "complete-graph pass limit ({MAX_COMPLETE_GRAPH_PASSES}) exceeded with {} broken installed dependent(s)",
-                                broken_cpvs.len()
-                            ),
-                            explanation: format!(
-                                "Refusing to return a partial plan because installed package(s) still have broken runtime dependencies after {MAX_COMPLETE_GRAPH_PASSES} complete-graph passes: {}",
-                                broken_cpvs.join(", ")
-                            ),
-                            hints: vec![
-                                "Retry with -uD / --deep or --complete-graph=y to resolve the full installed dependency cascade".to_owned(),
-                            ],
-                            config_fixes: Vec::new(),
-                            config_changes: Vec::new(),
-                            has_unfixable_conjunctive: true,
-                            withheld_license_conflict: false,
-                            license_alternatives: Vec::new(),
-                        },
-                        solve_ms,
-                        0,
-                    )),
-                    all_missed,
-                );
-            }
-
-            let solved = solver.provider().finalize_solution(solution);
-            let solve_ms = t_solve.elapsed().as_millis() as u64;
-
-            // Post-selection `REQUIRED_USE` validation (Portage
-            // `_emerge/depgraph.py:3637-3668`): check selected source ebuilds
-            // after package selection and `|| ( ... )` choices settle.
-            let failing_required_use: Vec<(SolvableId, usize)> = solved
-                .selected
-                .iter()
-                .filter_map(|&sid| {
-                    let SolvableEntry::Ebuild { repo_idx, .. } =
-                        solver.provider().solvable_entry(sid)
-                    else {
-                        return None;
-                    };
-                    solved
-                        .metas
-                        .get(&sid)
-                        .is_some_and(|m| m.required_use_failure.is_some())
-                        .then_some((sid, repo_idx))
-                })
-                .collect();
-            if !failing_required_use.is_empty() {
-                let report = crate::conflict::build_required_use_conflict_report(
-                    solver.provider(),
-                    &solved,
-                    &failing_required_use,
-                );
-                all_missed.extend_from(solver.provider().take_missed_uncached());
-                return (Err((report, solve_ms, 0)), all_missed);
-            }
-
-            let t_order = std::time::Instant::now();
-            let ordered_res = match crate::dag::order_plan(solver.provider(), &solved) {
-                Ok(ordered) => Ok((ordered, solve_ms, t_order.elapsed().as_millis() as u64)),
-                Err(cycle) => Err((*cycle, solve_ms, t_order.elapsed().as_millis() as u64)),
-            };
-            all_missed.extend_from(solver.provider().take_missed_uncached());
-            return (ordered_res, all_missed);
         }
-    }
 
+        // LAYER 3B (`SOLVE-05`, Portage `depgraph._complete_graph`): Kept-VDB
+        // reverse-dependency integrity guard (`complete_if_new_{ver,use,slot}`).
+        let newly_broken = solver.provider().find_broken_kept_vdb_deps(&solution);
+        if !newly_broken.is_empty() {
+            all_missed.extend_from(solver.provider().take_missed_uncached());
+            if complete_graph_passes < MAX_COMPLETE_GRAPH_PASSES {
+                complete_graph_passes += 1;
+                drop(solver);
+                soundness.record_broken_kept_vdb(newly_broken);
+                continue;
+            }
+            let broken_cpvs: Vec<String> = newly_broken
+                .iter()
+                .map(|(vi, _)| solver.provider().universe.vdb.packages[*vi].cpv.to_string())
+                .collect();
+            let solve_ms = t_solve.elapsed().as_millis() as u64;
+            return (
+                Err((
+                    mortis_plan::ConflictReport {
+                        reason: mortis_plan::ConflictReason::Unsatisfiable,
+                        summary: format!(
+                            "complete-graph pass limit ({MAX_COMPLETE_GRAPH_PASSES}) exceeded with {} broken installed dependent(s)",
+                            broken_cpvs.len()
+                        ),
+                        explanation: format!(
+                            "Refusing to return a partial plan because installed package(s) still have broken runtime dependencies after {MAX_COMPLETE_GRAPH_PASSES} complete-graph passes: {}",
+                            broken_cpvs.join(", ")
+                        ),
+                        hints: vec![
+                            "Retry with -uD / --deep or --complete-graph=y to resolve the full installed dependency cascade".to_owned(),
+                        ],
+                        config_fixes: Vec::new(),
+                        config_changes: Vec::new(),
+                        has_unfixable_conjunctive: true,
+                        withheld_license_conflict: false,
+                        license_alternatives: Vec::new(),
+                    },
+                    solve_ms,
+                    0,
+                )),
+                all_missed,
+            );
+        }
+
+        let mut solved = solver.provider().finalize_solution(solution);
+        let solve_ms = t_solve.elapsed().as_millis() as u64;
+
+        // LAYER 4A (`VIS-10` / `SOLVE-06`, Portage `depgraph._check_required_use`):
+        // post-selection `REQUIRED_USE` validation on final selected source ebuilds.
+        let failing_required_use: Vec<(SolvableId, usize)> = solved
+            .selected
+            .iter()
+            .filter_map(|&sid| {
+                let SolvableEntry::Ebuild { repo_idx, .. } = solver.provider().solvable_entry(sid)
+                else {
+                    return None;
+                };
+                solved
+                    .metas
+                    .get(&sid)
+                    .is_some_and(|m| m.required_use_failure.is_some())
+                    .then_some((sid, repo_idx))
+            })
+            .collect();
+        if !failing_required_use.is_empty() {
+            let report = crate::conflict::build_required_use_conflict_report(
+                solver.provider(),
+                &solved,
+                &failing_required_use,
+            );
+            all_missed.extend_from(solver.provider().take_missed_uncached());
+            return (Err((report, solve_ms, 0)), all_missed);
+        }
+
+        // LAYER 4B (`SOLVE-07`, D1, Portage `packages_with_invalid_use_config` / bug #345979):
+        // post-SAT anti-downgrade guard refusing silent downgrades when a higher
+        // visible unbuilt ebuild in-slot failed solely user-adjustable USE-deps.
+        if let Err(report) =
+            crate::conflict::check_invalid_use_downgrade_guard(solver.provider(), &mut solved)
+        {
+            all_missed.extend_from(solver.provider().take_missed_uncached());
+            return (Err((*report, solve_ms, 0)), all_missed);
+        }
+
+        let t_order = std::time::Instant::now();
+        let ordered_res = match crate::dag::order_plan(solver.provider(), &solved) {
+            Ok(ordered) => Ok((ordered, solve_ms, t_order.elapsed().as_millis() as u64)),
+            Err(cycle) => Err((*cycle, solve_ms, t_order.elapsed().as_millis() as u64)),
+        };
+        all_missed.extend_from(solver.provider().take_missed_uncached());
+        return (ordered_res, all_missed);
+    }
+}
+
+impl PortageProvider<'_> {
     /// Returns `binpkg_idx`s of selected `binpkg_no_equiv_ebuild` binary
     /// packages not justified by any reachable active positive atom with
-    /// `!self.atom_has_visible_ebuild(atom)`. Fixed-point reachability from
-    /// root targets and already-justified solvables prevents cycles of
-    /// unverified binpkgs from self-justifying.
+    /// `!self.atom_has_visible_ebuild(atom)` (`VIS-09`, `SOLVE-04`).
     fn find_unjustified_unequiv_binpkgs(&self, solution: &[SolvableId]) -> Vec<usize> {
         if self.request.usepkgonly {
             return Vec::new();
@@ -393,12 +344,20 @@ impl PortageProvider<'_> {
             .collect()
     }
 
-    fn find_tightenable_any_of(
+    /// Finds the next tightenable `ChoiceGroupKind::{AnyOf, MultiSlotAtom}`
+    /// branch in `solution` with `pos > 0` (`SOLVE-02`), deprioritizing
+    /// `MultiSlotAtom` groups sharing an atom that already returned UNSAT on
+    /// another group so shared blocked atoms cannot starve unrelated groups.
+    fn find_tightenable_choice(
         &self,
         solution: &[SolvableId],
-        tried_groups: &HashSet<u32>,
-    ) -> Option<(u32, Option<SolvableId>, VersionSetId, usize)> {
+        unsat_prefix_len: &HashMap<u32, usize>,
+        evaded_groups: &HashSet<u32>,
+        deprioritized_multislot_atoms: &HashSet<GroundedAtom>,
+    ) -> Option<ChoiceGroupTrial> {
         let mut st = self.state.borrow_mut();
+        let mut fallback: Option<(u32, Option<SolvableId>, usize, Option<GroundedAtom>)> = None;
+
         for &sid in solution {
             let SolvableEntry::AnyOfBranch {
                 owner_sid,
@@ -408,7 +367,7 @@ impl PortageProvider<'_> {
             else {
                 continue;
             };
-            if tried_groups.contains(&group_id) {
+            if evaded_groups.contains(&group_id) {
                 continue;
             }
             let grp = &st.arena.any_of_groups[group_id as usize];
@@ -416,255 +375,52 @@ impl PortageProvider<'_> {
                 continue;
             }
             let pos = grp.ranked.iter().position(|&b| b == sid).unwrap_or(0);
-            if pos > 0 {
-                let allowed = grp.ranked[..pos].to_vec();
-                let name = grp.name;
-                let vs = st
-                    .arena
-                    .intern_vs(VersionSetKey::PinBranches { name, allowed });
-                return Some((group_id, owner_sid, vs, pos));
-            }
-        }
-        None
-    }
-
-    /// Finds one unslotted/`*` positive multi-slot atom in `solution` (root or
-    /// selected solvable dependency) whose `Requirement::Union` was satisfied
-    /// only by a lower-ranked slot (e.g. pre-decided `automake:1.19`) even
-    /// though a higher-ranked viable slot (e.g. `automake:1.20`) is available
-    /// under Portage `_want_update_pkg` (`depgraph.py:8203-8213, 8525`).
-    fn find_tightenable_multislot_union(
-        &self,
-        solution: &[SolvableId],
-        tried_slots: &HashSet<(GroundedAtom, String)>,
-    ) -> Option<MultislotUnionTrial> {
-        let tighten_root = self.request.update || self.request.empty_tree;
-        let tighten_dep = self.request.empty_tree || (self.request.update && self.request.deep);
-        if !tighten_root && !tighten_dep {
-            return None;
-        }
-
-        let mut chosen_branch: HashMap<u32, SolvableId> = HashMap::new();
-        let mut selected_by_cpn: HashMap<Cpn, Vec<(String, Rc<CandidateMeta>)>> = HashMap::new();
-        {
-            let st = self.state.borrow();
-            for &sid in solution {
-                match st.arena.solvables[sid.to_index()] {
-                    SolvableEntry::AnyOfBranch { group_id, .. } => {
-                        chosen_branch.insert(group_id, sid);
-                    }
-                    _ => {
-                        if let Some(m) = st.meta.get(&sid) {
-                            selected_by_cpn
-                                .entry(m.cpv.cpn())
-                                .or_default()
-                                .push((m.slot.slot.clone(), Rc::clone(m)));
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut candidates: Vec<(Option<SolvableId>, GroundedAtom)> = Vec::new();
-        let mut seen: HashSet<(bool, GroundedAtom)> = HashSet::new();
-        if tighten_root {
-            for atom in &self.root_unslotted_atoms {
-                if seen.insert((true, atom.clone())) {
-                    candidates.push((None, atom.clone()));
-                }
-            }
-        }
-        if tighten_dep {
-            let deep_limit = (!self.request.empty_tree)
-                .then_some(self.request.deep_limit)
-                .flatten();
-            if deep_limit.is_some() {
-                self.ensure_deep_limit_depths();
-            }
-            let st = self.state.borrow();
-            let mut flat = Vec::new();
-            for &sid in solution {
-                if matches!(
-                    st.arena.solvables[sid.to_index()],
-                    SolvableEntry::AnyOfBranch { .. }
-                ) {
-                    continue;
-                }
-                if let Some(limit) = deep_limit
-                    && let Some(m) = st.meta.get(&sid)
-                {
-                    let parent_depth = st
-                        .deep_limit_depths
-                        .as_ref()
-                        .and_then(|d| d.get(&(m.cpv.cpn(), m.slot.slot.clone())).copied());
-                    if !parent_depth.is_some_and(|d| d < limit) {
-                        continue;
-                    }
-                }
-                let Some(typed) = st.solvable_typed_deps.get(&sid) else {
-                    continue;
-                };
-                flat.clear();
-                for (class, item) in typed {
-                    expand_chosen_branch_item(&st.arena, &chosen_branch, *class, item, &mut flat);
-                }
-                for (_, atom) in flat.drain(..) {
-                    if atom.blocker.is_blocker()
-                        || atom.slot.as_ref().and_then(SlotDep::slot).is_some()
-                        || self.is_grounded_provided(&atom)
-                        || !st
-                            .known_slots
-                            .get(&atom.cpn)
-                            .is_some_and(|slots| slots.len() > 1)
-                    {
-                        continue;
-                    }
-                    if seen.insert((false, atom.clone())) {
-                        candidates.push((Some(sid), atom));
-                    }
-                }
-            }
-        }
-
-        for (parent_sid, atom) in candidates {
-            let is_root = parent_sid.is_none();
-            if !is_root && self.highest_matching_vdb_excluded_slot(&atom).is_some() {
+            if pos == 0 || unsat_prefix_len.get(&group_id).is_some_and(|&k| pos <= k) {
                 continue;
             }
-            let viable_slots = self.viable_slots_for_multislot_atom(&atom, is_root);
-            if viable_slots.len() <= 1 {
-                continue;
-            }
-            let Some(cur_pos) = best_matching_slot_pos(&selected_by_cpn, &atom, &viable_slots)
-            else {
-                continue;
+            let multislot_atom = match &grp.kind {
+                ChoiceGroupKind::MultiSlotAtom(atom) => Some((**atom).clone()),
+                ChoiceGroupKind::AnyOf => None,
             };
-            if cur_pos == 0 {
+            if let Some(ref atom) = multislot_atom
+                && deprioritized_multislot_atoms.contains(atom)
+            {
+                if fallback.is_none() {
+                    fallback = Some((group_id, owner_sid, pos, multislot_atom));
+                }
                 continue;
             }
-            let untried_prefix: Vec<String> = viable_slots[..cur_pos]
-                .iter()
-                .filter(|s| !tried_slots.contains(&(atom.clone(), (*s).clone())))
-                .cloned()
-                .collect();
-            if untried_prefix.is_empty() {
-                continue;
-            }
-            let trial_req = self.build_multislot_trial_req(parent_sid, &atom, &untried_prefix);
-            return Some(MultislotUnionTrial {
-                parent_sid,
-                atom,
-                viable_slots,
-                untried_prefix,
-                prev_pos: cur_pos,
-                trial_req,
+            let allowed = grp.ranked[..pos].to_vec();
+            let name = grp.name;
+            let pin_vs = st
+                .arena
+                .intern_vs(VersionSetKey::PinBranches { name, allowed });
+            return Some(ChoiceGroupTrial {
+                gid: group_id,
+                owner_sid,
+                pin_vs,
+                prev_pos: pos,
+                multislot_atom,
             });
         }
-        None
+
+        let (gid, owner_sid, prev_pos, multislot_atom) = fallback?;
+        let grp = &st.arena.any_of_groups[gid as usize];
+        let allowed = grp.ranked[..prev_pos].to_vec();
+        let name = grp.name;
+        let pin_vs = st
+            .arena
+            .intern_vs(VersionSetKey::PinBranches { name, allowed });
+        Some(ChoiceGroupTrial {
+            gid,
+            owner_sid,
+            pin_vs,
+            prev_pos,
+            multislot_atom,
+        })
     }
 
-    /// Ranks slots with at least one viable non-excluded candidate matching
-    /// `atom` by `--changed-slot` target priority, highest matching candidate
-    /// version DESC (keeping newer installed VDB slots above older binpkgs),
-    /// and slot name DESC.
-    fn viable_slots_for_multislot_atom(&self, atom: &GroundedAtom, is_root: bool) -> Vec<String> {
-        let mut changed_targets: HashSet<String> = HashSet::new();
-        if self.request.changed_slot {
-            // Inspect canonical VDB slots BEFORE `effective_slots_for_atom`
-            // drops superseded old slots so `--changed-slot` targets retain
-            // priority matching `matching_slots_for_cpn`.
-            let vdb_slots: Vec<String> = self
-                .vdb_indices_for_cpn(&atom.cpn)
-                .iter()
-                .map(|&vi| self.cached_vdb_meta(vi).slot.slot.clone())
-                .collect();
-            for s in vdb_slots {
-                if let Some(vi) = self.canonical_vdb_idx_for_slot(&atom.cpn, &s)
-                    && let Some(new_slot) = self.changed_main_slot_for_vdb(vi)
-                {
-                    changed_targets.insert(new_slot);
-                }
-            }
-        }
-
-        let slots = self.effective_slots_for_atom(atom, is_root);
-        let prefer_installed = self.prefer_installed_slot_for_cpn(is_root, &atom.cpn);
-        let mut ranked: Vec<MultislotAtomRankKey> = Vec::new();
-        for s in slots {
-            let best_non_vdb = self
-                .visible_repo_candidates(&atom.cpn, Some(&s))
-                .filter(|(_, m)| m.matches_atom(atom))
-                .chain(self.visible_binpkg_candidates_for_atom(atom, Some(&s)))
-                .map(|(_, m)| m.cpv.version.clone())
-                .max();
-            let vdb_info = self
-                .canonical_vdb_idx_for_slot(&atom.cpn, &s)
-                .filter(|&vi| !self.is_vdb_force_rebuilt(vi))
-                .map(|vi| (vi, self.cached_vdb_meta(vi)))
-                .filter(|(_, vm)| vm.matches_atom(atom));
-            let vdb_visible = vdb_info.as_ref().is_some_and(|(vi, vm)| {
-                self.is_vdb_cli_excluded(*vi)
-                    || !self.vdb_needs_visible_replacement(*vi, vm, !prefer_installed)
-            });
-            let vdb_ver = vdb_info.map(|(_, vm)| vm.cpv.version.clone());
-            let slot_visible = best_non_vdb.is_some() || vdb_visible;
-            let best_ver = if best_non_vdb.is_some() && !vdb_visible {
-                best_non_vdb
-            } else {
-                best_non_vdb.into_iter().chain(vdb_ver).max()
-            };
-            let Some(best_ver) = best_ver else {
-                continue;
-            };
-            ranked.push(MultislotAtomRankKey {
-                is_changed_target: Reverse(changed_targets.contains(&s)),
-                slot_visible: Reverse(slot_visible),
-                best_ver: Reverse(best_ver),
-                slot: Reverse(s),
-            });
-        }
-        ranked.sort();
-        ranked.into_iter().map(|k| k.slot.0).collect()
-    }
-
-    fn build_multislot_trial_req(
-        &self,
-        parent_sid: Option<SolvableId>,
-        atom: &GroundedAtom,
-        slots: &[String],
-    ) -> ConditionalRequirement {
-        let req = self.intern_atom_slots_req(atom, slots);
-        match parent_sid {
-            None => ConditionalRequirement::from(req),
-            Some(psid) => {
-                let mut st = self.state.borrow_mut();
-                let parent_name = st.arena.solvables[psid.to_index()].name();
-                let cond_vs = st.arena.intern_vs(VersionSetKey::PinBranches {
-                    name: parent_name,
-                    allowed: vec![psid],
-                });
-                let cond_id = st.arena.intern_condition(Condition::Requirement(cond_vs));
-                req.with_condition(cond_id)
-            }
-        }
-    }
-
-    fn solution_best_slot_pos(
-        &self,
-        solution: &[SolvableId],
-        atom: &GroundedAtom,
-        viable_slots: &[String],
-    ) -> Option<usize> {
-        let st = self.state.borrow();
-        solution
-            .iter()
-            .filter_map(|sid| st.meta.get(sid))
-            .filter(|m| m.cpv.cpn() == atom.cpn && m.matches_atom(atom))
-            .filter_map(|m| viable_slots.iter().position(|s| s == &m.slot.slot))
-            .min()
-    }
-
-    fn any_of_chosen_pos(&self, solution: &[SolvableId], gid: u32) -> Option<usize> {
+    fn choice_group_chosen_pos(&self, solution: &[SolvableId], gid: u32) -> Option<usize> {
         let st = self.state.borrow();
         let grp = st.arena.any_of_groups.get(gid as usize)?;
         for &sid in solution {
@@ -759,38 +515,54 @@ impl PortageProvider<'_> {
             resolved_deps,
             subslot_rebuilds,
             warnings: st.warnings.clone(),
+            invalid_use_skipped: Vec::new(),
         }
     }
 }
 
-fn best_matching_slot_pos(
-    selected_by_cpn: &HashMap<Cpn, Vec<(String, Rc<CandidateMeta>)>>,
-    atom: &GroundedAtom,
-    viable_slots: &[String],
-) -> Option<usize> {
-    let selected = selected_by_cpn.get(&atom.cpn)?;
-    selected
-        .iter()
-        .filter(|(_, m)| m.matches_atom(atom))
-        .filter_map(|(slot, _)| viable_slots.iter().position(|s| s == slot))
-        .min()
+struct ChoiceGroupTrial {
+    gid: u32,
+    owner_sid: Option<SolvableId>,
+    pin_vs: VersionSetId,
+    prev_pos: usize,
+    multislot_atom: Option<GroundedAtom>,
 }
 
-fn tighten_any_of(
+/// Layer 2A (`SOLVE-02`): unified bounded preference tightening over both
+/// `ChoiceGroupKind::AnyOf` and `ChoiceGroupKind::MultiSlotAtom` groups on the
+/// warm `Solver`.
+///
+/// Splits exhausted groups into permanent monotonic `unsat_prefix_len`
+/// (`gid -> max prefix length k` proven UNSAT: since `pinned_constraints` only
+/// grows, any `pos <= k` has `ranked[..pos] ⊆ ranked[..k]` and stays UNSAT,
+/// while a later drift to `pos > k` remains tightenable) and progress-cleared
+/// `evaded_groups` (inserted on `!owner_kept` or non-progressing SAT trials and
+/// cleared whenever ANY group commits a tightening pin).
+fn tighten_choice_groups(
     solver: &mut Solver<PortageProvider<'_>>,
     reqs: &[ConditionalRequirement],
     soft_reqs: &[SolvableId],
     pinned_constraints: &mut Vec<VersionSetId>,
-    tried_groups: &mut HashSet<u32>,
     solution: &mut Vec<SolvableId>,
 ) {
-    // D-14: mark `gid` exhausted only when tightened to `pos == 0` (or
-    // no progress) or when the trial is UNSAT.
-    const MAX_TIGHTEN_PASSES: usize = 16;
-    for _ in 0..MAX_TIGHTEN_PASSES {
-        let Some((gid, owner_sid, pin_vs, prev_pos)) = solver
-            .provider()
-            .find_tightenable_any_of(solution, tried_groups)
+    const MAX_CHOICE_TIGHTEN_PASSES: usize = 32;
+    let mut unsat_prefix_len: HashMap<u32, usize> = HashMap::new();
+    let mut evaded_groups: HashSet<u32> = HashSet::new();
+    let mut deprioritized_multislot_atoms: HashSet<GroundedAtom> = HashSet::new();
+
+    for _ in 0..MAX_CHOICE_TIGHTEN_PASSES {
+        let Some(ChoiceGroupTrial {
+            gid,
+            owner_sid,
+            pin_vs,
+            prev_pos,
+            multislot_atom,
+        }) = solver.provider().find_tightenable_choice(
+            solution,
+            &unsat_prefix_len,
+            &evaded_groups,
+            &deprioritized_multislot_atoms,
+        )
         else {
             break;
         };
@@ -803,24 +575,31 @@ fn tighten_any_of(
                 .soft_requirements(soft_reqs.to_vec()),
         ) {
             // Reject trials where CDCL evaded `PinBranches` by dropping or
-            // reverting `owner_sid` instead of tightening the `|| ( )` choice.
+            // reverting `owner_sid` instead of tightening the choice group.
             let owner_kept = owner_sid.is_none_or(|osid| better.contains(&osid));
-            let new_pos = solver.provider().any_of_chosen_pos(&better, gid);
+            let new_pos = solver.provider().choice_group_chosen_pos(&better, gid);
             if owner_kept && new_pos.is_some_and(|p| p < prev_pos) {
                 *pinned_constraints = trial;
                 *solution = better;
-                if new_pos == Some(0) {
-                    tried_groups.insert(gid);
-                }
+                evaded_groups.clear();
             } else {
-                tried_groups.insert(gid);
+                evaded_groups.insert(gid);
             }
         } else {
-            tried_groups.insert(gid);
+            unsat_prefix_len
+                .entry(gid)
+                .and_modify(|k| *k = (*k).max(prev_pos))
+                .or_insert(prev_pos);
+            if let Some(atom) = multislot_atom {
+                deprioritized_multislot_atoms.insert(atom);
+            }
         }
     }
 }
 
+/// Layer 2B (`SOLVE-03`): reverts unneeded speculative sub-slot / new-slot
+/// rebuilds back to installed `Vdb` on the warm `Solver` so dead transitive
+/// build deps are pruned.
 fn prune_speculative_rebuilds(
     solver: &mut Solver<PortageProvider<'_>>,
     reqs: &[ConditionalRequirement],
@@ -828,8 +607,6 @@ fn prune_speculative_rebuilds(
     pinned_constraints: &mut Vec<VersionSetId>,
     solution: &mut Vec<SolvableId>,
 ) {
-    // Re-solve with unnecessary speculative sub-slot rebuilds pinned back to VDB
-    // so transitive BDEPEND/DEPEND pulled solely by the reverted Ebuild are pruned.
     const MAX_SPECULATIVE_REVERT_PASSES: usize = 4;
     for _ in 0..MAX_SPECULATIVE_REVERT_PASSES {
         let revert_pins = solver
@@ -875,59 +652,6 @@ fn prune_speculative_rebuilds(
     }
 }
 
-fn tighten_multislot_unions(
-    solver: &mut Solver<PortageProvider<'_>>,
-    effective_reqs: &mut Vec<ConditionalRequirement>,
-    soft_reqs: &[SolvableId],
-    pinned_constraints: &[VersionSetId],
-    solution: &mut Vec<SolvableId>,
-) -> bool {
-    const MAX_UNION_TIGHTEN_PASSES: usize = 16;
-    let mut tried_slots: HashSet<(GroundedAtom, String)> = HashSet::new();
-    let mut changed = false;
-
-    for _ in 0..MAX_UNION_TIGHTEN_PASSES {
-        let Some(trial_spec) = solver
-            .provider()
-            .find_tightenable_multislot_union(solution, &tried_slots)
-        else {
-            break;
-        };
-        let mut trial_reqs = effective_reqs.clone();
-        trial_reqs.push(trial_spec.trial_req);
-        let accepted = match solver.solve(
-            Problem::new()
-                .requirements(trial_reqs.clone())
-                .constraints(pinned_constraints.to_vec())
-                .soft_requirements(soft_reqs.to_vec()),
-        ) {
-            Ok(better) => {
-                // Reject trials where CDCL evaded the parent condition by
-                // dropping or downgrading `parent_sid` instead of upgrading the slot.
-                let parent_kept = trial_spec
-                    .parent_sid
-                    .is_none_or(|psid| better.contains(&psid));
-                let new_pos = solver.provider().solution_best_slot_pos(
-                    &better,
-                    &trial_spec.atom,
-                    &trial_spec.viable_slots,
-                );
-                if parent_kept && new_pos.is_some_and(|p| p < trial_spec.prev_pos) {
-                    *effective_reqs = trial_reqs;
-                    *solution = better;
-                    changed = true;
-                    true
-                } else {
-                    false
-                }
-            }
-            Err(_) => false,
-        };
-        if !accepted {
-            for s in trial_spec.untried_prefix {
-                tried_slots.insert((trial_spec.atom.clone(), s));
-            }
-        }
-    }
-    changed
-}
+#[cfg(test)]
+#[path = "solve_tests.rs"]
+mod tests;

@@ -392,7 +392,24 @@ impl GraphEval<'_> {
                     }
                 }
                 Some(VersionSetKey::AnyOfAll { name }) => match self.provider.name_key(name) {
-                    NameKey::AnyOfGroup(gid) => self.probe_any_of_group(gid),
+                    NameKey::AnyOfGroup(gid) => {
+                        if let Some(atom) = self.provider.multislot_group_atom(gid) {
+                            let r = self.probe_atom(&atom);
+                            if probe_one_hop && matches!(&r, FixResult::Fixable(p) if p.is_empty())
+                            {
+                                if let Some(one_hop) = self.probe_unique_visible_target_deps(&atom)
+                                {
+                                    and_results([r, one_hop])
+                                } else {
+                                    r
+                                }
+                            } else {
+                                r
+                            }
+                        } else {
+                            self.probe_any_of_group(gid)
+                        }
+                    }
                     NameKey::PkgSlot { .. } => FixResult::unfixable_conj(),
                 },
                 Some(VersionSetKey::ProtectedSlot { .. }) => FixResult::unfixable_conj(),
@@ -423,6 +440,9 @@ impl GraphEval<'_> {
     }
 
     fn probe_any_of_group(&mut self, gid: u32) -> FixResult {
+        if let Some(atom) = self.provider.multislot_group_atom(gid) {
+            return self.probe_atom(&atom);
+        }
         let branches = self.provider.any_of_group_branches(gid);
         let mut branch_results = Vec::with_capacity(branches.len());
         for bsid in branches {
@@ -526,6 +546,9 @@ fn record_visited_req(
             Some(VersionSetKey::AnyOfAll { name }) => {
                 if let NameKey::AnyOfGroup(gid) = provider.name_key(name) {
                     anyofs.insert(gid);
+                    if let Some(atom) = provider.multislot_group_atom(gid) {
+                        atoms.insert(atom);
+                    }
                 }
             }
             _ => {}
@@ -540,6 +563,10 @@ fn extract_req_atom(provider: &PortageProvider<'_>, req: Requirement) -> Option<
     };
     match provider.version_set_key(vs_id) {
         Some(VersionSetKey::Atom { atom, .. }) => Some(atom),
+        Some(VersionSetKey::AnyOfAll { name }) => match provider.name_key(name) {
+            NameKey::AnyOfGroup(gid) => provider.multislot_group_atom(gid),
+            NameKey::PkgSlot { .. } => None,
+        },
         _ => None,
     }
 }
@@ -552,9 +579,21 @@ fn attach_conj_atom(res: &mut FixResult, atom: GroundedAtom) {
 }
 
 fn extract_req_use_deps(provider: &PortageProvider<'_>, req: Requirement) -> Vec<GroundedUseDep> {
-    extract_req_atom(provider, req)
-        .map(|a| a.use_deps)
-        .unwrap_or_default()
+    let vs_id = match req {
+        Requirement::Single(vs) => vs,
+        Requirement::Union(u) => {
+            let Some(first) = provider.version_sets_in_union(u).next() else {
+                return Vec::new();
+            };
+            first
+        }
+    };
+    match provider.version_set_key(vs_id) {
+        Some(VersionSetKey::Atom { atom, .. }) => atom.use_deps,
+        // `MultiSlotAtom` / `AnyOf` branches emit their own `VersionSetKey::Atom`
+        // child edge carrying the exact `use_deps` for each target slot.
+        _ => Vec::new(),
+    }
 }
 
 /// Checks currently-satisfied conjunctive sibling atoms with USE deps against

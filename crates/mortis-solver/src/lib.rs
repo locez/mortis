@@ -267,7 +267,7 @@ impl Engine {
     /// refreshed binhost `Packages` index bytes (used when the on-disk
     /// `<eroot>/var/cache/edb/binhost` cache is read-only) and deferring
     /// per-binrepo `getbinpkg-{exclude,include}` filtering to `ResolveFilters`
-    /// so CLI overrides follow Portage `bintree.py:1398-1433`.
+    /// so CLI overrides follow Portage `bintree.populate` (`VIS-02`).
     pub fn load_data_with_binhost_overrides(
         config: PortageConfig,
         binhost_overrides: &BTreeMap<String, Vec<u8>>,
@@ -872,8 +872,23 @@ fn resolve_on_universe(
         );
     }
 
-    let provider = provider::PortageProvider::new(universe, request, filters, set_cache);
-    let (result, missed) = provider.solve_and_order(set_cache);
+    let env = match provider::SolveEnv::build(universe, request, filters, set_cache) {
+        Ok(env) => env,
+        Err(err) => {
+            return (
+                unsat_resolve_plan(
+                    base_warnings,
+                    err.into_conflict_report(),
+                    stats,
+                    use_expand,
+                    use_expand_hidden,
+                ),
+                None,
+                provider::MissedHydration::default(),
+            );
+        }
+    };
+    let (result, missed) = provider::solve_and_order(&env);
     match result {
         Ok((ordered, solve_ms, order_ms)) => {
             stats.solve_ms = solve_ms;

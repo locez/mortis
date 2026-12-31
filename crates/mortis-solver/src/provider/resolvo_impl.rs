@@ -1,6 +1,9 @@
 //! `resolvo::Interner` and `resolvo::DependencyProvider` trait implementations
 //! for [`PortageProvider`].
 
+use std::cmp::Reverse;
+use std::collections::HashSet;
+
 use mortis_pms::parse_dep_expr;
 use resolvo::{
     Candidates, Condition, ConditionId, ConditionalRequirement, DenseIndex, Dependencies,
@@ -9,16 +12,20 @@ use resolvo::{
 };
 
 use super::{CandidateMeta, PortageProvider};
-use crate::intern::{BranchItem, NameKey, OwnedDisplay, SolvableEntry, VersionSetKey};
+use crate::intern::{
+    BranchItem, ChoiceGroupKind, NameKey, OwnedDisplay, SolvableEntry, VersionSetKey,
+};
 use crate::model::{
     DepClass, ExclusionTag, GroundedAtom, GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi,
 };
 use crate::policy::disposition::BeatsVdbQuery;
-use crate::policy::rank::{SlotCandidateRankKey, classify_candidate_bucket};
+use crate::policy::rank::{MultislotAtomRankKey, SlotCandidateRankKey, classify_candidate_bucket};
 use crate::policy::routing::{
     DepRouteCtx, DepRouting, SolvableKind, parse_eapi_num, route_dep_class,
 };
 use crate::updates::rewrite_dep_expr;
+
+type AnyOfBranchSpec = (SolvableId, Option<SolvableId>, Vec<BranchItem>, usize);
 
 impl Interner for PortageProvider<'_> {
     type NameId = NameId;
@@ -142,9 +149,10 @@ impl DependencyProvider for PortageProvider<'_> {
                 Some(built)
             }
             NameKey::AnyOfGroup(gid) => {
-                let branches: Vec<(SolvableId, Option<SolvableId>, Vec<BranchItem>, usize)> = {
+                let (kind, branches): (ChoiceGroupKind, Vec<AnyOfBranchSpec>) = {
                     let st = self.state.borrow();
-                    st.arena.any_of_groups[gid as usize]
+                    let grp = &st.arena.any_of_groups[gid as usize];
+                    let list = grp
                         .branches
                         .iter()
                         .filter_map(|&sid| match &st.arena.solvables[sid.to_index()] {
@@ -156,9 +164,15 @@ impl DependencyProvider for PortageProvider<'_> {
                             } => Some((sid, *owner_sid, items.clone(), *branch_idx)),
                             _ => None,
                         })
-                        .collect()
+                        .collect();
+                    (grp.kind.clone(), list)
                 };
-                let ranked = self.rank_any_of_branches(&branches);
+                let ranked = match &kind {
+                    ChoiceGroupKind::AnyOf => self.rank_any_of_branches(&branches),
+                    ChoiceGroupKind::MultiSlotAtom(atom) => {
+                        self.rank_multislot_branches(atom, &branches)
+                    }
+                };
                 let favored = ranked.first().copied();
                 self.state.borrow_mut().arena.any_of_groups[gid as usize].ranked = ranked.clone();
                 Some(Candidates {
@@ -257,6 +271,11 @@ impl DependencyProvider for PortageProvider<'_> {
                 items, owner_sid, ..
             } => {
                 let owner_meta = owner_sid.and_then(|o| self.state.borrow().meta.get(&o).cloned());
+                // Pass this `AnyOfBranch`'s own `SolvableId` as `owner_sid` for
+                // non-root branches so Layer 2A `owner_kept` prevents flipping
+                // an outer `|| ()` branch to evade tightening, while passing
+                // the owning real package's `CandidateMeta` for finite `--deep=<N>` gating.
+                let branch_owner_sid = owner_sid.map(|_| solvable);
                 for item in &items {
                     match item {
                         BranchItem::Atom(atom) => {
@@ -271,9 +290,11 @@ impl DependencyProvider for PortageProvider<'_> {
                                     );
                                 }
                             } else if !self.is_grounded_provided(atom) {
-                                reqs.push(ConditionalRequirement::from(
-                                    self.encode_positive_atom(atom, owner_sid.is_none()),
-                                ));
+                                reqs.push(ConditionalRequirement::from(self.encode_positive_atom(
+                                    atom,
+                                    branch_owner_sid,
+                                    owner_meta.as_deref(),
+                                )));
                             }
                         }
                         BranchItem::AnyOf(sub_gid) => {
@@ -321,7 +342,8 @@ impl DependencyProvider for PortageProvider<'_> {
                 let eapi_num = parse_eapi_num(&self.universe.vdb_effective_eapi(vdb_idx));
                 let mut typed = Vec::new();
                 if self.request.empty_tree
-                    && let Some(guard_exprs) = self.complete_graph_guard_exprs.get(&vdb_idx)
+                    && let Some(guard_exprs) =
+                        self.soundness.complete_graph_guard_exprs.get(&vdb_idx)
                 {
                     // Kept VDB package pulled by `rdep_guard` under partial
                     // `--emptytree`: encode only its broken runtime deps so
@@ -342,7 +364,8 @@ impl DependencyProvider for PortageProvider<'_> {
                     // (Portage `Package._validate_metadata`).
                     let deep_active = self.request.empty_tree
                         || (self.request.deep && self.vdb_within_deep_limit(vdb_idx));
-                    let in_complete_graph = self.complete_graph_vdb_idxs.contains(&vdb_idx);
+                    let in_complete_graph =
+                        self.soundness.complete_graph_vdb_idxs.contains(&vdb_idx);
                     let full_complete_graph = self.request.complete_graph == Some(true);
                     let include_vdb_bdeps = self.include_vdb_bdeps();
                     let binding_idxs = self.vdb_bindings_by_idx.get(&vdb_idx);
@@ -710,5 +733,115 @@ fn collect_unconditional_blockers(exprs: &[GroundedExpr], f: &mut impl FnMut(&Gr
             GroundedExpr::AllOf(v) => collect_unconditional_blockers(v, f),
             GroundedExpr::Atom(_) | GroundedExpr::AnyOf(_) => {}
         }
+    }
+}
+
+impl PortageProvider<'_> {
+    /// Ranks branches of a [`ChoiceGroupKind::MultiSlotAtom`] group by
+    /// [`MultislotAtomRankKey`] (`is_changed_target`, verified-viable vs
+    /// unverified `binpkg_no_equiv_ebuild`, `slot_visible`, `best_ver` DESC,
+    /// `slot` DESC), appending non-viable slots in original order so excluded
+    /// candidates remain visible in UNSAT conflict reports (`SOLVE-01`).
+    pub(super) fn rank_multislot_branches(
+        &self,
+        atom: &GroundedAtom,
+        branches: &[(SolvableId, Option<SolvableId>, Vec<BranchItem>, usize)],
+    ) -> Vec<SolvableId> {
+        if branches.len() <= 1 {
+            return branches.iter().map(|b| b.0).collect();
+        }
+        let is_root = branches[0].1.is_none();
+        let mut changed_targets: HashSet<String> = HashSet::new();
+        if self.request.changed_slot {
+            let vdb_slots: Vec<String> = self
+                .vdb_indices_for_cpn(&atom.cpn)
+                .iter()
+                .map(|&vi| self.cached_vdb_meta(vi).slot.slot.clone())
+                .collect();
+            for s in vdb_slots {
+                if let Some(vi) = self.canonical_vdb_idx_for_slot(&atom.cpn, &s)
+                    && let Some(new_slot) = self.changed_main_slot_for_vdb(vi)
+                {
+                    changed_targets.insert(new_slot);
+                }
+            }
+        }
+
+        let prefer_installed = self.prefer_installed_slot_for_cpn(is_root, &atom.cpn);
+        let mut viable: Vec<(MultislotAtomRankKey, SolvableId)> = Vec::new();
+        let mut non_viable: Vec<(usize, SolvableId)> = Vec::new();
+
+        for (sid, _, items, bidx) in branches {
+            let slot_name = items.iter().find_map(|it| match it {
+                BranchItem::Atom(a) => a.slot.as_ref().and_then(|sd| sd.slot()).map(str::to_owned),
+                BranchItem::AnyOf(_) => None,
+            });
+            let Some(slot_name) = slot_name else {
+                non_viable.push((*bidx, *sid));
+                continue;
+            };
+
+            let mut verified_non_vdb_max: Option<mortis_pms::Version> = None;
+            let mut unverified_binpkg_max: Option<mortis_pms::Version> = None;
+            for (_, m) in self
+                .visible_repo_candidates(&atom.cpn, Some(&slot_name))
+                .filter(|(_, m)| m.matches_atom(atom))
+                .chain(self.visible_binpkg_candidates_for_atom(atom, Some(&slot_name)))
+            {
+                let slot_max = if m.binpkg_no_equiv_ebuild {
+                    &mut unverified_binpkg_max
+                } else {
+                    &mut verified_non_vdb_max
+                };
+                if slot_max.as_ref().is_none_or(|cur| m.cpv.version > *cur) {
+                    *slot_max = Some(m.cpv.version.clone());
+                }
+            }
+            let vdb_info = self
+                .canonical_vdb_idx_for_slot(&atom.cpn, &slot_name)
+                .filter(|&vi| !self.is_vdb_force_rebuilt(vi))
+                .map(|vi| (vi, self.cached_vdb_meta(vi)))
+                .filter(|(_, vm)| vm.matches_atom(atom));
+            let vdb_visible = vdb_info.as_ref().is_some_and(|(vi, vm)| {
+                self.is_vdb_cli_excluded(*vi)
+                    || !self.vdb_needs_visible_replacement(*vi, vm, !prefer_installed)
+            });
+            let vdb_ver = vdb_info.map(|(_, vm)| vm.cpv.version.clone());
+
+            let has_verified_viable = verified_non_vdb_max.is_some() || vdb_visible;
+            let best_non_vdb = if verified_non_vdb_max.is_some() {
+                verified_non_vdb_max
+            } else {
+                unverified_binpkg_max
+            };
+            let slot_visible = best_non_vdb.is_some() || vdb_visible;
+            let best_ver = if best_non_vdb.is_some() && !vdb_visible {
+                best_non_vdb
+            } else {
+                best_non_vdb.into_iter().chain(vdb_ver).max()
+            };
+            let Some(best_ver) = best_ver else {
+                non_viable.push((*bidx, *sid));
+                continue;
+            };
+            viable.push((
+                MultislotAtomRankKey {
+                    is_changed_target: Reverse(changed_targets.contains(&slot_name)),
+                    has_verified_viable: Reverse(has_verified_viable),
+                    slot_visible: Reverse(slot_visible),
+                    best_ver: Reverse(best_ver),
+                    slot: Reverse(slot_name),
+                },
+                *sid,
+            ));
+        }
+
+        viable.sort_by(|a, b| a.0.cmp(&b.0));
+        non_viable.sort_by_key(|(bidx, _)| *bidx);
+        viable
+            .into_iter()
+            .map(|(_, sid)| sid)
+            .chain(non_viable.into_iter().map(|(_, sid)| sid))
+            .collect()
     }
 }

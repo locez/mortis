@@ -4,85 +4,15 @@
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use mortis_pms::{Blocker, Cpn, DepAtom, SlotDep};
+use mortis_pms::{Blocker, Cpn, SlotDep};
 use resolvo::{ConditionalRequirement, DenseIndex, NameId, Requirement, SolvableId, VersionSetId};
 
 use super::{CandidateMeta, PortageProvider};
 use crate::intern::{BranchItem, InternArena, NameKey, SolvableEntry, VersionSetKey};
 use crate::model::{DepClass, GroundedAtom, GroundedExpr};
 use crate::policy::rank::SlotRankKey;
-use crate::target::{TargetError, resolve_solver_target};
 
 impl PortageProvider<'_> {
-    pub(crate) fn parse_target_atom(&self, raw: &str) -> Result<DepAtom, TargetError> {
-        let st = self.state.borrow();
-        let atom = resolve_solver_target(
-            self.universe.repos,
-            self.universe.vdb,
-            self.universe.binpkgs,
-            &self.universe.updates,
-            st.known_slots.keys(),
-            raw,
-        )?;
-        Ok(self
-            .universe
-            .updates
-            .rewrite_root_atom(self.universe.vdb, &atom))
-    }
-
-    pub(super) fn is_provided(&self, atom: &DepAtom) -> bool {
-        self.universe
-            .provided_cpvs
-            .iter()
-            .any(|cpv| atom.matches_cpv(cpv))
-    }
-
-    pub(crate) fn is_grounded_provided(&self, atom: &GroundedAtom) -> bool {
-        self.universe
-            .provided_cpvs
-            .iter()
-            .any(|cpv| atom.matches_cpv(cpv))
-    }
-
-    /// Returns slots for `atom` filtered to slots with at least one candidate
-    /// matching `atom`'s version/slot/repo (falling back to all matching slots
-    /// if none exist), preventing versioned unslotted targets like
-    /// `=sys-devel/gcc-14.2` from marking unrelated installed slots.
-    pub(super) fn matching_slots_for_atom(&self, atom: &DepAtom) -> Vec<String> {
-        let all = self.matching_slots_for_cpn(
-            &atom.cpn,
-            atom.slot.as_ref(),
-            self.prefer_installed_slot(true),
-        );
-        if atom.slot.as_ref().and_then(SlotDep::slot).is_some()
-            || (atom.op.is_none() && atom.repo.is_none())
-        {
-            return all;
-        }
-        let filtered: Vec<String> = all
-            .iter()
-            .filter(|s| {
-                self.universe.repos.get(&atom.cpn).any(|p| {
-                    p.slot.slot == **s && atom.matches_pkg(&p.cpv, Some(&p.slot), Some(&p.repo))
-                }) || self.binpkg_indices_for_cpn(&atom.cpn).iter().any(|&bi| {
-                    let p = &self.universe.binpkgs.packages[bi];
-                    let (eff_cpv, eff_slot) = self.universe.updates.effective_binpkg_cpv_slot(p);
-                    eff_slot.slot == **s
-                        && atom.matches_pkg(
-                            &eff_cpv,
-                            Some(&eff_slot),
-                            (!p.repo.is_empty()).then_some(p.repo.as_str()),
-                        )
-                }) || self.vdb_indices_for_cpn(&atom.cpn).iter().any(|&vi| {
-                    let m = self.cached_vdb_meta(vi);
-                    m.slot.slot == **s && atom.matches_pkg(&m.cpv, Some(&m.slot), m.repo_opt())
-                })
-            })
-            .cloned()
-            .collect();
-        if filtered.is_empty() { all } else { filtered }
-    }
-
     pub(super) fn record_missed_uncached(&self, cpn: &Cpn) {
         let uncached = self.universe.repos.has_uncached(cpn);
         let unvalidated = self.universe.repos.has_unvalidated_md5(cpn);
@@ -142,13 +72,7 @@ impl PortageProvider<'_> {
         if let Some(cached) = self.state.borrow().ranked_slots_cache.get(&cache_key) {
             return cached.clone();
         }
-        let slots = self
-            .state
-            .borrow()
-            .known_slots
-            .get(cpn)
-            .cloned()
-            .unwrap_or_default();
+        let slots = self.known_slots.get(cpn).cloned().unwrap_or_default();
         if slots.is_empty() {
             return vec!["0".to_owned()];
         }
@@ -313,7 +237,7 @@ impl PortageProvider<'_> {
             if installed_match_count > 1 && !target_slots.is_empty() {
                 // Hard requirement: at least one matching slot (ranked with
                 // newest visible slot first under `-u`, e.g. `gcc:15`).
-                let hard_req = self.encode_positive_atom(atom, true);
+                let hard_req = self.encode_positive_atom(atom, None, None);
                 reqs.push(ConditionalRequirement::from(hard_req));
 
                 // Soft requirements: upgrade/rebuild every unblocked installed
@@ -336,7 +260,7 @@ impl PortageProvider<'_> {
             }
         }
 
-        let req = self.encode_positive_atom(atom, true);
+        let req = self.encode_positive_atom(atom, None, None);
         reqs.push(ConditionalRequirement::from(req));
     }
 
@@ -451,8 +375,93 @@ impl PortageProvider<'_> {
         }
     }
 
-    pub(super) fn encode_positive_atom(&self, atom: &GroundedAtom, is_root: bool) -> Requirement {
+    /// Returns `true` if `slot` has at least one candidate (VDB, repo, or
+    /// enabled binpkg, ignoring visibility & USE) matching `atom`'s CPV/slot/repo.
+    fn slot_has_any_cpv_repo_match(&self, atom: &GroundedAtom, slot: &str) -> bool {
+        self.vdb_indices_for_cpn(&atom.cpn).iter().any(|&vi| {
+            let m = self.cached_vdb_meta(vi);
+            m.slot.slot == slot && m.matches_atom_ignoring_use(atom)
+        }) || self.universe.repos.get(&atom.cpn).any(|p| {
+            p.slot.slot == slot
+                && atom.matches_cpv(&p.cpv)
+                && atom.matches_slot(&p.slot)
+                && atom.matches_repo(Some(p.repo.as_str()))
+        }) || (self.binpkgs_enabled()
+            && self.binpkg_indices_for_cpn(&atom.cpn).iter().any(|&bi| {
+                let p = &self.universe.binpkgs.packages[bi];
+                if p.is_remote && !self.remote_binpkgs_enabled() {
+                    return false;
+                }
+                let (eff_cpv, eff_slot) = self.universe.updates.effective_binpkg_cpv_slot(p);
+                eff_slot.slot == slot
+                    && atom.matches_cpv(&eff_cpv)
+                    && atom.matches_slot(&eff_slot)
+                    && atom.matches_repo((!p.repo.is_empty()).then_some(p.repo.as_str()))
+            }))
+    }
+
+    /// Encodes a positive grounded dependency atom into a `resolvo`
+    /// [`Requirement`].
+    ///
+    /// Under update-scoped multi-slot resolution (`SOLVE-01`), emits a unified
+    /// `ChoiceGroupKind::MultiSlotAtom` so `DecideQueue` cannot short-circuit on
+    /// an older installed slot and Layer 2A can tighten any VSIDS drift.
+    /// Non-update mode and all other cases keep `Requirement::Union` /
+    /// `Requirement::Single`.
+    pub(super) fn encode_positive_atom(
+        &self,
+        atom: &GroundedAtom,
+        owner_sid: Option<SolvableId>,
+        owner_meta: Option<&CandidateMeta>,
+    ) -> Requirement {
+        let is_root = owner_sid.is_none();
         let slots = self.effective_slots_for_atom(atom, is_root);
+        let update_scoped = if is_root {
+            self.request.update || self.request.empty_tree
+        } else {
+            self.request.empty_tree || (self.request.update && self.request.deep)
+        };
+        let within_deep_limit = if is_root || self.request.empty_tree {
+            true
+        } else if let Some(limit) = self.request.deep_limit {
+            owner_meta.is_some_and(|m| {
+                self.deep_limit_slot_depth(&m.cpv.cpn(), &m.slot.slot)
+                    .is_some_and(|d| d < limit)
+            })
+        } else {
+            true
+        };
+        if slots.len() > 1
+            && atom.slot.as_ref().and_then(SlotDep::slot).is_none()
+            && update_scoped
+            && within_deep_limit
+            && (is_root || self.highest_matching_vdb_excluded_slot(atom).is_none())
+        {
+            // Restrict versioned/repo-pinned atoms to candidate-bearing slots
+            // so empty slots never emit phantom `UnresolvedDependency` hints.
+            let candidate_slots: Vec<String> = if atom.op.is_some() || atom.repo.is_some() {
+                slots
+                    .iter()
+                    .filter(|s| self.slot_has_any_cpv_repo_match(atom, s))
+                    .cloned()
+                    .collect()
+            } else {
+                slots.clone()
+            };
+            if candidate_slots.len() == 1 {
+                return self.intern_atom_slots_req(atom, &candidate_slots);
+            }
+            if candidate_slots.len() > 1 {
+                let mut st = self.state.borrow_mut();
+                let (_, group_name) =
+                    st.arena
+                        .alloc_multislot_atom(owner_sid, atom.clone(), &candidate_slots);
+                let vs = st
+                    .arena
+                    .intern_vs(VersionSetKey::AnyOfAll { name: group_name });
+                return Requirement::Single(vs);
+            }
+        }
         self.intern_atom_slots_req(atom, &slots)
     }
 
@@ -623,9 +632,11 @@ impl PortageProvider<'_> {
                             atom, owner_sid, owner_meta, reqs, constrains,
                         );
                     } else if !self.is_grounded_provided(atom) {
-                        reqs.push(ConditionalRequirement::from(
-                            self.encode_positive_atom(atom, false),
-                        ));
+                        reqs.push(ConditionalRequirement::from(self.encode_positive_atom(
+                            atom,
+                            Some(owner_sid),
+                            owner_meta,
+                        )));
                     }
                 }
                 GroundedExpr::AllOf(inner) => {
@@ -691,7 +702,7 @@ impl PortageProvider<'_> {
     /// an unslotted `@world`/`@system` entry when another unblocked installed
     /// slot (or `owner_meta` itself) already satisfies every matching protected
     /// atom.
-    pub(super) fn vdb_protected_set_label_for_blocker(
+    pub(crate) fn vdb_protected_set_label_for_blocker(
         &self,
         vdb_idx: usize,
         blocker_atom: &GroundedAtom,
@@ -809,7 +820,7 @@ impl PortageProvider<'_> {
     }
 
     /// Filters optional build-time (`DEPEND`/`BDEPEND`) expressions of an
-    /// installed VDB package (Portage `depgraph.py:4211,4292,4302,4546`):
+    /// installed VDB package (`DEP-05`, Portage `depgraph._add_pkg_deps`):
     /// ignores build-time blockers, keeps atoms and `AnyOf` branches satisfiable
     /// in VDB/binpkgs/repos, and drops unresolvable historical build deps.
     pub(crate) fn filter_satisfiable_bdep_exprs(

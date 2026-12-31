@@ -20,8 +20,8 @@ use crate::universe::compute_built_use_sets;
 impl PortageProvider<'_> {
     /// Returns `true` when remote binary package `binpkg_idx` is shadowed by a
     /// local `$PKGDIR` binary package matching Portage's full 5-tuple
-    /// `(cpv, build_id, file_size, build_time, mtime)` (`bintree.py:1833-1836`,
-    /// `virtual.py:55-58, 102-107`).
+    /// `(cpv, build_id, file_size, build_time, mtime)` (`VIS-08`, Portage
+    /// `bintree.populate` / `Package._pkg_str`).
     pub(super) fn is_shadowed_by_local_binpkg(&self, binpkg_idx: usize) -> bool {
         let pkg = &self.universe.binpkgs.packages[binpkg_idx];
         if !pkg.is_remote {
@@ -140,9 +140,9 @@ impl PortageProvider<'_> {
         !self.has_visible_equiv_ebuild(&vdb_meta.cpv, &vdb_meta.cpv.cpn(), vdb_meta.repo_opt())
     }
 
-    /// Portage `_equiv_ebuild_visible` parity (`_emerge/depgraph.py:7427-7445`):
-    /// returns the repository index of an exact-CPV visible repository ebuild
-    /// (checking `pkg_repo` first, then any repo if absent there).
+    /// Portage `depgraph._equiv_ebuild_visible` parity (`VIS-09`): returns the
+    /// repository index of an exact-CPV visible repository ebuild (checking
+    /// `pkg_repo` first, then any repo if absent there).
     fn find_visible_equiv_ebuild(
         &self,
         eff_cpv: &Cpv,
@@ -179,10 +179,10 @@ impl PortageProvider<'_> {
             .find(|&ri| self.universe.repos.packages[ri].cpv == *eff_cpv && is_vis(ri))
     }
 
-    /// Portage `_equiv_ebuild_visible` parity (`_emerge/depgraph.py:7427-7445`):
-    /// returns `true` when the built package (binpkg or installed VDB) has an
-    /// exact-CPV visible repository ebuild (checking its own repo first, then
-    /// any repo if absent there).
+    /// Portage `depgraph._equiv_ebuild_visible` parity (`VIS-09`): returns
+    /// `true` when the built package (binpkg or installed VDB) has an exact-CPV
+    /// visible repository ebuild (checking its own repo first, then any repo if
+    /// absent there).
     pub(super) fn has_visible_equiv_ebuild(
         &self,
         eff_cpv: &Cpv,
@@ -193,12 +193,13 @@ impl PortageProvider<'_> {
             .is_some()
     }
 
-    /// Matches Portage `_emerge/depgraph.py:8081-8116` (`FEATURES="buildpkg-proactive"`):
-    /// returns `true` when `FEATURES` enables `buildpkg-proactive`, `-u` is active
-    /// without `--usepkgonly`, the installed package's equivalent visible ebuild
-    /// wants a binary package (`buildpkg`, or `buildsyspkg` on `@system`, honoring
-    /// `buildpkg-live` and per-package `package.env` `FEATURES`), and no current
-    /// matching binary package exists for that exact CPV.
+    /// Matches Portage `depgraph._select_pkg_highest_available_imp` (`TRG-06`,
+    /// `FEATURES="buildpkg-proactive"`): returns `true` when `FEATURES` enables
+    /// `buildpkg-proactive`, `-u` is active without `--usepkgonly`, the
+    /// installed package's equivalent visible ebuild wants a binary package
+    /// (`buildpkg`, or `buildsyspkg` on `@system`, honoring `buildpkg-live` and
+    /// per-package `package.env` `FEATURES`), and no current matching binary
+    /// package exists for that exact CPV.
     ///
     /// Fast path: exits after one `BTreeSet::contains` lookup when
     /// `buildpkg-proactive` is unset.
@@ -549,7 +550,7 @@ impl PortageProvider<'_> {
         enabled: &BTreeSet<String>,
     ) -> bool {
         // Under `--usepkg`/`-k`/`-g` (including hypothetical `-k/-g` cycle-hint
-        // probes), Portage `create_depgraph_params.py:100-103` never sets
+        // probes), Portage `create_depgraph_params` (`VIS-08`, `DEP-05`) never sets
         // `bdeps = "auto"`, so binpkg dep drift checks DEPEND/BDEPEND only
         // when `--with-bdeps=y` is explicitly requested.
         self.built_deps_differ_from_ebuild(
@@ -574,9 +575,9 @@ impl PortageProvider<'_> {
         ebuild: &mortis_store::cache::RepoPkg,
         enabled: &BTreeSet<String>,
     ) -> bool {
-        // Portage `_emerge/depgraph.py:3209-3212` + `create_depgraph_params.py:97-103`:
-        // `--changed-deps` checks DEPEND/BDEPEND whenever effective `bdeps` is
-        // `"y"` or `"auto"` (`include_vdb_bdeps()`).
+        // Portage `depgraph._changed_deps` + `create_depgraph_params` (`TRG-04`,
+        // `DEP-05`): `--changed-deps` checks DEPEND/BDEPEND whenever effective
+        // `bdeps` is `"y"` or `"auto"` (`include_vdb_bdeps()`).
         self.built_deps_differ_from_ebuild(
             (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
             &vdb.eapi,

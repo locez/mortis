@@ -170,39 +170,42 @@ Single pure truth table `policy::route_dep_class` (`[current]`
 (`NotSubslot` `And`/`Or`) for bound `:=` sub-slot consumers, (5) `ExclusionTag`
 interned to `StringId` for exact UNSAT conflict proofs.
 
-**Outer convergence topology:** `[current]` `mortis-solver/src/provider/solve.rs`
-runs 7 steps with 2 full `PortageProvider` + `SolverCache` rebuild loops
-(`rebuild_with_passes`, recomputing `UseEvaluator`, `ScopedUpdates`,
-`subslot_bindings`, `WorldMatcher`, `vdb_reverse_blockers`, `BrootResolver`).
-`[planned]` splits immutable **`PortageUniverse`** from lightweight
-**`SolverSession`** (`Solver` + `ProviderState` caches) into 4 layers: Layers
-1–2 run on **ONE warm `Solver` / `SolverCache`**, while rare Layer-3 soundness
-verifiers keep `PortageUniverse` 100% warm and reset only `SolverSession`
-(avoiding `Root` `Constrains`/`and_results` autounmask poisoning and stale
-`SolverCache` `ForceRebuild`/`AnyOfGroup` state):
+**Outer convergence topology (`[current]`):** `mortis-solver/src/provider/{session,solve}.rs`
+splits immutable **`PortageUniverse`** + Layer-0 **`SolveEnv`** (`UseEvaluator`,
+`ScopedUpdates`, `known_slots`, `subslot_bindings`, `WorldMatcher`,
+`vdb_reverse_blockers`, `BrootResolver`, expanded root targets) from lightweight
+**`SolverSession`** (`PortageProvider` + `Solver` + `ProviderState` caches) into
+4 layers: Layers 1–2 run on **ONE warm `Solver` / `SolverCache`**, while rare
+Layer-3 soundness verifiers keep `PortageUniverse`/`SolveEnv` 100% warm and reset
+only `SolverSession` (avoiding `Root` `Constrains`/`and_results` autounmask
+poisoning and stale `SolverCache` `ForceRebuild`/`AnyOfGroup` state):
 
 | RuleId | Layer / Pass | Status & Bound | Semantic Invariant & Necessity |
 | --- | --- | --- | --- |
-| `SOLVE-01` | Layer 1: Base Sound Solve (`ChoiceGroupKind::{AnyOf, MultiSlotAtom(GroundedAtom)}`) | `[current]` `AnyOf` + `Union`; `[planned]` unified `ChoiceGroup` | Encodes update-scoped multi-slot atoms (gated on `owner_meta` finite-`--deep` depth & `!highest_matching_vdb_excluded_slot`, keyed by `(owner_sid, GroundedAtom)`, displayed as `atom.to_string()`, `compare_candidates = false`) so `DecideQueue` cannot short-circuit on an older installed slot (eliminating separate `tighten_multislot_unions` + second `tighten_any_of`). Non-update mode keeps `Requirement::Union`. |
-| `SOLVE-02` | Layer 2A: Unified Choice Tightening | `[current]` `tighten_any_of` (16×2) + `tighten_multislot_unions` (16); `[planned]` single `tighten_choices` (<=32) | Irreducible: CDCL is satisfiability, not lexicographic MaxSAT; pins `PinBranches` in ephemeral `opt_constraints` on the warm `Solver`, guarding `owner_kept` and separating permanent `unsat_groups` from progress-cleared `evaded_groups`. |
+| `SOLVE-01` | Layer 1: Base Sound Solve (`ChoiceGroupKind::{AnyOf, MultiSlotAtom(GroundedAtom)}`) | `[current]` unified `ChoiceGroup` | Encodes update-scoped multi-slot atoms (gated on `owner_meta` finite-`--deep` depth & `!highest_matching_vdb_excluded_slot`, keyed by `(owner_sid, GroundedAtom)`, displayed as `atom.to_string()`, `compare_candidates = false`) so `DecideQueue` cannot short-circuit on an older installed slot (eliminating separate `tighten_multislot_unions` + second `tighten_any_of`). Non-update mode keeps `Requirement::Union`. |
+| `SOLVE-02` | Layer 2A: Unified Choice Tightening | `[current]` single `tighten_choice_groups` (<=32) | Irreducible: CDCL is satisfiability, not lexicographic MaxSAT; pins `PinBranches` in ephemeral `opt_constraints` on the warm `Solver`, guarding `owner_kept` and separating permanent `unsat_groups` from progress-cleared `evaded_groups`. |
 | `SOLVE-03` | Layer 2B: Speculative Rebuild Pruning | `[current]` `prune_speculative_rebuilds` (<=4) | Irreducible 2-level objective on the warm `Solver`: maximize upstream `:=`/new-slot upgrades first, then pin unneeded speculative rebuilds back to `Vdb` to prune dead `BDEPEND`/`DEPEND`. |
-| `SOLVE-04` | Layer 3A: Binpkg Justification Verifier (`VIS-09`) | `[current]` <=16 full rebuilds; `[planned]` warm `PortageUniverse` + fresh `SolverSession` (<=16) | Well-founded reachability prevents cyclic self-justification and `{P: foo, Q: >=foo-2}` false UNSAT; resetting only `SolverSession` keeps `Candidates`/`AnyOfGroup`/`ConflictGraph` clean for `--autounmask-write`. |
-| `SOLVE-05` | Layer 3B: Kept-VDB `rdep_guard` (`complete_if_new_{ver,use,slot}`) | `[current]` <=8 full rebuilds (`ver`/`use`); `[planned]` warm `PortageUniverse` + fresh `SolverSession` + `complete_if_new_slot` (D3) + partial-`--emptytree` per-expr dedup fix | Irreducible lazy non-deep closed-world soundness (`resolvo` has no `Condition::Not` to exempt soft-blocked orphans); keeping `Vdb(K)` deps inside `get_dependencies` preserves `or_results([Vdb(K), Ebuild(K)])` autounmask, `K` attribution, and `nomerge` edges (fixing `mortis-solver/src/provider/rdep_guard.rs` partial-`--emptytree` skip bug in Wave 3). |
+| `SOLVE-04` | Layer 3A: Binpkg Justification Verifier (`VIS-09`) | `[current]` warm `PortageUniverse` + fresh `SolverSession` (<=16) | Well-founded reachability prevents cyclic self-justification and `{P: foo, Q: >=foo-2}` false UNSAT; resetting only `SolverSession` keeps `Candidates`/`AnyOfGroup`/`ConflictGraph` clean for `--autounmask-write`. |
+| `SOLVE-05` | Layer 3B: Kept-VDB `rdep_guard` (`complete_if_new_{ver,use,slot}`) | `[current]` warm `PortageUniverse` + fresh `SolverSession` + `complete_if_new_slot` (D3) + partial-`--emptytree` per-expr dedup (<=8) | Irreducible lazy non-deep closed-world soundness (`resolvo` has no `Condition::Not` to exempt soft-blocked orphans); keeping `Vdb(K)` deps inside `get_dependencies` preserves `or_results([Vdb(K), Ebuild(K)])` autounmask, `K` attribution, and `nomerge` edges. |
 | `SOLVE-06` | Layer 4A: Post-Selection `REQUIRED_USE` + Phase-0 Autounmask | `[current]` 0 re-solves (`REQUIRED_USE`); <=8 Phase-0 config-write rounds | Validates `VIS-10` on final selected `Ebuild`s with parent USE locks; on `Conflict::is_purely_fixable()`, Phase 0 invokes `config-writer` / `zz-mortis` with Mixed-UNSAT & contradiction guards (`docs/HOOKS.md`). |
-| `SOLVE-07` | Layer 4B: `packages_with_invalid_use_config` Anti-Downgrade Guard (D1) | `[planned]` `[recommended]` (0 re-solves) | Keeps fixed-USE CDCL clean; post-SAT detects if a higher unbuilt ebuild failed *only* a user-adjustable USE-dep: under `--autounmask=y` refuses silent downgrade with `package.use` fix; under `--autounmask=n` keeps fixed-USE plan with loud `skipped_updates` warning. |
+| `SOLVE-07` | Layer 4B: `packages_with_invalid_use_config` Anti-Downgrade Guard (D1) | `[current]` (0 re-solves) | Keeps fixed-USE CDCL clean; post-SAT detects if a higher unbuilt ebuild failed *only* a user-adjustable USE-dep: under `--autounmask=y` refuses silent downgrade with `package.use` fix; under `--autounmask=n` keeps fixed-USE plan with loud `skipped_updates` warning. |
 
-*(Multi-slot unslotted root blocker lookahead D4: `[current]` hard union + per-slot
-`soft_requirements`; `[planned]` verify/formalize blocked-slot drop parity.)*
+*(Multi-slot unslotted root blocker lookahead D4: `[current]` hard union +
+per-slot `soft_requirements` ordered highest installed slot first: soft `!`
+blockers cleanly drop blocked older installed slots (`[uninstall]`) and reverse
+soft blockers hold older slots at VDB while upgrading higher slots; hard `!!`
+blockers never auto-uninstall (`BLK-02`/`BLK-03`: unslotted `-u` holds back the
+hard-blocking slot; explicit target on the blocking slot fails UNSAT `Blocker`).)*
 
 ## 7. Stage B Merge Ordering & Cycle-Breaking Table (`DAG-*`)
 
 | RuleId | Contract | Status |
 | --- | --- | --- |
-| `DAG-01` | **6-tier `EdgeKind::relax_tier`:** Tier 1: `PDEPEND`, binpkg `BDEPEND`/`DEPEND`; Tier 2: `SoftBlocker`; Tier 3: VDB-sat `RDEPEND`; Tier 4: VDB-sat `BDEPEND`/`DEPEND`/`IDEPEND`/`RDEPEND(:=)`; Tier 5: non-VDB-sat `RDEPEND`; Tier 6: non-VDB-sat binpkg `RDEPEND(:=)`. **Unbreakable (`None`):** `HardBlocker`, non-VDB-sat ebuild `BDEPEND`/`DEPEND`/`IDEPEND`/`RDEPEND(:=)`. | `[current]` `mortis-solver/src/dag/mod.rs` |
+| `DAG-01` | **7-tier `EdgeKind::relax_tier`:** Tier 1: `PDEPEND`, binpkg `BDEPEND`/`DEPEND`; Tier 2: `SoftBlocker`; Tier 3: VDB-sat `RDEPEND`; Tier 4: VDB-sat `BDEPEND`/`DEPEND`/`IDEPEND`/`RDEPEND(:=)`; Tier 5: non-VDB-sat `RDEPEND`; Tier 6: non-VDB-sat binpkg `RDEPEND(:=)`; Tier 7: running-root `sys-apps/portage` VDB-sat `RDEPEND`/`RDEPEND(:=)`. **Unbreakable (`None`):** `HardBlocker`, non-VDB-sat ebuild `BDEPEND`/`DEPEND`/`IDEPEND`/`RDEPEND(:=)`, running-root `sys-apps/portage` non-VDB-sat `RDEPEND`/`RDEPEND(:=)`. | `[current]` `mortis-solver/src/dag/mod.rs` |
 | `DAG-02` | **Tarjan SCC + single-edge-per-SCC cut (D-15) + Kahn topo sort:** Emits strictly acyclic `PlannedDep` (`target_index < action_index`); prefers single minimum-tier edge cut per SCC. | `[current]` `mortis-solver/src/dag/graph.rs` |
-| `DAG-03` | **Strict-cycle diagnostics:** On unbreakable build/hard-blocker cycles, emits `ConflictReason::Cycle` with graph-verified `USE="..." mortis weave -1` toggles (<=3) and `-k`/`-g` binpkg bootstrap hints. | `[current]` `mortis-solver/src/dag/graph.rs` |
+| `DAG-03` | **Strict-cycle diagnostics:** On unbreakable build/hard-blocker/Portage-`RDEPEND` cycles, emits `ConflictReason::Cycle` with graph-verified `USE="..." mortis weave -1` toggles (<=3) and `-k`/`-g` binpkg bootstrap hints. | `[current]` `mortis-solver/src/dag/cycle_diag.rs` |
 | `DAG-04` | **Hard-blocker & `merge-wait` execution invariant:** `HardBlocker` wires `Build(new) -> Uninstall(old) -> Merge(new)`; `merge-wait` drains `active_builds == 0` for `@system`, toolchain CPNs, and `HardBlocker` pairs. | `[current]` `mortis-exec/src/plan_dag.rs` |
-| `DAG-05` | **Bootstrap toolchain & Portage runtime shield (D2):** Merge `virtual/os-headers` -> `virtual/libc` ASAP with implicit buildtime edges for subsequent builds; make `sys-apps/portage` `RDEPEND`s unrelaxable (protects mid-wave `ebuild`/`merge_helper.py` execution). | `[planned]` `mortis-solver/src/dag/graph.rs` (replaces 3-CPN tie-break) |
+| `DAG-05` | **Bootstrap toolchain & Portage runtime shield (D2):** Dynamically resolve `virtual/os-headers` -> `virtual/libc` providers from active merge graph + VDB fallback (honoring `profiles/updates` & active USE), order `os-headers` before `libc` (priority buckets + cycle-safe `L -> H` edge), inject post-topo-sort implicit buildtime `Depend` edges from subsequent `Ebuild`s to `libc` (`!cross_root`), and shield running-root `sys-apps/portage` `RDEPEND`s (protects mid-wave `ebuild`/`merge_helper.py` execution). | `[current]` `mortis-solver/src/dag/{toolchain,graph,mod}.rs` |
 
 ## 8. Portage Subsystem Ownership Map & No-Flag-Sprawl PR Gate
 
@@ -211,12 +214,12 @@ verifiers keep `PortageUniverse` 100% warm and reset only `SolverSession`
 | `create_depgraph_params`, `_frozen_depgraph_config` | `VIS-02` | `mortis-plan/src/request.rs`, `mortis-solver/src/provider/exclude.rs` | `scripts/parity_matrix.py` (`M*`) |
 | `FakeVartree._apply_dynamic_deps`, `update_dbentry` | `PROJ-01..03`, `PROJ-05` | `mortis-solver/src/universe/{mod,dynamic}.rs`, `mortis-solver/src/updates.rs` | `scripts/parity_matrix.py`, `scripts/parity_overlays_config.py` (`C15`) |
 | `Package._eval_visibility`, `depgraph._pkg_visibility_check`, `_equiv_ebuild_visible`, `_want_update_pkg`, `_reinstall_for_flags`, `_changed_deps` | `VIS-01..10`, `TRG-01..09`, `RANK-01` | `mortis-store/src/use_eval/`, `mortis-pms/src/validate.rs`, `mortis-solver/src/policy/{visibility,disposition,rank}.rs` | `scripts/parity_matrix.py` (`M100*`, `M101*`), `scripts/parity_eapi.py`, `scripts/parity_tree.py` |
-| `dep_zapdeps`, `_greedy_slots` | `RANK-02`, `SOLVE-01..02` | `mortis-solver/src/provider/{encode,graph_bfs,solve}.rs` | `scripts/parity_matrix.py`, `mortis-solver/tests/blockers_anyof.rs` |
+| `dep_zapdeps`, `_greedy_slots` | `RANK-02`, `SOLVE-01..02` | `mortis-solver/src/provider/{encode,graph_bfs,session,solve}.rs` | `scripts/parity_matrix.py`, `mortis-solver/tests/{blockers_anyof,wave3_solver}.rs` |
 | `_slot_operator_update_probe`, `_eliminate_rebuilds` | `TRG-09`, `SOLVE-03` | `mortis-solver/src/provider/{subslot,new_slot,solve}.rs` | `scripts/parity_matrix.py` (`M100b`), `mortis-solver/tests/sat_audit_parity.rs` |
 | `_complete_graph` | `DEP-06`, `SOLVE-05` | `mortis-solver/src/provider/rdep_guard.rs` | `scripts/parity_matrix.py`, `mortis-solver/tests/solver_hardening.rs` |
 | `_validate_blockers`, `BlockerDB` | `BLK-01..04` | `mortis-solver/src/provider/{encode,vdb_blockers}.rs`, `mortis-solver/src/dag/blocker_safety.rs` | `scripts/parity_matrix.py`, `mortis-solver/tests/blockers_anyof.rs` |
-| `_serialize_tasks`, `_implicit_libc_deps`, `circular_dependency` | `DAG-01..05` | `mortis-solver/src/dag/{mod,graph}.rs`, `mortis-exec/src/plan_dag.rs` | `mortis-solver/tests/cycle_hints.rs`, `mortis-solver/tests/wave2_solver_dag.rs` |
-| `_display_autounmask`, `slot_collision` | `SOLVE-06..07` | `mortis-solver/src/conflict/`, `mortis/src/hook_exec/` | `mortis-solver/tests/autounmask.rs`, `scripts/parity_overlays_config.py` (`A01`) |
+| `_serialize_tasks`, `_implicit_libc_deps`, `circular_dependency` | `DAG-01..05` | `mortis-solver/src/dag/{mod,graph,toolchain,cycle_diag}.rs`, `mortis-exec/src/plan_dag.rs` | `mortis-solver/tests/cycle_hints.rs`, `mortis-solver/tests/wave2_solver_dag.rs`, `mortis-solver/tests/wave3_dag_target.rs` |
+| `_display_autounmask`, `slot_collision`, `packages_with_invalid_use_config` | `SOLVE-06..07` | `mortis-solver/src/conflict/{mod,invalid_use}.rs`, `mortis/src/hook_exec/` | `mortis-solver/tests/{autounmask,wave3_solver}.rs`, `scripts/parity_overlays_config.py` (`A01`) |
 | `dblink.treewalk`, `PreservedLibsRegistry`, `ConfMem` | §1 Phase 2 | `mortis-merge/src/`, `mortis-exec/src/native_merge.rs` | `scripts/parity_merge_{torture,deep}.py`, `scripts/parity_binhost_merge.py` |
 
 - **Intentionally omitted / rejected Portage internals** (`Backtracker`, `_solve_non_slot_operator_slot_conflicts`, `FakeVartree` `\|\|` flattening, overlapping `\|\| ()` DNF `minimize_slots` quirk, old-style `PROVIDE` [D10], path-as-target [D9], and omitted legacy CLI flags [D8, incl. `--quickpkg-direct`]) are tracked in [docs/COMPATIBILITY.md](COMPATIBILITY.md) §5 + `scripts/parity_non_goals.py`.

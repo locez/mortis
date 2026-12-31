@@ -769,7 +769,7 @@ impl PortageProvider<'_> {
         let Some(depths) = st.deep_limit_depths.as_ref() else {
             return true;
         };
-        st.known_slots.get(cpn).is_some_and(|slots| {
+        self.known_slots.get(cpn).is_some_and(|slots| {
             slots
                 .iter()
                 .any(|s| depths.contains_key(&(cpn.clone(), s.clone())))
@@ -777,8 +777,8 @@ impl PortageProvider<'_> {
     }
 
     /// Whether installed VDB package `vdb_idx` recurses within finite
-    /// `--deep=<N>` (`true` when `deep_limit` is unset). Portage
-    /// `depgraph.py:3834, 7387-7402`: an installed package at depth `d` from
+    /// `--deep=<N>` (`true` when `deep_limit` is unset; `DEP-06`, Portage
+    /// `depgraph._want_update_pkg`): an installed package at depth `d` from
     /// the arguments recurses only when `d + 1 <= N`.
     pub(crate) fn vdb_within_deep_limit(&self, vdb_idx: usize) -> bool {
         let Some(limit) = self.request.deep_limit else {

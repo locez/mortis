@@ -12,8 +12,8 @@ use mortis_store::vdb::{VdbIndex, VdbPkg, load_vdb_pkg};
 
 use crate::SolverData;
 use crate::model::ExclusionTag;
-use crate::provider::PortageProvider;
 use crate::provider::exclude::ResolveFilters;
+use crate::provider::{PortageProvider, SolveEnv, SoundnessState};
 use crate::sets::SetExpansionCache;
 use crate::universe::{PortageUniverse, UniverseOptions};
 
@@ -146,7 +146,9 @@ fn r2_mask2_binpkg_build_id_mask_excludes_only_matching_build() {
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
     let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
     let uni = make_universe(&data, &req);
-    let provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
+    let env = SolveEnv::build(&uni, &req, filters, &mut set_cache).unwrap();
+    let soundness = SoundnessState::default();
+    let provider = PortageProvider::new(&env, &soundness);
     assert!(provider.cached_binpkg_meta(0).excluded.is_none());
     assert!(matches!(
         provider.cached_binpkg_meta(1).excluded,
@@ -169,7 +171,9 @@ fn r2_binpkg1_empty_keywords_does_not_inherit_live_ebuild_keywords() {
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
     let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
     let uni = make_universe(&data, &req);
-    let provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
+    let env = SolveEnv::build(&uni, &req, filters, &mut set_cache).unwrap();
+    let soundness = SoundnessState::default();
+    let provider = PortageProvider::new(&env, &soundness);
     assert!(matches!(
         provider.cached_binpkg_meta(0).excluded,
         Some(ExclusionTag::Keyword { ref missing }) if missing == &["**"]
@@ -212,7 +216,9 @@ fn h6_shadowing_requires_full_five_tuple_match() {
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
     let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
     let uni = make_universe(&data, &req);
-    let provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
+    let env = SolveEnv::build(&uni, &req, filters, &mut set_cache).unwrap();
+    let soundness = SoundnessState::default();
+    let provider = PortageProvider::new(&env, &soundness);
     assert!(!provider.is_shadowed_by_local_binpkg(0));
     assert!(provider.is_shadowed_by_local_binpkg(1));
     assert!(!provider.is_shadowed_by_local_binpkg(2));
@@ -252,7 +258,9 @@ fn m1_binpkg_respect_use_ignores_implicit_profile_flag_toggle() {
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
     let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
     let uni = make_universe(&data, &req);
-    let provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
+    let env = SolveEnv::build(&uni, &req, filters, &mut set_cache).unwrap();
+    let soundness = SoundnessState::default();
+    let provider = PortageProvider::new(&env, &soundness);
     let meta = provider.cached_binpkg_meta(0);
     assert!(meta.excluded.is_none(), "{:?}", meta.excluded);
     assert_eq!(meta.binpkg_use_mismatch, 0);
@@ -281,7 +289,9 @@ fn m16_binpkg_allows_built_subslot_but_rejects_eapi0_iuse_default() {
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
     let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
     let uni = make_universe(&data, &req);
-    let provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
+    let env = SolveEnv::build(&uni, &req, filters, &mut set_cache).unwrap();
+    let soundness = SoundnessState::default();
+    let provider = PortageProvider::new(&env, &soundness);
     assert!(provider.cached_binpkg_meta(0).excluded.is_none());
     assert!(matches!(
         provider.cached_binpkg_meta(1).excluded,
@@ -354,7 +364,9 @@ fn h7_check_binpkg_user_patches_handles_absent_matching_mismatched_and_disabled(
         None,
         UniverseOptions::default(),
     );
-    let provider_empty = PortageProvider::new(&uni_empty, &req, filters.clone(), &mut set_cache);
+    let env_empty = SolveEnv::build(&uni_empty, &req, filters.clone(), &mut set_cache).unwrap();
+    let soundness = SoundnessState::default();
+    let provider_empty = PortageProvider::new(&env_empty, &soundness);
 
     // Absent /etc/portage/patches: unpatched binpkg matches, patched binpkg excluded.
     assert!(
@@ -377,7 +389,8 @@ fn h7_check_binpkg_user_patches_handles_absent_matching_mismatched_and_disabled(
         None,
         UniverseOptions::default(),
     );
-    let provider_patched = PortageProvider::new(&uni_patched, &req, filters, &mut set_cache);
+    let env_patched = SolveEnv::build(&uni_patched, &req, filters, &mut set_cache).unwrap();
+    let provider_patched = PortageProvider::new(&env_patched, &soundness);
 
     // Active patch: unpatched & wrong-digest binpkgs excluded; uppercase match accepted.
     assert!(matches!(
@@ -437,7 +450,9 @@ fn m21_vdb_chost_mismatch_triggers_replacement_only_under_usepkgonly_update() {
     let (filters, _) = ResolveFilters::from_request(&req_pkgonly).unwrap();
     let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
     let uni_pkgonly = make_universe(&data, &req_pkgonly);
-    let provider = PortageProvider::new(&uni_pkgonly, &req_pkgonly, filters, &mut set_cache);
+    let env_pkgonly = SolveEnv::build(&uni_pkgonly, &req_pkgonly, filters, &mut set_cache).unwrap();
+    let soundness = SoundnessState::default();
+    let provider = PortageProvider::new(&env_pkgonly, &soundness);
     let vm = provider.cached_vdb_meta(0);
     assert!(provider.vdb_needs_visible_replacement(0, &vm, true));
     assert!(!provider.vdb_needs_visible_replacement(0, &vm, false));
@@ -449,7 +464,8 @@ fn m21_vdb_chost_mismatch_triggers_replacement_only_under_usepkgonly_update() {
     };
     let (f2, _) = ResolveFilters::from_request(&req_src).unwrap();
     let uni_src = make_universe(&data, &req_src);
-    let provider_src = PortageProvider::new(&uni_src, &req_src, f2, &mut set_cache);
+    let env_src = SolveEnv::build(&uni_src, &req_src, f2, &mut set_cache).unwrap();
+    let provider_src = PortageProvider::new(&env_src, &soundness);
     let vm2 = provider_src.cached_vdb_meta(0);
     assert!(!provider_src.vdb_needs_visible_replacement(0, &vm2, true));
 
@@ -464,7 +480,8 @@ fn m21_vdb_chost_mismatch_triggers_replacement_only_under_usepkgonly_update() {
     };
     let (f3, _) = ResolveFilters::from_request(&req_pkgonly).unwrap();
     let uni_acc = make_universe(&data_acc, &req_pkgonly);
-    let provider_acc = PortageProvider::new(&uni_acc, &req_pkgonly, f3, &mut set_cache);
+    let env_acc = SolveEnv::build(&uni_acc, &req_pkgonly, f3, &mut set_cache).unwrap();
+    let provider_acc = PortageProvider::new(&env_acc, &soundness);
     let vm3 = provider_acc.cached_vdb_meta(0);
     assert!(!provider_acc.vdb_needs_visible_replacement(0, &vm3, true));
 }
@@ -512,7 +529,9 @@ fn m6_dynamic_deps_overlays_vdb_keywords_and_eapi_visibility() {
         };
         let (filters, _) = ResolveFilters::from_request(&req).unwrap();
         let uni = make_universe(&data, &req);
-        let provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
+        let env = SolveEnv::build(&uni, &req, filters, &mut set_cache).unwrap();
+        let soundness = SoundnessState::default();
+        let provider = PortageProvider::new(&env, &soundness);
         let vm_kw = provider.cached_vdb_meta(0);
         assert_eq!(
             provider.vdb_needs_visible_replacement(0, &vm_kw, true),
@@ -560,7 +579,9 @@ fn low_binpkg_changed_deps_respects_eapi_empty_any_of() {
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
     let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
     let uni = make_universe(&data, &req);
-    let provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
+    let env = SolveEnv::build(&uni, &req, filters, &mut set_cache).unwrap();
+    let soundness = SoundnessState::default();
+    let provider = PortageProvider::new(&env, &soundness);
 
     assert_eq!(
         provider.cached_binpkg_meta(0).excluded,

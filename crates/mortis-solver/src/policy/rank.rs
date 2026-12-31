@@ -195,12 +195,15 @@ pub(crate) struct SlotRankKey {
     pub(crate) slot: Reverse<String>,
 }
 
-/// Derived `Ord` key for ranking viable slots during multi-slot union
-/// tightening (`solve.rs::viable_slots_for_multislot_atom`, lower wins).
+/// Derived `Ord` key for ranking viable slots of a `ChoiceGroupKind::MultiSlotAtom`
+/// choice group (`SOLVE-01`, `VIS-09`, lower wins).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct MultislotAtomRankKey {
     /// `--changed-slot` target slot preferred.
     pub(crate) is_changed_target: Reverse<bool>,
+    /// Verified viable candidate (visible repo ebuild, visible verified binpkg,
+    /// or viable kept VDB) preferred over unverified `binpkg_no_equiv_ebuild` (`VIS-09`).
+    pub(crate) has_verified_viable: Reverse<bool>,
     /// Slot with a visible candidate preferred.
     pub(crate) slot_visible: Reverse<bool>,
     /// Best matching version DESC.

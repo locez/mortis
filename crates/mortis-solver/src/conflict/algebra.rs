@@ -10,7 +10,7 @@ use crate::model::GroundedAtom;
 
 /// Tie-breaker ranking concrete candidates in the same slot (higher version,
 /// higher repo priority, then lexically later repository name matching
-/// Portage `portage/repository/config.py:1210-1212`).
+/// Portage `RepoConfigLoader` / `RANK-01`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CandidateSortKey {
     pub(super) version: mortis_pms::Version,

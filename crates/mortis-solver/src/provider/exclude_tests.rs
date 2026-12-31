@@ -83,7 +83,7 @@ fn m4_repo_usepkg_include_merges_into_global_whitelist_scoped_by_repo() {
     assert!(is_excluded(&f, "app-misc/blocked-1.0", "overlay"));
     assert!(!is_excluded(&f, "app-misc/allowed-1.0", "overlay"));
     assert!(is_excluded(&f, "dev-libs/other-1.0", "overlay"));
-    // Portage `_emerge/depgraph.py:386-394`: repo usepkg-include merges as
+    // Portage `depgraph._frozen_depgraph_config` (`VIS-02`): repo usepkg-include merges as
     // `atom::repo` into global `usepkg_include`, restricting other repos too.
     assert!(is_excluded(&f, "app-misc/allowed-1.0", "gentoo"));
     assert!(is_excluded(&f, "dev-libs/gentoo-pkg-1.0", "gentoo"));

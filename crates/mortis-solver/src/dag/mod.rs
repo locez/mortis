@@ -3,9 +3,11 @@
 //! topological merge-order emitter.
 
 mod blocker_safety;
+mod cycle_diag;
 pub(crate) mod download;
 mod graph;
 mod nomerge;
+mod toolchain;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -59,8 +61,8 @@ pub(super) enum EdgeKind {
 }
 
 impl EdgeKind {
-    /// Relaxation tier for Tarjan SCC cycle breaking (lower = relaxed earlier).
-    /// `None` means strictly unbreakable (bootstrap cycle).
+    /// Relaxation tier for Tarjan SCC cycle breaking (lower = relaxed earlier;
+    /// `DAG-01`, `DAG-05`). `None` means strictly unbreakable (bootstrap cycle).
     ///
     /// `PDEPEND` and `SoftBlocker` are relaxed BEFORE VDB-satisfied build-time
     /// (`BDEPEND`/`DEPEND`/`IDEPEND`) edges so cycles involving a post-merge
@@ -69,13 +71,29 @@ impl EdgeKind {
     /// D-05: `RdependSlotOp` (`:=`) with `!vdb_satisfied` is unbreakable (`None`)
     /// for `ActionKind::Ebuild` (compiling before the sub-slot library upgrades
     /// binds the wrong ABI) and relaxable (`Some(6)`) only for pre-bound `Binpkg`.
-    pub(super) fn relax_tier(self, vdb_satisfied: bool, owner_kind: ActionKind) -> Option<u8> {
+    ///
+    /// `DAG-05` (`_emerge.depgraph.depgraph._serialize_tasks` `replacement_portage`
+    /// and `DepPrioritySatisfiedRange._ignore_satisfied_buildtime_slot_op`): when
+    /// `portage_rdep_shield` is set (merging `sys-apps/portage` on the running
+    /// root), unsatisfied `RDEPEND`/`RdependSlotOp` edges are strictly
+    /// unbreakable (`None`) and VDB-satisfied ones relax only at last-resort
+    /// tier `7` (strictly after all other packages' edges).
+    pub(super) fn relax_tier(
+        self,
+        vdb_satisfied: bool,
+        owner_kind: ActionKind,
+        portage_rdep_shield: bool,
+    ) -> Option<u8> {
+        if portage_rdep_shield && matches!(self, Self::Rdepend | Self::RdependSlotOp) {
+            return vdb_satisfied.then_some(7);
+        }
         match self {
             Self::HardBlocker => None,
             Self::Pdepend => Some(1),
-            // Portage `depgraph.py:4211-4219`: binpkg `DEPEND`/`BDEPEND` pulled
-            // under `--with-bdeps=y` are `optional=True` and relax freely to
-            // avoid spurious build-order cycles on already-built binaries.
+            // `DAG-01` (Portage `_emerge.depgraph.depgraph._create_graph`
+            // `DepPriority(optional=True)`): binpkg `DEPEND`/`BDEPEND` pulled
+            // under `--with-bdeps=y` relax freely to avoid spurious build-order
+            // cycles on already-built binaries.
             Self::Bdepend | Self::Depend if owner_kind == ActionKind::Binpkg => Some(1),
             Self::SoftBlocker => Some(2),
             Self::Rdepend if vdb_satisfied => Some(3),
@@ -630,15 +648,21 @@ pub(crate) fn order_plan(
         }
     }
 
+    let toolchain =
+        toolchain::ToolchainNodes::resolve(provider, &solved_by_slot, &nodes, merge_count);
+
     // Pass 2 (D-04): resolve multi-slot unslotted deps disjunctively — omit
     // edges to slots that would form a cycle or are redundant when another
     // matching slot already satisfies the atom with no back-path.
     disjunctive_deps.sort_by_key(|(u, kind, _)| {
-        let strict = kind.relax_tier(false, nodes[*u].action.kind).is_none();
+        let shield = toolchain.is_portage_rdep_shielded(*u);
+        let strict = kind
+            .relax_tier(false, nodes[*u].action.kind, shield)
+            .is_none();
         (!strict, *u, *kind as u8)
     });
     for (u, kind, candidates) in disjunctive_deps {
-        let chosen = graph::select_disjunctive_prereq(&nodes, &edges, u, &candidates);
+        let chosen = graph::select_disjunctive_prereq(&nodes, &edges, &toolchain, u, &candidates);
         let (v, vdb_sat) = chosen;
         if edge_seen.insert((u, v, kind as u8)) {
             edges[u].push(DagEdge {
@@ -650,8 +674,9 @@ pub(crate) fn order_plan(
         }
     }
 
-    graph::break_cycles(provider, &nodes, &mut edges, &mut warnings)?;
-    let order = graph::topo_sort_deterministic(&nodes, &edges);
+    graph::break_cycles(provider, &nodes, &mut edges, &toolchain, &mut warnings)?;
+    toolchain.inject_os_headers_before_libc_edges(&mut edges, &mut edge_seen);
+    let order = graph::topo_sort_deterministic(&nodes, &edges, &toolchain);
 
     let mut old_to_new = vec![0usize; n];
     for (new_idx, &old_idx) in order.iter().enumerate() {
@@ -662,8 +687,9 @@ pub(crate) fn order_plan(
     let mut action_metas = Vec::with_capacity(n);
     let mut action_sources = Vec::with_capacity(n);
     let mut action_enabled_use = Vec::with_capacity(n);
+    let mut earlier_libc_new_idxs: Vec<usize> = Vec::new();
     let mut slots_vec: Vec<Option<ActionNode>> = nodes.into_iter().map(Some).collect();
-    for old_idx in order {
+    for (new_idx, old_idx) in order.into_iter().enumerate() {
         let mut node = slots_vec[old_idx].take().unwrap();
         let mut dep_map: BTreeMap<(usize, u8), (DepEdgeKind, bool)> = BTreeMap::new();
         for e in &edges[old_idx] {
@@ -671,12 +697,22 @@ pub(crate) fn order_plan(
                 continue;
             }
             let target_index = old_to_new[e.prereq];
+            debug_assert!(target_index < new_idx, "active DAG edge must be acyclic");
             let kind = e.kind.to_plan_dep_kind(node.action.kind);
             let key = (target_index, dep_edge_rank(kind));
             dep_map
                 .entry(key)
                 .and_modify(|(_, sat)| *sat &= e.vdb_satisfied)
                 .or_insert((kind, e.vdb_satisfied));
+        }
+        toolchain.inject_implicit_libc_deps(
+            old_idx,
+            node.action.kind,
+            &earlier_libc_new_idxs,
+            &mut dep_map,
+        );
+        if toolchain.libc.contains(&old_idx) {
+            earlier_libc_new_idxs.push(new_idx);
         }
         node.action.deps = dep_map
             .into_iter()

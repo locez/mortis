@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use mortis_pms::{Cpn, Cpv, Slot};
+use mortis_pms::{Cpn, Cpv, Slot, SlotDep};
 use mortis_store::use_eval::{EffectiveUse, PkgMeta};
 use resolvo::{Candidates, DenseIndex, HintDependenciesAvailable, NameId, SolvableId, StringId};
 
@@ -18,7 +18,7 @@ use crate::policy::disposition::{
 };
 use crate::policy::rank::{CandidateRankInput, CandidateRankKey, CandidateRankPolicy};
 use crate::policy::visibility::{
-    EbuildVisibilityInput, VisibilityCtx, VisibilityMode, VisibilityTarget, eval_visibility,
+    EbuildVisibilityInput, VisibilityMode, VisibilityTarget, eval_visibility,
 };
 
 impl CandidateMeta {
@@ -57,7 +57,7 @@ impl<'a> PortageProvider<'a> {
             &[]
         };
         idxs.iter().copied().filter_map(move |bi| {
-            if self.banned_unequiv_binpkg_idxs.contains(&bi) {
+            if self.soundness.banned_unequiv_binpkg_idxs.contains(&bi) {
                 return None;
             }
             let p = &self.universe.binpkgs.packages[bi];
@@ -106,9 +106,9 @@ impl<'a> PortageProvider<'a> {
     }
 
     /// Returns `true` if `atom` is matched by at least one visible repository
-    /// ebuild (Portage `_emerge/depgraph.py:8062`: `matched_packages` non-empty
-    /// after scanning `porttree`, which gates `_equiv_ebuild_visible`).
-    pub(super) fn atom_has_visible_ebuild(&self, atom: &GroundedAtom) -> bool {
+    /// ebuild (`VIS-09`, Portage `depgraph._select_pkg_highest_available_imp`:
+    /// `matched_packages` non-empty after scanning `porttree`).
+    pub(crate) fn atom_has_visible_ebuild(&self, atom: &GroundedAtom) -> bool {
         self.visible_repo_candidates(&atom.cpn, None)
             .any(|(_, m)| m.matches_atom(atom))
     }
@@ -117,7 +117,7 @@ impl<'a> PortageProvider<'a> {
     /// to `slot`), enforcing Portage's atom-scoped `_equiv_ebuild_visible` rule:
     /// binpkgs without a visible equivalent ebuild are skipped only when at
     /// least one visible repo ebuild already matches `atom`.
-    pub(super) fn visible_binpkg_candidates_for_atom<'s>(
+    pub(crate) fn visible_binpkg_candidates_for_atom<'s>(
         &'s self,
         atom: &'s GroundedAtom,
         slot: Option<&'s str>,
@@ -163,9 +163,12 @@ impl<'a> PortageProvider<'a> {
         if !self.request.update
             && !self.request.usepkgonly
             && self
-                .root_unslotted_atoms
-                .iter()
-                .any(|a| installed.matches_atom(a))
+                .known_slots
+                .get(&installed.cpv.cpn())
+                .is_some_and(|s| s.len() > 1)
+            && self.root_positive_atoms.iter().any(|a| {
+                a.slot.as_ref().and_then(SlotDep::slot).is_none() && installed.matches_atom(a)
+            })
         {
             return self.root_positive_atoms.iter().any(|a| {
                 installed.matches_atom(a)
@@ -201,8 +204,8 @@ impl<'a> PortageProvider<'a> {
     }
 
     /// Returns the `Slot` of the equivalent repository ebuild with the exact
-    /// same CPV as `cpv` (preferring `installed_repo`), matching Portage
-    /// `_emerge/depgraph.py:3262-3267, 7420-7425` (`_changed_slot` -> `_equiv_ebuild`).
+    /// same CPV as `cpv` (preferring `installed_repo`) (`TRG-05`, Portage
+    /// `depgraph._changed_slot` -> `_equiv_ebuild`).
     pub(super) fn same_cpv_visible_slot(&self, cpv: &Cpv, installed_repo: &str) -> Option<Slot> {
         let cpn = cpv.cpn();
         if self.request.usepkgonly {
@@ -231,8 +234,7 @@ impl<'a> PortageProvider<'a> {
 
     /// Under `--changed-slot`, returns the target new main slot if installed
     /// `vdb_idx`'s exact equivalent CPV moved to a different main slot
-    /// (matching Portage `_emerge/depgraph.py:3262-3267`: `_equiv_ebuild(pkg)
-    /// is not None and (ebuild.slot, ebuild.sub_slot) != (pkg.slot, pkg.sub_slot)`).
+    /// (`TRG-05`, Portage `depgraph._changed_slot`).
     pub(super) fn changed_main_slot_for_vdb(&self, vdb_idx: usize) -> Option<String> {
         if !self.request.changed_slot || self.is_vdb_cli_excluded(vdb_idx) {
             return None;
@@ -283,20 +285,6 @@ impl<'a> PortageProvider<'a> {
             .vdb_meta_cache
             .insert(vdb_idx, Rc::clone(&meta));
         meta
-    }
-
-    /// Constructs the shared stateless [`VisibilityCtx`] for [`eval_visibility`]
-    /// (`VIS-01..10`).
-    pub(super) fn visibility_ctx(&self) -> VisibilityCtx<'_> {
-        VisibilityCtx {
-            evaluator: &self.universe.evaluator,
-            filters: Some(&self.filters),
-            accept_chosts: &self.universe.accept_chosts,
-            usepkgonly: self.request.usepkgonly,
-            changed_slot: self.request.changed_slot,
-            check_binpkg_use: self.should_check_binpkg_use(),
-            check_binpkg_changed_deps: self.binpkg_changed_deps_enabled(),
-        }
     }
 
     pub(crate) fn cached_repo_meta(&self, repo_idx: usize) -> Rc<CandidateMeta> {
@@ -472,8 +460,9 @@ impl<'a> PortageProvider<'a> {
         let is_preserved = self.preserved_slots.contains(slot_key);
         let want_check = is_root || self.request.deep;
         let vdb_cli_excluded = self.is_vdb_cli_excluded(vdb_idx);
-        let is_emptytree_guard =
-            self.request.empty_tree && self.complete_graph_vdb_idxs.contains(&vdb_idx) && !is_root;
+        let is_emptytree_guard = self.request.empty_tree
+            && self.soundness.complete_graph_vdb_idxs.contains(&vdb_idx)
+            && !is_root;
 
         let force = VdbForceCtx {
             vdb_cli_excluded,
@@ -702,7 +691,11 @@ impl<'a> PortageProvider<'a> {
 
         if self.binpkgs_enabled() {
             for &binpkg_idx in self.binpkg_indices_for_cpn(cpn) {
-                if self.banned_unequiv_binpkg_idxs.contains(&binpkg_idx) {
+                if self
+                    .soundness
+                    .banned_unequiv_binpkg_idxs
+                    .contains(&binpkg_idx)
+                {
                     continue;
                 }
                 let pkg = &self.universe.binpkgs.packages[binpkg_idx];
@@ -902,8 +895,9 @@ impl<'a> PortageProvider<'a> {
         let cpn = vdb_meta.cpv.cpn();
         let key = (cpn.clone(), vdb_meta.slot.slot.clone());
         let is_root = self.root_target_slots.contains(&key);
-        let is_emptytree_guard =
-            self.request.empty_tree && self.complete_graph_vdb_idxs.contains(&vdb_idx) && !is_root;
+        let is_emptytree_guard = self.request.empty_tree
+            && self.soundness.complete_graph_vdb_idxs.contains(&vdb_idx)
+            && !is_root;
         let is_preserved = self.preserved_slots.contains(&key);
         let is_reinstall_target = self.reinstall_target_slots.contains(&key);
         let is_selective = self.is_selective();

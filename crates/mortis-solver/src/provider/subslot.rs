@@ -425,8 +425,8 @@ pub(super) fn collect_subslot_bindings(
 impl PortageProvider<'_> {
     /// Applies `profiles/updates` to a built (VDB/binpkg) dependency expression
     /// and, under `--ignore-built-slot-operator-deps=y`, drops recorded built
-    /// `:slot/subslot=` parts (Portage `dep/_slot_operator.py:50-58`,
-    /// `depgraph.py:6048-6053`).
+    /// `:slot/subslot=` parts (`PROJ-01`, Portage `_slot_operator.strip_slots` /
+    /// `depgraph._select_atoms_highest_available`).
     pub(super) fn rewrite_built_dep_expr(
         &self,
         updates: &IndexedUpdates,
@@ -714,7 +714,7 @@ impl PortageProvider<'_> {
                 GroundedExpr::Atom(atom) => {
                     if self.is_tracked_bound_atom(atom, bidxs) && self.has_matching_vdb(atom, false)
                     {
-                        match self.encode_positive_atom(atom, false) {
+                        match self.encode_positive_atom(atom, Some(owner_sid), owner_meta) {
                             Requirement::Single(vs) => {
                                 if !constrains.contains(&vs) {
                                     constrains.push(vs);

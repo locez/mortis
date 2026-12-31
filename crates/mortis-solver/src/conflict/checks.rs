@@ -57,7 +57,7 @@ pub(super) fn use_fix_target_spec_for_cpv(atom: &GroundedAtom, cpv: &Cpv) -> Str
 /// Computes the base atom for a proposed autounmask entry on `(cpv, slot)`:
 /// - `unrestricted == false` (default): exact `"={cpv}"`.
 /// - `unrestricted == true` (`--autounmask-unrestricted-atoms=y`): mirrors
-///   Portage `_emerge/depgraph.py:10805-10990` (`check_if_latest`):
+///   Portage `depgraph._display_autounmask` (`check_if_latest`, `SOLVE-06`):
 ///   `">={cpv}"` if latest overall, `">={cpv}:{slot}"` if latest in slot,
 ///   else `"={cpv}"` (checking visibility iff `check_visibility == true`).
 pub(super) fn autounmask_base_atom(

@@ -1,7 +1,7 @@
 //! Post-solve `-u` skipped-update diagnostics explaining why higher visible
 //! repository versions could not be selected.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use mortis_plan::SkippedUpdate;
 use mortis_pms::{Cpn, DepAtom, parse_dep_expr};
@@ -25,9 +25,13 @@ pub(crate) fn compute_skipped_updates(
     solved_by_slot: &HashMap<(Cpn, String), (SolvableId, SolvableEntry, &CandidateMeta)>,
     sorted_slots: &[(Cpn, String)],
 ) -> Vec<SkippedUpdate> {
+    // Always surface Layer-4B D1 (`SOLVE-07`) highlighted USE-config skipped
+    // updates (including when `!request.update`, without altering `dag/mod.rs`).
+    let mut out = solved.invalid_use_skipped.clone();
     if !provider.request.update || provider.request.usepkgonly {
-        return Vec::new();
+        return out;
     }
+    let d1_slots: HashSet<String> = out.iter().map(|s| s.cp_slot.clone()).collect();
     let data = provider.universe();
 
     let explicit_atoms: Vec<DepAtom> = provider
@@ -44,8 +48,11 @@ pub(crate) fn compute_skipped_updates(
         solved_by_cpn.entry(cpn).or_default().push(*meta);
     }
 
-    let mut out = Vec::new();
     for key in sorted_slots {
+        let cp_slot = format!("{}:{}", key.0, key.1);
+        if d1_slots.contains(&cp_slot) {
+            continue;
+        }
         let (_, _, cur_meta) = &solved_by_slot[key];
         let in_upgrade_scope = if cur_meta.is_vdb {
             cur_meta.vdb_disposition.prefers_upgrade_ver()
@@ -103,7 +110,7 @@ pub(crate) fn compute_skipped_updates(
             &cand_meta,
         );
         out.push(SkippedUpdate {
-            cp_slot: format!("{}:{}", key.0, key.1),
+            cp_slot,
             selected: cur_meta.cpv.to_string(),
             skipped: cand_meta.cpv.to_string(),
             reason: diagnosis.reason,

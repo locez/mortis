@@ -10,8 +10,8 @@ use mortis_store::packages::{BinpkgEntry, BinpkgIndex};
 use mortis_store::vdb::{VdbIndex, VdbPkg, load_vdb_pkg};
 
 use crate::model::ExclusionTag;
-use crate::provider::PortageProvider;
 use crate::provider::exclude::ResolveFilters;
+use crate::provider::{PortageProvider, SolveEnv, SoundnessState};
 use crate::sets::SetExpansionCache;
 use crate::{Engine, SolverData};
 
@@ -306,7 +306,9 @@ fn m16_lazy_candidate_validation_skips_invalid_highest_version() {
             None,
             crate::universe::UniverseOptions::default(),
         );
-        let provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
+        let env = SolveEnv::build(&uni, &req, filters, &mut set_cache).unwrap();
+        let soundness = SoundnessState::default();
+        let provider = PortageProvider::new(&env, &soundness);
         assert!(
             matches!(
                 provider.cached_repo_meta(1).excluded,
@@ -668,8 +670,9 @@ fn preferred_visible_subslot_picks_beats_vdb_rebuilt_binpkg_under_newrepo() {
     );
     let (filters, _) = crate::provider::exclude::ResolveFilters::from_request(&req).unwrap();
     let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
-    let mut provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
-    provider.build_root_requirements(&mut set_cache).unwrap();
+    let env = SolveEnv::build(&uni, &req, filters, &mut set_cache).unwrap();
+    let soundness = SoundnessState::default();
+    let provider = PortageProvider::new(&env, &soundness);
 
     let cpn: mortis_pms::Cpn = "dev-libs/liba".parse().unwrap();
     assert_eq!(

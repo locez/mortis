@@ -4,13 +4,24 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use mortis_pms::Cpn;
+use mortis_pms::{Cpn, SlotDep};
 use resolvo::{
     Condition, ConditionId, DenseIndex, NameId, SolvableId, StringId, VersionSetId,
     VersionSetUnionId,
 };
 
 use crate::model::{ExclusionTag, GroundedAtom};
+
+/// Semantic flavor of a synthetic [`NameKey::AnyOfGroup`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ChoiceGroupKind {
+    /// Explicit PMS `|| ( ... )` disjunction (or single-branch root soft-slot).
+    AnyOf,
+    /// Update-scoped multi-slot positive atom (`SOLVE-01`), encoding slot
+    /// choice as an explicit branchable group so `DecideQueue` cannot
+    /// short-circuit on an older installed slot.
+    MultiSlotAtom(Box<GroundedAtom>),
+}
 
 /// Logical package identity in `resolvo` (`allow_multiple = false`).
 ///
@@ -93,14 +104,16 @@ impl SolvableEntry {
     }
 }
 
-/// Metadata stored for a synthetic `AnyOfGroup`.
+/// Metadata stored for a synthetic `AnyOfGroup` (`ChoiceGroupKind::{AnyOf, MultiSlotAtom}`).
 #[derive(Debug, Clone)]
 pub(crate) struct AnyOfGroupData {
     /// Owning `NameId`.
     pub(crate) name: NameId,
-    /// Human-readable `|| ( ... )` label.
+    /// Semantic flavor (`AnyOf` vs `MultiSlotAtom`).
+    pub(crate) kind: ChoiceGroupKind,
+    /// Human-readable label (`one of (...)` for `AnyOf`; `atom.to_string()` for `MultiSlotAtom`).
     pub(crate) label: String,
-    /// Branch solvables in original leftmost order.
+    /// Branch solvables in original order.
     pub(crate) branches: Vec<SolvableId>,
     /// Branch solvables sorted by Portage precedence (populated on first query).
     pub(crate) ranked: Vec<SolvableId>,
@@ -193,6 +206,9 @@ pub(crate) struct InternArena {
 
     /// Synthetic `AnyOfGroup` metadata (`group_id -> data`).
     pub(crate) any_of_groups: Vec<AnyOfGroupData>,
+    /// Deduplication index for `ChoiceGroupKind::MultiSlotAtom` keyed by
+    /// `(owner_sid, GroundedAtom)` (`SOLVE-01`).
+    multislot_group_index: HashMap<(Option<SolvableId>, GroundedAtom), (u32, NameId)>,
 
     /// `VersionSetId -> VersionSetKey`.
     pub(crate) version_sets: Vec<VersionSetKey>,
@@ -269,10 +285,65 @@ impl InternArena {
         }
         self.any_of_groups.push(AnyOfGroupData {
             name,
+            kind: ChoiceGroupKind::AnyOf,
             label,
             branches: branch_ids,
             ranked: Vec::new(),
         });
+        (group_id, name)
+    }
+
+    /// Interns (deduplicating by `(owner_sid, atom)`) a synthetic
+    /// `ChoiceGroupKind::MultiSlotAtom` choice group (`SOLVE-01`) with one
+    /// branch solvable per slot in `slots`.
+    ///
+    /// Renders strictly as `atom.to_string()` (never `one of (...)`).
+    pub(crate) fn alloc_multislot_atom(
+        &mut self,
+        owner_sid: Option<SolvableId>,
+        atom: GroundedAtom,
+        slots: &[String],
+    ) -> (u32, NameId) {
+        let dedup_key = (owner_sid, atom.clone());
+        if let Some(&existing) = self.multislot_group_index.get(&dedup_key) {
+            return existing;
+        }
+        let group_id = self.any_of_groups.len() as u32;
+        let key = NameKey::AnyOfGroup(group_id);
+        let name = NameId::from_index(self.names.len());
+        self.names.push(key.clone());
+        self.name_index.insert(key, name);
+
+        let label = atom.to_string();
+        let is_slot_op_equal = matches!(atom.slot, Some(SlotDep::Equal));
+        let mut branch_ids = Vec::with_capacity(slots.len());
+        for (branch_idx, slot) in slots.iter().enumerate() {
+            let mut slot_atom = atom.clone();
+            slot_atom.slot = Some(if is_slot_op_equal {
+                SlotDep::SlotEqual(slot.clone())
+            } else {
+                SlotDep::Exact(slot.clone(), None)
+            });
+            let b_label = slot_atom.to_string();
+            let sid = self.alloc_solvable(SolvableEntry::AnyOfBranch {
+                name,
+                owner_sid,
+                group_id,
+                branch_idx,
+                items: vec![BranchItem::Atom(Box::new(slot_atom))],
+                label: b_label,
+            });
+            branch_ids.push(sid);
+        }
+        self.any_of_groups.push(AnyOfGroupData {
+            name,
+            kind: ChoiceGroupKind::MultiSlotAtom(Box::new(atom)),
+            label,
+            branches: branch_ids,
+            ranked: Vec::new(),
+        });
+        self.multislot_group_index
+            .insert(dedup_key, (group_id, name));
         (group_id, name)
     }
 

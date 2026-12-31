@@ -10,9 +10,12 @@ mod checks;
 mod fixability;
 mod format;
 mod gaps;
+mod invalid_use;
+mod invalid_use_checks;
 mod license;
 mod required_use;
 
+pub(crate) use self::invalid_use::check_invalid_use_downgrade_guard;
 pub(crate) use self::required_use::build_required_use_conflict_report;
 
 use std::collections::BTreeSet;

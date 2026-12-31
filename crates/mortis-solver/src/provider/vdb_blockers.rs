@@ -22,7 +22,7 @@ impl PortageProvider<'_> {
     /// and installing `owner_meta` would not itself satisfy that expression
     /// (e.g. `|| ( old-alt new-alt )`), so non-deep soft blockers pull `vdb_idx`
     /// into SAT for upgrade rather than aborting in Stage B `verify_no_kept_vdb_broken`.
-    pub(super) fn vdb_required_by_kept_label(
+    pub(crate) fn vdb_required_by_kept_label(
         &self,
         vdb_idx: usize,
         owner_sid: Option<SolvableId>,
@@ -47,12 +47,42 @@ impl PortageProvider<'_> {
         visiting: &mut HashSet<usize>,
     ) -> Option<String> {
         let dependents = self.cached_vdb_kept_dependents(vdb_idx);
+        let vdb_cpn = self.cached_vdb_meta(vdb_idx).cpv.cpn();
         let owner_cpn = owner_meta.map(|om| om.cpv.cpn());
         for (kept_idx, needed_exprs) in dependents {
             if visiting.contains(&kept_idx) {
                 continue;
             }
             let kept_meta = self.cached_vdb_meta(kept_idx);
+            let kept_cpn = kept_meta.cpv.cpn();
+            let kept_key = (kept_cpn.clone(), kept_meta.slot.slot.clone());
+            let deep_in_scope = self.request.empty_tree
+                || (self.request.deep && self.vdb_within_deep_limit(kept_idx));
+            // Exempt `kept_idx` from static `ProtectedSlot(vdb_idx)` ONLY when:
+            // 1. `kept_idx` is unconditionally in SAT with active runtime deps
+            //    (root target in deep/emptytree scope, or already pulled by
+            //    Layer-3B `complete_graph_vdb_idxs` outside `--emptytree`), OR
+            // 2. Same-CPN new-slot rebuild (`TRG-09`, `BLK-03`, `SOLVE-05`):
+            //    `owner_meta` is a replacement slot of `vdb_cpn`,
+            //    `--rebuild-if-new-slot=y`, `--complete-graph` is not disabled,
+            //    `deep_in_scope`, AND `kept_idx` has a verified visible same-slot
+            //    replacement accepting `owner_meta` (with Layer-3B `rdep_guard`
+            //    always checking `blocked_vdb_idxs` post-solve as safety net).
+            let unconditionally_in_sat = (self.root_target_slots.contains(&kept_key)
+                && deep_in_scope)
+                || (!self.request.empty_tree
+                    && self.soundness.complete_graph_vdb_idxs.contains(&kept_idx));
+            let same_cpn_rebuildable_new_slot = deep_in_scope
+                && self.rebuild_if_new_slot
+                && self.request.complete_graph != Some(false)
+                && owner_cpn.as_ref() == Some(&vdb_cpn)
+                && owner_meta
+                    .is_some_and(|om| self.vdb_replacement_accepts_candidate(kept_idx, om));
+            if self.vdb_indices_for_cpn(&kept_cpn).len() == 1
+                && (unconditionally_in_sat || same_cpn_rebuildable_new_slot)
+            {
+                continue;
+            }
             if let (Some(om), Some(ocpn)) = (owner_meta, owner_cpn.as_ref()) {
                 if kept_meta.cpv.cpn() == *ocpn && kept_meta.slot.slot == om.slot.slot {
                     continue;

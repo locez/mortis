@@ -158,6 +158,7 @@ pub(crate) fn resolve_solver_target<'a>(
                 matches = narrowed;
             }
         }
+        disambiguate_non_virtual(&mut matches);
 
         return match matches.len() {
             1 => {
@@ -249,6 +250,7 @@ pub(crate) fn resolve_vdb_target(
                 matches = narrowed;
             }
         }
+        disambiguate_non_virtual(&mut matches);
 
         return match matches.len() {
             1 => {
@@ -347,6 +349,30 @@ pub(crate) fn format_set_did_you_mean_with_disk(
     }
     let list: Vec<String> = hits.into_iter().map(|s| format!("@{s}")).collect();
     Some(format!("did you mean: {}?", list.join(", ")))
+}
+
+/// Categories deprioritized during bare-PN disambiguation (Portage
+/// `_emerge.depgraph.depgraph._resolve_atom` / `portage.dbapi.cpv_expand.cpv_expand`).
+fn is_deprioritized_bare_category(category: &str) -> bool {
+    matches!(category, "acct-group" | "acct-user" | "virtual")
+}
+
+/// Collapses multi-category bare-PN matches to a unique non-(`acct-group`,
+/// `acct-user`, `virtual`) package when exactly one real package matches;
+/// otherwise leaves `matches` unchanged so the full ambiguous list is emitted.
+fn disambiguate_non_virtual(matches: &mut BTreeSet<Cpn>) {
+    if matches.len() <= 1 {
+        return;
+    }
+    let mut real = matches
+        .iter()
+        .filter(|cpn| !is_deprioritized_bare_category(&cpn.category));
+    if let Some(only) = real.next().cloned()
+        && real.next().is_none()
+    {
+        matches.clear();
+        matches.insert(only);
+    }
 }
 
 fn normalize_cpn(vdb: &VdbIndex, binpkgs: &BinpkgIndex, updates: &ScopedUpdates, cpn: &Cpn) -> Cpn {

@@ -28,8 +28,8 @@ use super::visibility::{
 };
 use crate::SolverData;
 use crate::model::{DepClass, ExclusionTag};
-use crate::provider::PortageProvider;
 use crate::provider::exclude::ResolveFilters;
+use crate::provider::{PortageProvider, SolveEnv, SoundnessState};
 use crate::sets::SetExpansionCache;
 
 fn test_config() -> PortageConfig {
@@ -459,8 +459,9 @@ fn preferred_visible_subslot_matches_disposition_on_same_ver_ge_and_rebuilt_want
         None,
         crate::universe::UniverseOptions::default(),
     );
-    let mut provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
-    provider.build_root_requirements(&mut set_cache).unwrap();
+    let env = SolveEnv::build(&uni, &req, filters, &mut set_cache).unwrap();
+    let soundness = SoundnessState::default();
+    let provider = PortageProvider::new(&env, &soundness);
     let cpn: Cpn = "dev-libs/liba".parse().unwrap();
     assert_eq!(
         provider.preferred_visible_subslot(&cpn, "0").as_deref(),
@@ -487,10 +488,8 @@ fn preferred_visible_subslot_matches_disposition_on_same_ver_ge_and_rebuilt_want
         crate::universe::UniverseOptions::default(),
     );
     let (filters_sub, _) = ResolveFilters::from_request(&req).unwrap();
-    let mut provider_sub = PortageProvider::new(&uni_sub, &req, filters_sub, &mut set_cache);
-    provider_sub
-        .build_root_requirements(&mut set_cache)
-        .unwrap();
+    let env_sub = SolveEnv::build(&uni_sub, &req, filters_sub, &mut set_cache).unwrap();
+    let provider_sub = PortageProvider::new(&env_sub, &soundness);
     assert!(
         provider_sub.vdb_has_pending_subslot_upgrade(1),
         "dep_will_upgrade under -N (without -u) must predict consumer-1.0 subslot rebuild"
@@ -524,7 +523,8 @@ fn preferred_visible_subslot_matches_disposition_on_same_ver_ge_and_rebuilt_want
         None,
         crate::universe::UniverseOptions::default(),
     );
-    let provider_b = PortageProvider::new(&uni_b, &req_b, filters_b, &mut set_cache);
+    let env_b = SolveEnv::build(&uni_b, &req_b, filters_b, &mut set_cache).unwrap();
+    let provider_b = PortageProvider::new(&env_b, &soundness);
     let cpn_b: Cpn = "dev-libs/libb".parse().unwrap();
     assert_eq!(
         provider_b.preferred_visible_subslot(&cpn_b, "0").as_deref(),

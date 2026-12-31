@@ -1,7 +1,7 @@
-//! Portage `--rebuild-if-new-slot=y` (`_emerge/depgraph.py:2487-2815, 3110-3143`)
-//! probe: checks whether an installed `:=` consumer can migrate onto a newly
-//! available higher-version main slot without conflicting with in-scope reverse
-//! dependencies pinning the older slot.
+//! Portage `--rebuild-if-new-slot=y` (`TRG-09`, `depgraph._slot_operator_update_probe`,
+//! `depgraph._slot_operator_trigger_reinstalls`) probe: checks whether an installed
+//! `:=` consumer can migrate onto a newly available higher-version main slot without
+//! conflicting with in-scope reverse dependencies pinning the older slot.
 
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -28,11 +28,11 @@ impl ReplacementParent {
 }
 
 impl PortageProvider<'_> {
-    /// Portage `_slot_operator_update_probe(dep, new_child_slot=True)` parity
-    /// (`_emerge/depgraph.py:2604-2815, 3110-3143`): checks whether `vdb_idx`'s
-    /// preferred replacement can satisfy its `dep.dep_cpn` dependency using a
-    /// visible higher-version candidate in one of `dep.higher_slots` without
-    /// violating in-scope reverse dependencies pinning `(dep.dep_cpn, dep.dep_slot)`.
+    /// Portage `depgraph._slot_operator_update_probe(dep, new_child_slot=True)`
+    /// parity (`TRG-09`): checks whether `vdb_idx`'s preferred replacement can
+    /// satisfy its `dep.dep_cpn` dependency using a visible higher-version
+    /// candidate in one of `dep.higher_slots` without violating in-scope
+    /// reverse dependencies pinning `(dep.dep_cpn, dep.dep_slot)`.
     pub(super) fn vdb_can_rebuild_onto_new_slot(
         &self,
         vdb_idx: usize,
@@ -78,6 +78,33 @@ impl PortageProvider<'_> {
             }
         }
         false
+    }
+
+    /// Returns `true` if `vdb_idx` is not CLI-excluded and its best visible
+    /// same-slot replacement (`>= installed`, with no deferred `REQUIRED_USE`
+    /// failure) either drops its dependency on `child.cpv.cpn()` or accepts
+    /// `child` without conflict (`TRG-09`, `BLK-03`, `SOLVE-07`).
+    pub(crate) fn vdb_replacement_accepts_candidate(
+        &self,
+        vdb_idx: usize,
+        child: &CandidateMeta,
+    ) -> bool {
+        if self.is_vdb_cli_excluded(vdb_idx) {
+            return false;
+        }
+        let parent_meta = self.cached_vdb_meta(vdb_idx);
+        let Some(rep) = self.best_parent_replacement(&parent_meta) else {
+            return false;
+        };
+        if rep.meta().required_use_failure.is_some() {
+            return false;
+        }
+        let child_cpn = child.cpv.cpn();
+        let rep_exprs = self.replacement_dep_exprs_for_cpn(&rep, &child_cpn);
+        if rep_exprs.is_empty() {
+            return true;
+        }
+        exprs_accept_new_child(&rep_exprs, &child_cpn, child)
     }
 
     fn best_parent_replacement(&self, parent_meta: &CandidateMeta) -> Option<ReplacementParent> {
@@ -153,7 +180,13 @@ impl PortageProvider<'_> {
     ) -> Vec<GroundedExpr> {
         let cross_root = self.is_cross_root();
         let include_vdb_bdeps = self.include_vdb_bdeps();
-        let needle = target_cpn.package.as_str();
+        let needles: Vec<String> = self
+            .universe
+            .updates
+            .reverse_move_aliases(target_cpn)
+            .into_iter()
+            .map(|c| c.package)
+            .collect();
         let (kind, eapi, pkg_updates, enabled, fields) = match rep {
             ReplacementParent::Ebuild(ri, meta) => {
                 let pkg = &self.universe.repos.packages[*ri];
@@ -192,7 +225,7 @@ impl PortageProvider<'_> {
         let eapi_num = parse_eapi_num(eapi);
         let mut out = Vec::new();
         for (class, raw) in fields {
-            if !raw.contains(needle) {
+            if !needles.iter().any(|n| raw.contains(n.as_str())) {
                 continue;
             }
             let routing = route_dep_class(DepRouteCtx {
@@ -217,10 +250,10 @@ impl PortageProvider<'_> {
         out
     }
 
-    /// Memoized Portage `_slot_operator_check_reverse_dependencies` check
-    /// (`_emerge/depgraph.py:2487-2589`): returns `true` if any in-scope
-    /// installed VDB package (reachable from `root_target_slots`, not itself
-    /// upgradable) pins `(dep_cpn, old_slot)` in a way `new_child` cannot satisfy.
+    /// Memoized Portage `depgraph._slot_operator_check_reverse_dependencies`
+    /// check (`TRG-09`): returns `true` if any in-scope installed VDB package
+    /// (reachable from `root_target_slots`, not itself upgradable) pins
+    /// `(dep_cpn, old_slot)` in a way `new_child` cannot satisfy.
     fn is_old_slot_pinned_by_in_scope_vdb(
         &self,
         dep_cpn: &Cpn,
@@ -285,8 +318,8 @@ impl PortageProvider<'_> {
             if !fields.iter().any(|raw| raw.contains(needle)) {
                 continue;
             }
-            // Portage `depgraph.py:2546`: if `other` itself has a higher-version
-            // visible upgrade in its slot, ignore its old dep.
+            // Portage `_slot_operator_check_reverse_dependencies`: if `other`
+            // itself has a higher-version visible upgrade in its slot, ignore its old dep.
             if !self.is_vdb_cli_excluded(other_idx)
                 && self
                     .visible_repo_candidates(&other_cpn, Some(&other_meta.slot.slot))
@@ -573,8 +606,8 @@ mod tests {
 
     use crate::SolverData;
     use crate::policy::routing::parse_eapi_num;
-    use crate::provider::PortageProvider;
     use crate::provider::exclude::ResolveFilters;
+    use crate::provider::{SolveEnv, solve_and_order};
     use crate::sets::SetExpansionCache;
     use crate::universe::{PortageUniverse, UniverseOptions, compute_built_use_sets};
 
@@ -720,9 +753,9 @@ mod tests {
             },
         );
         // Default `rebuild_if_new_slot == true`: rebuilds bar onto foo:2.
-        let p_on = PortageProvider::new(&uni, &req, filters.clone(), &mut set_cache);
-        assert!(p_on.rebuild_if_new_slot);
-        let (res_on, _) = p_on.solve_and_order(&mut set_cache);
+        let env_on = SolveEnv::build(&uni, &req, filters.clone(), &mut set_cache).unwrap();
+        assert!(env_on.rebuild_if_new_slot);
+        let (res_on, _) = solve_and_order(&env_on);
         let cpvs_on: Vec<String> = res_on
             .unwrap()
             .0
@@ -732,10 +765,12 @@ mod tests {
             .collect();
         assert_eq!(cpvs_on, ["dev-libs/foo-2.0", "app-misc/bar-1.0"]);
 
-        // Toggling `rebuild_if_new_slot = false` suppresses the rebuild cleanly.
-        let mut p_off = PortageProvider::new(&uni, &req, filters, &mut set_cache);
-        p_off.rebuild_if_new_slot = false;
-        let (res_off, _) = p_off.solve_and_order(&mut set_cache);
+        // Explicit `rebuild_if_new_slot = Some(false)` suppresses the rebuild cleanly.
+        let mut req_off = req;
+        req_off.rebuild_if_new_slot = Some(false);
+        let env_off = SolveEnv::build(&uni, &req_off, filters, &mut set_cache).unwrap();
+        assert!(!env_off.rebuild_if_new_slot);
+        let (res_off, _) = solve_and_order(&env_off);
         assert!(
             res_off.unwrap().0.actions.is_empty(),
             "rebuild_if_new_slot=false must not rebuild onto new slot"

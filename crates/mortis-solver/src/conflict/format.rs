@@ -137,7 +137,17 @@ pub(super) fn format_verbose_conflict_details(
         };
         let parent_label = match graph.graph[src] {
             ConflictNode::Root => "root".to_owned(),
-            ConflictNode::Solvable(sid) => provider.display_solvable(sid).to_string(),
+            ConflictNode::Solvable(sid) => match provider.solvable_entry(sid) {
+                crate::intern::SolvableEntry::AnyOfBranch {
+                    owner_sid,
+                    group_id,
+                    ..
+                } if provider.multislot_group_atom(group_id).is_some() => match owner_sid {
+                    Some(osid) => provider.display_solvable(osid).to_string(),
+                    None => "root".to_owned(),
+                },
+                _ => provider.display_solvable(sid).to_string(),
+            },
             ConflictNode::UnresolvedDependency | ConflictNode::Excluded(_) => continue,
         };
         match graph.graph[edge] {
@@ -180,13 +190,30 @@ pub(super) fn format_verbose_conflict_details(
             Requirement::Union(u) => provider.version_sets_in_union(u).collect(),
         };
         for vs_id in vs_ids {
-            if let Some(VersionSetKey::Atom { name, atom }) = provider.version_set_key(vs_id)
-                && slots.values().any(|&id| id == name)
-            {
-                parents
-                    .entry(name)
-                    .or_default()
-                    .insert(format!("root ({atom})"));
+            match provider.version_set_key(vs_id) {
+                Some(VersionSetKey::Atom { name, atom })
+                    if slots.values().any(|&id| id == name) =>
+                {
+                    parents
+                        .entry(name)
+                        .or_default()
+                        .insert(format!("root ({atom})"));
+                }
+                Some(VersionSetKey::AnyOfAll { name }) => {
+                    if let NameKey::AnyOfGroup(gid) = provider.name_key(name)
+                        && let Some(atom) = provider.multislot_group_atom(gid)
+                    {
+                        for ((cpn, _), &slot_name_id) in &slots {
+                            if *cpn == atom.cpn {
+                                parents
+                                    .entry(slot_name_id)
+                                    .or_default()
+                                    .insert(format!("root ({atom})"));
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }

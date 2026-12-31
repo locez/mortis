@@ -20,7 +20,6 @@ use mortis_store::config::{PortageConfig, RepoConfig};
 mod chost;
 pub(crate) use self::chost::{accept_chosts_from_config, chost_matches_pattern};
 
-use super::PortageProvider;
 use crate::model::ExclusionTag;
 use crate::target::TargetError;
 
@@ -181,7 +180,8 @@ impl FilterPattern {
     }
 
     /// Scopes an unscoped pattern to `::repo_name` (matching Portage
-    /// `_emerge/depgraph.py:386-394`: `str(a) + "::" + repo.name`).
+    /// Repo-level `usepkg-include` (`VIS-02`, Portage `depgraph._frozen_depgraph_config`:
+    /// `str(a) + "::" + repo.name`).
     pub(crate) fn with_repo(&self, repo_name: &str) -> Self {
         let mut out = self.clone();
         match &mut out {
@@ -321,7 +321,7 @@ impl FilterSet {
 
 /// Per-binrepo `binrepos.conf` `getbinpkg-exclude` / `getbinpkg-include`
 /// filter pair merged with CLI `--getbinpkg-*` overrides (`PAR-2`,
-/// matching Portage `portage/dbapi/bintree.py:1398-1433`).
+/// matching Portage `bintree.populate` (`VIS-02`)).
 #[derive(Debug, Default, Clone)]
 struct BinrepoFilters {
     getbinpkg_exclude: FilterSet,
@@ -345,7 +345,7 @@ impl ResolveFilters {
     /// Parses and validates all exclude/include filter lists on `request`,
     /// cancelling exact-identical overlaps between `--usepkg-exclude` /
     /// `--usepkg-include` and `--getbinpkg-exclude` / `--getbinpkg-include`
-    /// with Portage-compatible warnings (`_emerge/actions.py:3119-3212`).
+    /// with Portage-compatible warnings (`VIS-02` / Portage `_emerge.actions.action_build` filter setup).
     pub(crate) fn from_request(
         request: &ResolveRequest,
     ) -> Result<(Self, Vec<String>), TargetError> {
@@ -375,7 +375,7 @@ impl ResolveFilters {
             &mut warnings,
         );
 
-        // Portage 3.0.83 `_emerge/main.py:1156-1159` & `depgraph.py:7850`:
+        // Portage `emerge` / `depgraph._select_pkg_highest_available_imp` (`VIS-02`):
         // `--usepkg-exclude-live` defaults to disabled (`false`) unless explicitly enabled.
         let usepkg_exclude_live = request.usepkg_exclude_live.unwrap_or(false);
 
@@ -395,11 +395,11 @@ impl ResolveFilters {
     }
 
     /// Attaches per-repository `repos.conf` `usepkg-exclude` / `usepkg-include`
-    /// rules (matching `_emerge/actions.py:3173-3200` CLI override cancellation
-    /// and `_emerge/depgraph.py:386-394` global `atom::repo` merge) and
+    /// rules (matching Portage `actions.load_emerge_config` CLI override cancellation
+    /// and `depgraph._frozen_depgraph_config` global `atom::repo` merge) and
     /// per-binrepo `binrepos.conf` `getbinpkg-exclude` / `getbinpkg-include`
     /// rules merged with CLI `--getbinpkg-*` overrides
-    /// (`portage/dbapi/bintree.py:1398-1433`).
+    /// (`VIS-02`, Portage `bintree.populate`).
     pub(crate) fn with_repo_config(
         mut self,
         config: &PortageConfig,
@@ -431,7 +431,7 @@ impl ResolveFilters {
             let (repo_excl, repo_incl) =
                 cancel_exact_overlaps(excl, incl, &excl_flag, &incl_flag, warnings);
 
-            // Portage `_emerge/actions.py:3173-3200` + `depgraph.py:386-394`:
+            // Portage `actions.load_emerge_config` + `depgraph._frozen_depgraph_config` (`VIS-02`):
             // CLI `--usepkg-{include,exclude}` overrides conflicting repo atoms;
             // surviving repo atoms merge scoped by `::repo` into global sets.
             merge_repo_usepkg_entries(
@@ -487,7 +487,7 @@ impl ResolveFilters {
             let (repo_excl, repo_incl) =
                 cancel_exact_overlaps(excl, incl, &excl_flag, &incl_flag, warnings);
 
-            // Portage `bintree.py:1405-1433`: merge binrepo + CLI lists, then
+            // Portage `bintree.populate` (`VIS-02`): merge binrepo + CLI lists, then
             // `--getbinpkg-include` overrides binrepo `getbinpkg-exclude` and
             // `--getbinpkg-exclude` overrides binrepo `getbinpkg-include`.
             let mut merged_excl: Vec<CompiledFilter> = repo_excl
@@ -624,27 +624,6 @@ impl ResolveFilters {
             });
         }
         None
-    }
-}
-
-impl PortageProvider<'_> {
-    /// Returns `true` if installed VDB package `vdb_idx` matches `--exclude`
-    /// (exempting it from forced rebuilds and upgrade triggers per Portage
-    /// `_emerge/depgraph.py:7314-7336, 7919-7930, 8280-8285`).
-    pub(crate) fn is_vdb_cli_excluded(&self, vdb_idx: usize) -> bool {
-        let vdb = &self.universe.vdb.packages[vdb_idx];
-        let repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
-        if self
-            .filters
-            .match_exclude(&vdb.cpv, Some(&vdb.slot), repo)
-            .is_some()
-        {
-            return true;
-        }
-        let (eff_cpv, eff_slot) = self.universe.effective_vdb_cpv_slot(vdb_idx);
-        self.filters
-            .match_exclude(&eff_cpv, Some(&eff_slot), repo)
-            .is_some()
     }
 }
 

@@ -1,6 +1,6 @@
 //! Post-selection `REQUIRED_USE` validation & structured autounmask conflict
-//! reporting, matching Portage `_emerge/depgraph.py:3637-3668` (checking
-//! `REQUIRED_USE` after package selection and `|| ( ... )` choice).
+//! reporting (`VIS-10`, `SOLVE-06`, Portage `depgraph._check_required_use`:
+//! checking `REQUIRED_USE` after package selection and `|| ( ... )` choice).
 
 use std::collections::{BTreeSet, HashMap};
 
