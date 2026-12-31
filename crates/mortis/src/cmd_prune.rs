@@ -23,7 +23,7 @@ use crate::startup::{
     empty_exec_report, finish_post_hook_result, solver_config,
 };
 use crate::weave_dash::DashMode;
-use crate::{default_opts, hook_exec, prompt, prune_out, weave_out, wiring};
+use crate::{cmd_replay, default_opts, hook_exec, prompt, prune_out, weave_out, wiring};
 
 impl WritableStartupArgs for PruneArgs {
     fn command_label(&self) -> &'static str {
@@ -69,8 +69,21 @@ pub(crate) fn prune_cmd(args: PruneArgs) -> Result<u8, String> {
 
     let t0 = Instant::now();
     let vdb = load_vdb(&config.eroot()).map_err(|e| format!("vdb: {e}"))?;
-    let mut plan =
-        SolverEngine::depclean_loaded(&config, &vdb, &args.request).map_err(format_plan_error)?;
+    let mut plan = if let Some(dump_path) = &args.dump_snapshot {
+        let solver = SolverEngine::new(cfg.clone());
+        cmd_replay::prune_with_snapshot_dump(
+            &solver,
+            &config,
+            &vdb,
+            &args.request,
+            dump_path,
+            args.raw_paths,
+            args.verbosity,
+            args.color,
+        )?
+    } else {
+        SolverEngine::depclean_loaded(&config, &vdb, &args.request).map_err(format_plan_error)?
+    };
     plan.elapsed_ms = t0.elapsed().as_millis() as u64;
 
     if args.dry_run {

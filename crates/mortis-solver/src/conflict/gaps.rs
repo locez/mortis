@@ -233,7 +233,7 @@ pub(super) fn inspect_repo_pkg_gaps(
     graph_excl: Option<&ExclusionTag>,
     policy: EffectiveAutounmaskPolicy,
 ) -> FixResult {
-    let pkg = &provider.data().repos.packages[repo_idx];
+    let pkg = &provider.universe().repos.packages[repo_idx];
     let cm = provider.cached_repo_meta(repo_idx);
     if provider.request.usepkgonly
         || matches!(
@@ -473,7 +473,7 @@ pub(super) fn inspect_binpkg_gaps(
     graph_excl: Option<&ExclusionTag>,
     policy: EffectiveAutounmaskPolicy,
 ) -> FixResult {
-    let data = provider.data();
+    let data = provider.universe();
     let pkg = &data.binpkgs.packages[binpkg_idx];
     let cm = provider.cached_binpkg_meta(binpkg_idx);
 
@@ -594,7 +594,7 @@ pub(super) fn inspect_atom_candidates(
     policy: EffectiveAutounmaskPolicy,
     active_use_atoms: &mut Vec<GroundedAtom>,
 ) -> FixResult {
-    let data = provider.data();
+    let data = provider.universe();
 
     if atom.blocker.is_blocker() {
         return probe_blocker_atom(provider, atom, policy);
@@ -686,7 +686,7 @@ fn probe_blocker_atom(
     atom: &GroundedAtom,
     policy: EffectiveAutounmaskPolicy,
 ) -> FixResult {
-    let data = provider.data();
+    let data = provider.universe();
     let vdb_idxs = provider.vdb_indices_for_cpn(&atom.cpn);
     if vdb_idxs.is_empty() {
         return FixResult::Fixable(FixPlan::default());

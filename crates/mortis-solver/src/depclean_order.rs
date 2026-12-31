@@ -8,7 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use mortis_pms::parse_dep_expr;
 
 use crate::depclean::DepcleanCtx;
-use crate::model::{GroundedExpr, ground_dep_expr};
+use crate::model::{DepClass, GroundedExpr, ground_dep_expr};
+use crate::policy::routing::{DepRouteCtx, SolvableKind, parse_eapi_num, route_dep_class};
 use crate::updates::rewrite_dep_expr;
 
 /// Topologically orders `clean_set` so dependents are unmerged BEFORE their
@@ -32,19 +33,33 @@ pub(crate) fn order_removals(
         let enabled = ctx.enabled_use(u);
         let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
         let pkg_updates = ctx.updates().for_repo(pkg_repo);
-        let mut classes: Vec<(&str, u8)> =
-            vec![(&pkg.pdepend, 0), (&pkg.depend, 1), (&pkg.rdepend, 2)];
-        if !ctx.is_cross_root() {
-            classes.push((&pkg.idepend, 3));
-        }
-        if ctx.include_host_bdeps() {
-            classes.push((&pkg.bdepend, 1));
-        }
-        for (raw, prio) in classes {
+        let eapi_num = parse_eapi_num(&ctx.universe().vdb_effective_eapi(u));
+        for (class, prio, include_bdeps) in [
+            (DepClass::Pdepend, 0u8, true),
+            (DepClass::Depend, 1u8, true),
+            (DepClass::Rdepend, 2u8, true),
+            (DepClass::Idepend, 3u8, true),
+            (DepClass::Bdepend, 1u8, ctx.with_bdeps()),
+        ] {
+            if !route_dep_class(DepRouteCtx {
+                kind: SolvableKind::Vdb,
+                class,
+                eapi_num,
+                cross_root: ctx.is_cross_root(),
+                include_vdb_bdeps: include_bdeps,
+                deep_active: true,
+                in_complete_graph: false,
+                full_complete_graph: false,
+            })
+            .is_target_root()
+            {
+                continue;
+            }
+            let raw = ctx.universe().vdb_effective_dep(u, class);
             if raw.trim().is_empty() {
                 continue;
             }
-            let Ok(mut parsed) = parse_dep_expr(raw) else {
+            let Ok(mut parsed) = parse_dep_expr(&raw) else {
                 continue;
             };
             rewrite_dep_expr(pkg_updates, &mut parsed);

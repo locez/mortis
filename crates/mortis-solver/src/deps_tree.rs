@@ -1,25 +1,26 @@
-//! Forward dependency tree builder (`deps_tree`, replacing `equery g`).
+//! Forward dependency tree builder (`deps_tree`, replacing `equery g`),
+//! backed by [`PortageUniverse`] (`PROJ-01..05`).
 //!
-//! Evaluates real effective USE flags via [`UseEvaluator`], prefers installed
-//! VDB packages over repository ebuilds, handles `|| ( )` disjunctions cleanly,
-//! guards against cyclic and diamond blowups, and honors `--depth` and
-//! `--with-bdeps`.
+//! Evaluates real effective USE flags via [`PortageUniverse`], honors
+//! `profiles/updates` (`PROJ-01`) and `--dynamic-deps=y` (`PROJ-02`), prefers
+//! installed VDB packages over repository ebuilds, handles `|| ( )`
+//! disjunctions cleanly, guards against cyclic and diamond blowups, and
+//! respects `--depth` and `--with-bdeps`.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::Instant;
 
 use mortis_plan::PlanError;
-use mortis_pms::{Cpn, SlotDep, parse_dep_expr};
-use mortis_store::use_eval::{EffectiveUse, PkgMeta, UseEvaluator};
+use mortis_pms::{SlotDep, parse_dep_expr};
+use mortis_store::use_eval::{EffectiveUse, PkgMeta};
 use serde::Serialize;
 
 use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::provider::SolverData;
 use crate::target::{format_did_you_mean, resolve_solver_target};
-use crate::updates::{
-    ScopedUpdates, build_effective_vdb_index, rewrite_dep_expr, vdb_indices_for_effective_cpn,
-};
+use crate::universe::{PortageUniverse, UniverseOptions};
+use crate::updates::rewrite_dep_expr;
 
 /// Options controlling forward dependency tree expansion in [`deps_tree`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -107,38 +108,58 @@ pub fn deps_tree(
         ));
     }
 
-    let updates = ScopedUpdates::from_config(&data.config);
-    let vdb_eff = build_effective_vdb_index(&updates, &data.vdb);
+    let universe = PortageUniverse::from_parts(
+        &data.config,
+        &data.repos,
+        &data.vdb,
+        None,
+        &data.binpkgs,
+        None,
+        None,
+        UniverseOptions {
+            propagate_binpkg_header: false,
+            dynamic_deps: true,
+        },
+    );
 
-    let known_cpns = data
+    let known_cpns = universe
         .vdb
         .by_cpn
         .keys()
-        .chain(vdb_eff.iter().flat_map(|m| m.keys()))
-        .chain(data.repos.by_cpn.keys())
-        .chain(data.binpkgs.by_cpn.keys());
-    let target_atom = resolve_solver_target(data, known_cpns, trimmed)
-        .map_err(|err| PlanError::Source(err.format_flat()))?;
+        .chain(universe.vdb_effective_by_cpn.iter().flat_map(|m| m.keys()))
+        .chain(universe.repos.by_cpn.keys())
+        .chain(universe.binpkgs.by_cpn.keys());
+    let target_atom = resolve_solver_target(
+        universe.repos,
+        universe.vdb,
+        universe.binpkgs,
+        &universe.updates,
+        known_cpns,
+        trimmed,
+    )
+    .map_err(|err| PlanError::Source(err.format_flat()))?;
     if target_atom.blocker.is_blocker() {
         return Err(PlanError::Source(format!(
             "invalid target atom '{trimmed}': blockers are not supported"
         )));
     }
-    let target_atom = updates.rewrite_root_atom(&data.vdb, &target_atom);
+    let target_atom = universe
+        .updates
+        .rewrite_root_atom(universe.vdb, &target_atom);
 
     let empty_use = BTreeSet::new();
     let root_grounded = GroundedAtom::from_dep_atom(&target_atom, &empty_use);
 
-    let mut ctx = TreeCtx::new(data, opts, updates, vdb_eff);
+    let mut ctx = TreeCtx::new(&universe, opts);
     let Some(root_pkg) = ctx.select_candidate(&root_grounded) else {
-        let all_cpns = data
+        let all_cpns = universe
             .vdb
             .by_cpn
             .keys()
-            .chain(ctx.vdb_eff.iter().flat_map(|m| m.keys()))
-            .chain(data.repos.by_cpn.keys())
-            .chain(data.repos.uncached_by_cpn.keys())
-            .chain(data.binpkgs.by_cpn.keys());
+            .chain(universe.vdb_effective_by_cpn.iter().flat_map(|m| m.keys()))
+            .chain(universe.repos.by_cpn.keys())
+            .chain(universe.repos.uncached_by_cpn.keys())
+            .chain(universe.binpkgs.by_cpn.keys());
         let msg = match format_did_you_mean(all_cpns, trimmed) {
             Some(dym) => format!("no package matching target '{trimmed}' ({dym})"),
             None => format!("no package matching target '{trimmed}'"),
@@ -217,11 +238,6 @@ enum ResolvedKey {
     Repo(usize),
 }
 
-struct CachedVdbEval {
-    iuse_effective: BTreeSet<String>,
-    enabled: BTreeSet<String>,
-}
-
 struct CachedRepoEval {
     eff_use: EffectiveUse,
     masked: bool,
@@ -245,77 +261,28 @@ struct DirectDep {
 }
 
 struct TreeCtx<'a> {
-    data: &'a SolverData,
+    universe: &'a PortageUniverse<'a>,
     opts: DepsTreeOptions,
-    updates: ScopedUpdates,
-    vdb_eff: Option<HashMap<Cpn, Vec<usize>>>,
-    evaluator: UseEvaluator,
-    repo_priorities: HashMap<&'a str, i32>,
-    vdb_cache: HashMap<usize, CachedVdbEval>,
     repo_cache: HashMap<usize, CachedRepoEval>,
 }
 
 impl<'a> TreeCtx<'a> {
-    fn new(
-        data: &'a SolverData,
-        opts: DepsTreeOptions,
-        updates: ScopedUpdates,
-        vdb_eff: Option<HashMap<Cpn, Vec<usize>>>,
-    ) -> Self {
-        let evaluator = UseEvaluator::new(&data.config);
-        let repo_priorities = data
-            .config
-            .repos
-            .iter()
-            .map(|r| (r.name.as_str(), r.priority))
-            .collect();
+    fn new(universe: &'a PortageUniverse<'a>, opts: DepsTreeOptions) -> Self {
         Self {
-            data,
+            universe,
             opts,
-            updates,
-            vdb_eff,
-            evaluator,
-            repo_priorities,
-            vdb_cache: HashMap::new(),
             repo_cache: HashMap::new(),
         }
     }
 
-    fn vdb_eval(&mut self, idx: usize) -> &CachedVdbEval {
-        self.vdb_cache.entry(idx).or_insert_with(|| {
-            let vdb = &self.data.vdb.packages[idx];
-            let explicit: BTreeSet<String> = vdb.iuse.iter().map(|e| e.flag.clone()).collect();
-            let mut iuse_effective = match &vdb.iuse_effective {
-                Some(s) => s.clone(),
-                None => {
-                    let mut s = explicit.clone();
-                    s.extend(self.evaluator.profile_iuse_effective().iter().cloned());
-                    s.extend(vdb.use_enabled.iter().cloned());
-                    s
-                }
-            };
-            iuse_effective.extend(explicit);
-            let enabled: BTreeSet<String> = vdb
-                .use_enabled
-                .iter()
-                .filter(|f| iuse_effective.contains(*f))
-                .cloned()
-                .collect();
-            CachedVdbEval {
-                iuse_effective,
-                enabled,
-            }
-        })
-    }
-
     fn repo_eval(&mut self, idx: usize) -> &CachedRepoEval {
         self.repo_cache.entry(idx).or_insert_with(|| {
-            let pkg = &self.data.repos.packages[idx];
+            let pkg = &self.universe.repos.packages[idx];
             let meta = PkgMeta::from(pkg);
-            let eff_use = self.evaluator.eval_use(&meta);
-            let masked = self.evaluator.check_mask(&meta).is_some();
-            let keyword_ok = self.evaluator.check_keywords(&meta).is_ok();
-            let testing_badge = !keyword_ok || self.evaluator.is_testing_keyword(&meta);
+            let eff_use = self.universe.evaluator.eval_use(&meta);
+            let masked = self.universe.evaluator.check_mask(&meta).is_some();
+            let keyword_ok = self.universe.evaluator.check_keywords(&meta).is_ok();
+            let testing_badge = !keyword_ok || self.universe.evaluator.is_testing_keyword(&meta);
             CachedRepoEval {
                 eff_use,
                 masked,
@@ -337,15 +304,13 @@ impl<'a> TreeCtx<'a> {
         // 5: unmasked repo (testing/unkeyworded) ignoring USE deps
         // 6: masked repo fallback full match
         // 7: masked repo fallback ignoring USE deps
-        let vdb_idxs: Vec<usize> =
-            vdb_indices_for_effective_cpn(&self.data.vdb, self.vdb_eff.as_ref(), &atom.cpn)
-                .to_vec();
+        let vdb_idxs: Vec<usize> = self.universe.vdb_indices_for_cpn(&atom.cpn).to_vec();
         for vi in vdb_idxs {
-            let p = &self.data.vdb.packages[vi];
-            let (eff_cpv, eff_slot) = if self.updates.is_empty() {
+            let p = &self.universe.vdb.packages[vi];
+            let (eff_cpv, eff_slot) = if self.universe.updates.is_empty() {
                 (Cow::Borrowed(&p.cpv), Cow::Borrowed(&p.slot))
             } else {
-                let (c, s) = self.updates.effective_vdb_cpv_slot(p);
+                let (c, s) = self.universe.effective_vdb_cpv_slot(vi);
                 (Cow::Owned(c), Cow::Owned(s))
             };
             let repo_opt = (!p.repo.is_empty()).then_some(p.repo.as_str());
@@ -355,12 +320,11 @@ impl<'a> TreeCtx<'a> {
             {
                 continue;
             }
-            let use_ok = {
-                let ev = self.vdb_eval(vi);
-                atom.matches_use(&ev.iuse_effective, &ev.enabled)
-            };
+            let ev = self.universe.effective_vdb_use(vi);
+            let use_ok = atom.matches_use(&ev.iuse_effective, &ev.enabled);
             let tier = if use_ok { 0 } else { 2 };
             let prio = self
+                .universe
                 .repo_priorities
                 .get(p.repo.as_str())
                 .copied()
@@ -369,9 +333,9 @@ impl<'a> TreeCtx<'a> {
             update_best(&mut best, tier, &p.cpv.version, prio, p.repo.as_str(), cand);
         }
 
-        if let Some(repo_idxs) = self.data.repos.by_cpn.get(&atom.cpn) {
+        if let Some(repo_idxs) = self.universe.repos.by_cpn.get(&atom.cpn) {
             for &ri in repo_idxs {
-                let p = &self.data.repos.packages[ri];
+                let p = &self.universe.repos.packages[ri];
                 if !atom.matches_cpv(&p.cpv)
                     || !atom.matches_slot(&p.slot)
                     || !atom.matches_repo(Some(p.repo.as_str()))
@@ -396,6 +360,7 @@ impl<'a> TreeCtx<'a> {
                     (true, _, false) => 7,
                 };
                 let prio = self
+                    .universe
                     .repo_priorities
                     .get(p.repo.as_str())
                     .copied()
@@ -524,34 +489,53 @@ impl<'a> TreeCtx<'a> {
     }
 
     fn extract_direct_deps(&mut self, pkg: ResolvedPkg) -> Vec<DirectDep> {
-        let (enabled, pkg_repo, raw_deps) = match pkg {
+        let (enabled, pkg_repo, raw_deps): (
+            BTreeSet<String>,
+            Option<&str>,
+            [(DepClass, String); 5],
+        ) = match pkg {
             ResolvedPkg::Vdb(idx) => {
-                let enabled = self.vdb_eval(idx).enabled.clone();
-                let p = &self.data.vdb.packages[idx];
+                let enabled = self.universe.effective_vdb_use(idx).enabled.clone();
+                let p = &self.universe.vdb.packages[idx];
                 (
                     enabled,
                     (!p.repo.is_empty()).then_some(p.repo.as_str()),
                     [
-                        (DepClass::Rdepend, p.rdepend.as_str()),
-                        (DepClass::Idepend, p.idepend.as_str()),
-                        (DepClass::Depend, p.depend.as_str()),
-                        (DepClass::Bdepend, p.bdepend.as_str()),
-                        (DepClass::Pdepend, p.pdepend.as_str()),
+                        (
+                            DepClass::Rdepend,
+                            self.universe.vdb_effective_dep(idx, DepClass::Rdepend),
+                        ),
+                        (
+                            DepClass::Idepend,
+                            self.universe.vdb_effective_dep(idx, DepClass::Idepend),
+                        ),
+                        (
+                            DepClass::Depend,
+                            self.universe.vdb_effective_dep(idx, DepClass::Depend),
+                        ),
+                        (
+                            DepClass::Bdepend,
+                            self.universe.vdb_effective_dep(idx, DepClass::Bdepend),
+                        ),
+                        (
+                            DepClass::Pdepend,
+                            self.universe.vdb_effective_dep(idx, DepClass::Pdepend),
+                        ),
                     ],
                 )
             }
             ResolvedPkg::Repo { idx, .. } => {
                 let enabled = self.repo_eval(idx).eff_use.enabled.clone();
-                let p = &self.data.repos.packages[idx];
+                let p = &self.universe.repos.packages[idx];
                 (
                     enabled,
                     Some(p.repo.as_str()),
                     [
-                        (DepClass::Rdepend, p.rdepend.as_str()),
-                        (DepClass::Idepend, p.idepend.as_str()),
-                        (DepClass::Depend, p.depend.as_str()),
-                        (DepClass::Bdepend, p.bdepend.as_str()),
-                        (DepClass::Pdepend, p.pdepend.as_str()),
+                        (DepClass::Rdepend, p.rdepend.clone()),
+                        (DepClass::Idepend, p.idepend.clone()),
+                        (DepClass::Depend, p.depend.clone()),
+                        (DepClass::Bdepend, p.bdepend.clone()),
+                        (DepClass::Pdepend, p.pdepend.clone()),
                     ],
                 )
             }
@@ -565,10 +549,10 @@ impl<'a> TreeCtx<'a> {
             if raw.trim().is_empty() {
                 continue;
             }
-            let Ok(mut parsed) = parse_dep_expr(raw) else {
+            let Ok(mut parsed) = parse_dep_expr(&raw) else {
                 continue;
             };
-            rewrite_dep_expr(self.updates.for_repo(pkg_repo), &mut parsed);
+            rewrite_dep_expr(self.universe.updates.for_repo(pkg_repo), &mut parsed);
             let grounded = ground_dep_expr(&parsed, &enabled);
             for expr in &grounded {
                 self.collect_expr_deps(expr, class, false, &[], &mut out);
@@ -591,8 +575,8 @@ impl<'a> TreeCtx<'a> {
     ) -> DepsTreeNode {
         let (cpn, cpv, slot, repo, installed, masked, testing) = match pkg {
             ResolvedPkg::Vdb(idx) => {
-                let p = &self.data.vdb.packages[idx];
-                let (eff_cpv, eff_slot) = self.updates.effective_vdb_cpv_slot(p);
+                let p = &self.universe.vdb.packages[idx];
+                let (eff_cpv, eff_slot) = self.universe.effective_vdb_cpv_slot(idx);
                 (
                     eff_cpv.cpn().to_string(),
                     eff_cpv.to_string(),
@@ -608,7 +592,7 @@ impl<'a> TreeCtx<'a> {
                 masked,
                 testing,
             } => {
-                let p = &self.data.repos.packages[idx];
+                let p = &self.universe.repos.packages[idx];
                 (
                     p.cpn.to_string(),
                     p.cpv.to_string(),

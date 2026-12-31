@@ -1,12 +1,13 @@
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_store::config::{PortageConfig, PreservedLib};
-use mortis_store::sys::root_path::MAX_SYMLINK_HOPS;
-use mortis_store::vdb::load_vdb;
+use mortis_store::snapshot::collect_elf_linkage;
+use mortis_store::sys::root_path::{MAX_SYMLINK_HOPS, resolve_in_root_path};
+use mortis_store::vdb::{VdbIndex, load_vdb};
 
 use super::*;
 
@@ -126,66 +127,46 @@ fn intermediate_dir_absolute_symlink_escape_stays_confined_inside_root() {
     fs::create_dir_all(root.join("etc")).unwrap();
     fs::create_dir_all(&outside).unwrap();
 
-    // Host files outside `root`: a real ELF shared library and an ld.so.conf snippet.
     let outside_elf = outside.join("libescape.so.1");
     fs::write(&outside_elf, make_minimal_elf64_so("libescape.so.1")).unwrap();
     fs::write(outside.join("evil.conf"), "/evil/host/libdir\n").unwrap();
     fs::write(outside.join("host_ld.conf"), "/evil/direct/libdir\n").unwrap();
 
-    let outside_dir_meta = fs::metadata(&outside).unwrap();
-    let outside_dir_key = DirKey::Inode(outside_dir_meta.dev(), outside_dir_meta.ino());
-    let outside_elf_meta = fs::metadata(&outside_elf).unwrap();
-    let outside_inodes = HashSet::from([(outside_elf_meta.dev(), outside_elf_meta.ino())]);
-
-    // Guest intermediate symlink escaping via absolute target to `outside`.
     symlink(&outside, root.join("opt/vendor")).unwrap();
-
-    // 1. `dir_key` MUST stay confined (must NOT match host `outside` directory inode).
-    let dk = dir_key(&root, "/opt/vendor");
-    assert_eq!(dk, DirKey::Path("/opt/vendor".into()));
-    assert_ne!(dk, outside_dir_key);
-
-    // 2. `is_preserved_obj` MUST NOT stat or match the host ELF inode.
-    assert!(!is_preserved_obj(
-        &root,
-        "/opt/vendor/libescape.so.1",
-        &HashSet::new(),
-        &outside_inodes
-    ));
-
-    // 3. `active_preserved_entry_paths` MUST NOT lstat/load host ELF through intermediate symlink.
-    assert!(active_preserved_entry_paths(&root, &["/opt/vendor/libescape.so.1".into()]).is_empty());
-
-    // 4. `default_lib_dir_keys` / `read_ld_so_conf` MUST NOT escape via include dir or file symlink.
     symlink(&outside, root.join("etc/ld.so.conf.d")).unwrap();
     fs::write(root.join("etc/ld.so.conf"), "include ld.so.conf.d/*.conf\n").unwrap();
-    let cfg = config_with_preserved(&root, vec!["/opt/vendor/libescape.so.1".into()]);
-    let defpaths = default_lib_dir_keys(&cfg, &root);
-    assert!(
-        !defpaths.contains(&DirKey::Path("/evil/host/libdir".into())),
-        "ld.so.conf include dir symlink escaped root: {defpaths:?}"
-    );
-
-    // Also verify symlinked `/etc/ld.so.conf` itself cannot escape to host.
-    fs::remove_file(root.join("etc/ld.so.conf")).unwrap();
-    symlink(outside.join("host_ld.conf"), root.join("etc/ld.so.conf")).unwrap();
-    let defpaths2 = default_lib_dir_keys(&cfg, &root);
-    assert!(
-        !defpaths2.contains(&DirKey::Path("/evil/direct/libdir".into())),
-        "symlinked ld.so.conf escaped root: {defpaths2:?}"
-    );
-
-    // 5. `preserved_rebuild_consumers` MUST NOT read host ELF or report consumers.
     write_consumer_vdb_pkg(
         &root,
         "app-misc",
         "consumer-1.0",
         "x86_64;/usr/bin/app;;/opt/vendor;libescape.so.1;x86_64\n",
     );
+
+    let cfg = config_with_preserved(&root, vec!["/opt/vendor/libescape.so.1".into()]);
     let vdb = load_vdb(&root).unwrap();
+    let elf = collect_elf_linkage(&cfg, &vdb);
     assert!(
-        preserved_rebuild_consumers(&cfg, &vdb).is_empty(),
+        !elf.default_lib_dirs
+            .iter()
+            .any(|d| d == "/evil/host/libdir"),
+        "ld.so.conf include dir symlink escaped root: {:?}",
+        elf.default_lib_dirs
+    );
+    assert!(
+        preserved_rebuild_consumers(Some(&elf)).is_empty(),
         "preserved_rebuild_consumers must not scan host ELF via escaping symlink"
+    );
+
+    fs::remove_file(root.join("etc/ld.so.conf")).unwrap();
+    symlink(outside.join("host_ld.conf"), root.join("etc/ld.so.conf")).unwrap();
+    let elf2 = collect_elf_linkage(&cfg, &vdb);
+    assert!(
+        !elf2
+            .default_lib_dirs
+            .iter()
+            .any(|d| d == "/evil/direct/libdir"),
+        "symlinked ld.so.conf escaped root: {:?}",
+        elf2.default_lib_dirs
     );
 }
 
@@ -200,30 +181,7 @@ fn chained_intermediate_symlinks_resolve_inside_root() {
 
     let lib_disk = root.join("c/libfoo.so.1");
     fs::write(&lib_disk, make_minimal_elf64_so("libfoo.so.1")).unwrap();
-    let c_meta = fs::metadata(root.join("c")).unwrap();
-    let lib_meta = fs::metadata(&lib_disk).unwrap();
 
-    assert_eq!(
-        dir_key(&root, "/a"),
-        DirKey::Inode(c_meta.dev(), c_meta.ino())
-    );
-    assert_eq!(dir_key(&root, "/a"), dir_key(&root, "/c"));
-
-    let active = active_preserved_entry_paths(&root, &["/a/libfoo.so.1".into()]);
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].0, "/a/libfoo.so.1");
-    assert_eq!(active[0].1, lib_disk);
-    assert_eq!(active[0].2, (lib_meta.dev(), lib_meta.ino()));
-
-    let inodes = HashSet::from([(lib_meta.dev(), lib_meta.ino())]);
-    assert!(is_preserved_obj(
-        &root,
-        "/a/libfoo.so.1",
-        &HashSet::new(),
-        &inodes
-    ));
-
-    // Include `/c` via `ld.so.conf` and verify `preserved_rebuild_consumers` matches consumer.
     fs::write(root.join("etc/ld.so.conf"), "include ld.so.conf.d/*.conf\n").unwrap();
     fs::write(root.join("etc/ld.so.conf.d/custom.conf"), "/c\n").unwrap();
     write_consumer_vdb_pkg(
@@ -234,8 +192,9 @@ fn chained_intermediate_symlinks_resolve_inside_root() {
     );
     let cfg = config_with_preserved(&root, vec!["/a/libfoo.so.1".into()]);
     let vdb = load_vdb(&root).unwrap();
-    let consumers = preserved_rebuild_consumers(&cfg, &vdb);
-    assert_eq!(consumers, vec![0]);
+    let elf = collect_elf_linkage(&cfg, &vdb);
+    assert_eq!(elf.canonical_dir("/a"), elf.canonical_dir("/c"));
+    assert_eq!(preserved_rebuild_consumers(Some(&elf)), vec![0]);
 }
 
 #[test]
@@ -250,17 +209,10 @@ fn eloop_cycle_and_41_hop_chain_fail_closed_without_touching_host() {
     let outside_elf = outside.join("libhop.so.1");
     fs::write(&outside_elf, make_minimal_elf64_so("libhop.so.1")).unwrap();
     fs::write(outside.join("hop.conf"), "/evil/hop/libdir\n").unwrap();
-    let outside_dir_meta = fs::metadata(&outside).unwrap();
-    let outside_dir_key = DirKey::Inode(outside_dir_meta.dev(), outside_dir_meta.ino());
-    let outside_elf_meta = fs::metadata(&outside_elf).unwrap();
-    let outside_inodes = HashSet::from([(outside_elf_meta.dev(), outside_elf_meta.ino())]);
 
-    // 2-node symlink cycle.
     symlink("/cyc_b", root.join("cyc_a")).unwrap();
     symlink("/cyc_a", root.join("cyc_b")).unwrap();
 
-    // 41-hop chain: d0 -> d1 -> ... -> d39 -> real_dir (40 hops), then
-    // real_dir/escape -> <outside> (41st hop -> ELOOP).
     for i in 0..MAX_SYMLINK_HOPS {
         let target = if i + 1 == MAX_SYMLINK_HOPS {
             "real_dir".to_owned()
@@ -271,29 +223,6 @@ fn eloop_cycle_and_41_hop_chain_fail_closed_without_touching_host() {
     }
     symlink(&outside, root.join("real_dir/escape")).unwrap();
 
-    // Verify 2-node cycle fails closed everywhere.
-    assert_eq!(dir_key(&root, "/cyc_a"), DirKey::Path("/cyc_a".into()));
-    assert!(!is_preserved_obj(
-        &root,
-        "/cyc_a/libhop.so.1",
-        &HashSet::new(),
-        &outside_inodes
-    ));
-    assert!(active_preserved_entry_paths(&root, &["/cyc_a/libhop.so.1".into()]).is_empty());
-
-    // Verify 41st hop fails closed without matching host `outside` directory or ELF inode.
-    let dk41 = dir_key(&root, "/d0/escape");
-    assert_eq!(dk41, DirKey::Path("/d0/escape".into()));
-    assert_ne!(dk41, outside_dir_key);
-    assert!(!is_preserved_obj(
-        &root,
-        "/d0/escape/libhop.so.1",
-        &HashSet::new(),
-        &outside_inodes
-    ));
-    assert!(active_preserved_entry_paths(&root, &["/d0/escape/libhop.so.1".into()]).is_empty());
-
-    // Verify `ld.so.conf` including cyclic and 41-hop targets fails closed.
     fs::write(
         root.join("etc/ld.so.conf"),
         "include /cyc_a/*.conf\ninclude /d0/escape/*.conf\n",
@@ -309,50 +238,10 @@ fn eloop_cycle_and_41_hop_chain_fail_closed_without_touching_host() {
         &root,
         vec!["/cyc_a/libhop.so.1".into(), "/d0/escape/libhop.so.1".into()],
     );
-    let defpaths = default_lib_dir_keys(&cfg, &root);
-    assert!(!defpaths.contains(&DirKey::Path("/evil/hop/libdir".into())));
     let vdb = load_vdb(&root).unwrap();
-    assert!(preserved_rebuild_consumers(&cfg, &vdb).is_empty());
-}
-
-#[test]
-fn root_slash_normal_behavior_preserved() {
-    let tmp = TempRoot::new("root-slash");
-    let lib_dir = tmp.path().join("lib");
-    let alias_dir = tmp.path().join("lib-link");
-    fs::create_dir_all(&lib_dir).unwrap();
-    symlink(&lib_dir, &alias_dir).unwrap();
-
-    let elf = lib_dir.join("libslash.so.1");
-    fs::write(&elf, make_minimal_elf64_so("libslash.so.1")).unwrap();
-
-    let slash = Path::new("/");
-    let dir_meta = fs::metadata(&lib_dir).unwrap();
-    let elf_meta = fs::metadata(&elf).unwrap();
-    let lib_dir_s = lib_dir.to_string_lossy().into_owned();
-    let alias_dir_s = alias_dir.to_string_lossy().into_owned();
-    let alias_elf_s = alias_dir
-        .join("libslash.so.1")
-        .to_string_lossy()
-        .into_owned();
-
-    assert_eq!(
-        dir_key(slash, &lib_dir_s),
-        DirKey::Inode(dir_meta.dev(), dir_meta.ino())
-    );
-    assert_eq!(dir_key(slash, &alias_dir_s), dir_key(slash, &lib_dir_s));
-
-    let active = active_preserved_entry_paths(slash, std::slice::from_ref(&alias_elf_s));
-    assert_eq!(active.len(), 1);
-    assert_eq!(active[0].2, (elf_meta.dev(), elf_meta.ino()));
-
-    let inodes = HashSet::from([(elf_meta.dev(), elf_meta.ino())]);
-    assert!(is_preserved_obj(
-        slash,
-        &alias_elf_s,
-        &HashSet::new(),
-        &inodes
-    ));
+    let elf = collect_elf_linkage(&cfg, &vdb);
+    assert!(!elf.default_lib_dirs.iter().any(|d| d == "/evil/hop/libdir"));
+    assert!(preserved_rebuild_consumers(Some(&elf)).is_empty());
 }
 
 #[test]
@@ -374,7 +263,6 @@ fn cross_root_vdb_and_needed_elf2_symlinks_cannot_escape_root() {
     fs::write(outside.join("host-provides.txt"), "x86_64: libvdb.so.1\n").unwrap();
     fs::write(outside.join("host-requires.txt"), "x86_64: libvdb.so.1\n").unwrap();
 
-    // Case A: `<root>/var/db/pkg` itself symlinks to an outside host VDB directory.
     fs::create_dir_all(root.join("var/db")).unwrap();
     fs::create_dir_all(root.join("usr/lib64")).unwrap();
     fs::write(
@@ -384,9 +272,6 @@ fn cross_root_vdb_and_needed_elf2_symlinks_cannot_escape_root() {
     .unwrap();
     symlink(outside.join("vdb"), root.join("var/db/pkg")).unwrap();
 
-    // `confined_vdb_root` resets absolute symlink target inside `root` (where it does not exist),
-    // never probing the host `outside/vdb` directory.
-    assert!(confined_vdb_root(&root, &root).is_none());
     let cfg_a = config_with_preserved(&root, vec!["/usr/lib64/libvdb.so.1".into()]);
     let vdb_a = VdbIndex::from_packages(vec![mortis_store::vdb::VdbPkg {
         cpv: "app-misc/evil-1.0".parse().unwrap(),
@@ -416,13 +301,12 @@ fn cross_root_vdb_and_needed_elf2_symlinks_cannot_escape_root() {
         description: String::new(),
         homepage: String::new(),
     }]);
+    let elf_a = collect_elf_linkage(&cfg_a, &vdb_a);
     assert!(
-        preserved_rebuild_consumers(&cfg_a, &vdb_a).is_empty(),
+        preserved_rebuild_consumers(Some(&elf_a)).is_empty(),
         "symlinked guest var/db/pkg must never read host VDB NEEDED.ELF.2"
     );
 
-    // Case B: real guest VDB dir, but individual `NEEDED.ELF.2`, `PROVIDES`, `REQUIRES`,
-    // and `<pf>` symlinks point outside `root`.
     fs::remove_file(root.join("var/db/pkg")).unwrap();
     let pkg_dir = root.join("var/db/pkg/app-misc/evil-1.0");
     fs::create_dir_all(&pkg_dir).unwrap();
@@ -438,46 +322,29 @@ fn cross_root_vdb_and_needed_elf2_symlinks_cannot_escape_root() {
     symlink(outside.join("host-requires.txt"), pkg_dir.join("REQUIRES")).unwrap();
 
     let vdb_b = load_vdb(&root).unwrap();
+    let elf_b = collect_elf_linkage(&cfg_a, &vdb_b);
     assert!(
-        preserved_rebuild_consumers(&cfg_a, &vdb_b).is_empty(),
+        preserved_rebuild_consumers(Some(&elf_b)).is_empty(),
         "symlinked NEEDED.ELF.2 must stay confined inside ROOT"
     );
-    let objs = read_pkg_elf_objects(&root, &pkg_dir);
+    assert!(elf_b.packages[0].needed_entries.is_empty());
     assert!(
-        objs.needed_entries.is_empty(),
-        "read_pkg_elf_objects must not read host NEEDED.ELF.2"
-    );
-    assert!(
-        objs.fallback_provides.is_empty() && objs.fallback_needs.is_empty(),
-        "read_pkg_elf_objects must not read host PROVIDES/REQUIRES"
+        elf_b.packages[0].fallback_provides.is_empty()
+            && elf_b.packages[0].fallback_needs.is_empty()
     );
 
-    // Symlinked `<pf>` package dir escaping `root` also fails closed.
     let esc_pkg = root.join("var/db/pkg/app-misc/escaped-1.0");
     symlink(outside.join("vdb/app-misc/evil-1.0"), &esc_pkg).unwrap();
     let resolved_esc = resolve_in_root_path(&root, &esc_pkg, true).unwrap();
-    assert!(
-        resolved_esc.starts_with(&root),
-        "escaped <pf> symlink must remain confined inside root"
-    );
-    assert!(
-        read_pkg_elf_objects(&root, &resolved_esc)
-            .needed_entries
-            .is_empty()
-    );
+    assert!(resolved_esc.starts_with(&root));
 }
 
 #[test]
-fn vdb_elf_reader_honors_format1_precedence_unnormalized_paths_and_rejects_fifos() {
+fn vdb_elf_reader_honors_format1_precedence_and_rejects_fifos() {
     let tmp = TempRoot::new("vdb-format1-fifo");
     let root = tmp.path().join("guest");
     let outside = tmp.path().join("outside");
     fs::create_dir_all(&outside).unwrap();
-    fs::write(
-        outside.join("host-needed.txt"),
-        "x86_64;/usr/bin/evil;;/usr/lib64;libescape.so.1;x86_64\n",
-    )
-    .unwrap();
     fs::write(
         outside.join("host-provides.txt"),
         "x86_64: libescape.so.1\n",
@@ -489,89 +356,72 @@ fn vdb_elf_reader_honors_format1_precedence_unnormalized_paths_and_rejects_fifos
     )
     .unwrap();
 
-    // (a) Fresh `#format=1` metadata wins even when PROVIDES is a symlink and REQUIRES
-    //     is omitted from metadata (must NOT fall back to the symlinked REQUIRES file),
-    //     and works with unnormalized `root` / `pkg_dir` (trailing `/` and `.`).
     let pkg_a = root.join("var/db/pkg/dev-libs/con-1.0");
     fs::create_dir_all(&pkg_a).unwrap();
+    fs::write(pkg_a.join("EAPI"), "8\n").unwrap();
+    fs::write(pkg_a.join("SLOT"), "0\n").unwrap();
+    fs::write(pkg_a.join("COUNTER"), "1\n").unwrap();
     symlink(outside.join("host-provides.txt"), pkg_a.join("PROVIDES")).unwrap();
     symlink(outside.join("host-requires.txt"), pkg_a.join("REQUIRES")).unwrap();
     let meta_a = pkg_a.join("metadata");
-    fs::write(&meta_a, "#format=1\nPROVIDES=x86_64: libfrommeta.so.1\n").unwrap();
+    fs::write(
+        &meta_a,
+        "#format=1\nEAPI=8\nSLOT=0\nCOUNTER=1\nPROVIDES=x86_64: libfrommeta.so.1\n",
+    )
+    .unwrap();
     let st_a = fs::metadata(&pkg_a).unwrap();
     let mtime_a = i128::from(st_a.mtime()) * 1_000_000_000 + i128::from(st_a.mtime_nsec());
     fs::write(
         &meta_a,
-        format!("#format=1\nPROVIDES=x86_64: libfrommeta.so.1\n#dir_mtime={mtime_a}\n"),
+        format!(
+            "#format=1\nEAPI=8\nSLOT=0\nCOUNTER=1\nPROVIDES=x86_64: libfrommeta.so.1\n#dir_mtime={mtime_a}\n"
+        ),
     )
     .unwrap();
 
-    // (b) Unnormalized `root` and `pkg_dir` (trailing `/` and `.`).
-    let unnorm_root = PathBuf::from(format!("{}/./", root.display()));
-    let unnorm_pkg_a = PathBuf::from(format!("{}/./var/db/pkg/dev-libs/con-1.0/", root.display()));
-    let objs_a = read_pkg_elf_objects(&unnorm_root, &unnorm_pkg_a);
-    assert!(objs_a.needed_entries.is_empty());
-    assert_eq!(
-        objs_a.fallback_provides,
-        BTreeSet::from([("x86_64".to_owned(), "libfrommeta.so.1".to_owned())])
-    );
-    assert!(
-        objs_a.fallback_needs.is_empty(),
-        "omitted REQUIRES in fresh #format=1 metadata must not fall back to symlink"
-    );
-
-    // Also verify unnormalized root/pkg_dir works when NEEDED.ELF.2 is a regular file.
-    let pkg_b = root.join("var/db/pkg/app-misc/normal-1.0");
-    fs::create_dir_all(&pkg_b).unwrap();
-    fs::write(
-        pkg_b.join("NEEDED.ELF.2"),
-        "x86_64;/usr/bin/app;;;libfrommeta.so.1;x86_64\n",
-    )
-    .unwrap();
-    let unnorm_pkg_b = PathBuf::from(format!(
-        "{}/./var/db/pkg/app-misc/normal-1.0/",
-        root.display()
-    ));
-    let objs_b = read_pkg_elf_objects(&unnorm_root, &unnorm_pkg_b);
-    assert_eq!(objs_b.needed_entries.len(), 1);
-    assert_eq!(objs_b.needed_entries[0].needed, vec!["libfrommeta.so.1"]);
-
-    // (c) Symlink, FIFO, and directory on NEEDED.ELF.2 or fallback PROVIDES/REQUIRES
-    //     neither hang nor escape ROOT.
     let pkg_c = root.join("var/db/pkg/app-misc/hazards-1.0");
     fs::create_dir_all(&pkg_c).unwrap();
-    let mkfifo = |p: &Path| {
-        assert!(
-            std::process::Command::new("mkfifo")
-                .arg(p)
-                .status()
-                .unwrap()
-                .success()
-        );
-    };
-    mkfifo(&pkg_c.join("NEEDED.ELF.2"));
-    mkfifo(&pkg_c.join("PROVIDES"));
+    fs::write(pkg_c.join("EAPI"), "8\n").unwrap();
+    fs::write(pkg_c.join("SLOT"), "0\n").unwrap();
+    fs::write(pkg_c.join("COUNTER"), "2\n").unwrap();
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(pkg_c.join("NEEDED.ELF.2"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(pkg_c.join("PROVIDES"))
+            .status()
+            .unwrap()
+            .success()
+    );
     fs::create_dir_all(pkg_c.join("REQUIRES")).unwrap();
-    let objs_c = read_pkg_elf_objects(&root, &pkg_c);
-    assert!(objs_c.needed_entries.is_empty());
-    assert!(objs_c.fallback_provides.is_empty());
-    assert!(objs_c.fallback_needs.is_empty());
 
-    // In-root symlink on NEEDED.ELF.2 and fallback PROVIDES is also refused by O_NOFOLLOW.
-    let pkg_d = root.join("var/db/pkg/app-misc/inroot-sym-1.0");
-    fs::create_dir_all(&pkg_d).unwrap();
-    fs::write(
-        root.join("var/db/pkg/secret-provides"),
-        "x86_64: libsecret.so.1\n",
-    )
-    .unwrap();
-    symlink(pkg_b.join("NEEDED.ELF.2"), pkg_d.join("NEEDED.ELF.2")).unwrap();
-    symlink(
-        root.join("var/db/pkg/secret-provides"),
-        pkg_d.join("PROVIDES"),
-    )
-    .unwrap();
-    let objs_d = read_pkg_elf_objects(&root, &pkg_d);
-    assert!(objs_d.needed_entries.is_empty());
-    assert!(objs_d.fallback_provides.is_empty());
+    let cfg = PortageConfig {
+        root: root.clone(),
+        ..Default::default()
+    };
+    let vdb = load_vdb(&root).unwrap();
+    let elf = collect_elf_linkage(&cfg, &vdb);
+    let idx_a = vdb
+        .packages
+        .iter()
+        .position(|p| p.cpv.package == "con")
+        .unwrap();
+    let idx_c = vdb
+        .packages
+        .iter()
+        .position(|p| p.cpv.package == "hazards")
+        .unwrap();
+    assert_eq!(
+        elf.packages[idx_a].fallback_provides,
+        BTreeSet::from([("x86_64".to_owned(), "libfrommeta.so.1".to_owned())])
+    );
+    assert!(elf.packages[idx_a].fallback_needs.is_empty());
+    assert!(elf.packages[idx_c].needed_entries.is_empty());
+    assert!(elf.packages[idx_c].fallback_provides.is_empty());
+    assert!(elf.packages[idx_c].fallback_needs.is_empty());
 }

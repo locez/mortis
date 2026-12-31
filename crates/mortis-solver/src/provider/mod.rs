@@ -18,12 +18,11 @@ mod vdb_blockers;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
 
 use mortis_pms::{Cpn, Cpv, DepAtom, Slot, SlotDep};
 use mortis_store::cache::RepoIndex;
 use mortis_store::config::PortageConfig;
-use mortis_store::packages::{BinpkgIndex, UserPatchCache, merge_packages_header_iuse_vars};
+use mortis_store::packages::BinpkgIndex;
 use mortis_store::use_eval::{EffectiveUse, UseEvaluator};
 use mortis_store::vdb::VdbIndex;
 use resolvo::{
@@ -33,21 +32,21 @@ use resolvo::{
 
 use mortis_plan::ResolveRequest;
 
-use self::broot::{BrootResolver, broot_eroot};
-use self::exclude::{ResolveFilters, accept_chosts_from_config};
+use self::broot::BrootResolver;
+use self::exclude::ResolveFilters;
 pub(crate) use self::subslot::VdbSubslotBinding;
 use self::subslot::{collect_installed_libc_cpns, collect_subslot_bindings};
 use self::vdb_blockers::collect_vdb_reverse_blockers;
-use crate::depclean_dynamic::{SubstitutedDeps, substitute_live_pkg_deps};
 use crate::diagnostics::WorldMatcher;
 use crate::intern::{BranchItem, InternArena, SolvableEntry, VersionSetKey};
 use crate::model::{DepClass, ExclusionTag, GroundedAtom, GroundedExpr};
-use crate::sets::{ExpandedSet, SetExpansionCache, expand_set, set_reinstalls_when_unselective};
-use crate::target::TargetError;
-use crate::updates::{
-    ScopedUpdates, binpkg_indices_for_effective_cpn, build_effective_binpkg_index,
-    build_effective_vdb_index, canonical_vdb_idx, vdb_indices_for_effective_cpn,
+use crate::policy::disposition::VdbDisposition;
+use crate::sets::{
+    ExpandedSet, SetExpansionCache, expand_set_with_updates, set_reinstalls_when_unselective,
 };
+use crate::target::TargetError;
+use crate::universe::{PortageUniverse, SubstitutedDeps};
+use crate::updates::ScopedUpdates;
 
 /// Loaded Portage store snapshot passed into Stage A / Stage B / `NativePlanSource`.
 #[derive(Debug)]
@@ -83,24 +82,13 @@ pub(crate) struct CandidateMeta {
     /// True if this is a binary package candidate.
     pub(crate) is_binpkg: bool,
     /// True for a binary package under `-k`/`-g` (`!usepkgonly`) whose exact
-    /// equivalent repo ebuild is absent or masked/unkeyworded (Portage
-    /// `_equiv_ebuild_visible == False`; eligible only when no visible repo
-    /// ebuild matches the queried atom).
+    /// equivalent repo ebuild is absent or masked/unkeyworded (`VIS-09`,
+    /// Portage `_equiv_ebuild_visible == False`; kept strictly on binpkg
+    /// metadata and never folded into [`VdbDisposition`]).
     pub(crate) binpkg_no_equiv_ebuild: bool,
-    /// True if VDB was demoted ONLY due to a speculative sub-slot trigger.
-    pub(crate) speculative_subslot_rebuild: bool,
-    /// True if VDB had a USE (`-N`/`-U`) or `--changed-slot` same-version rebuild trigger.
-    pub(crate) same_ver_rebuild_preferred: bool,
-    /// Only this chosen replacement may outrank the VDB on origin alone.
-    pub(crate) repo_change_preferred: Option<SolvableId>,
-    /// True if a rebuilt binpkg (`BUILD_TIME != installed BUILD_TIME`) is preferred over VDB.
-    pub(crate) rebuilt_binpkg_preferred: bool,
-    /// True if a strictly higher version is preferred over VDB (`-u`).
-    pub(crate) upgrade_ver_preferred: bool,
-    /// True if installed VDB failed visibility (`package.mask`, `LICENSE`,
-    /// dropped `KEYWORDS`, or missing equiv ebuild under `-u`) and a visible
-    /// replacement (including a downgrade `[UD]`) is preferred over VDB.
-    pub(crate) masked_downgrade_preferred: bool,
+    /// Canonical installed-VDB replacement disposition (`TRG-01..09`; always
+    /// [`VdbDisposition::Keep`] for non-VDB candidates).
+    pub(crate) vdb_disposition: VdbDisposition,
     /// Repository priority (higher preferred).
     pub(crate) repo_priority: i32,
     /// `BUILD_TIME` (for binpkg tie-breaking).
@@ -162,6 +150,8 @@ pub(super) struct ProviderState {
     pub(super) warnings: Vec<String>,
     /// Uncached overlay `Cpn`s touched during candidate/slot resolution (Stage 2).
     pub(super) missed_uncached_cpns: BTreeSet<Cpn>,
+    /// Cached `Cpn`s with unvalidated `_md5_` digests touched during live runs.
+    pub(super) missed_unvalidated_md5_cpns: BTreeSet<Cpn>,
     /// Lazily computed unconditional merge-graph slots and their preferred
     /// candidate metadata (used by `score_any_of_branch` to prefer already-pulled
     /// `|| ( ... )` alternatives under fresh installs and `--emptytree`).
@@ -170,34 +160,50 @@ pub(super) struct ProviderState {
     /// for non-deep soft-blocker protection.
     pub(super) vdb_kept_dependents_cache:
         HashMap<usize, Vec<(usize, Vec<crate::model::GroundedExpr>)>>,
-    /// Memoized `--dynamic-deps` live substitutions keyed by `vdb_idx`.
-    pub(super) dynamic_vdb_deps_cache: HashMap<usize, Option<Rc<SubstitutedDeps>>>,
     /// Memoized `--rebuild-if-new-slot` reverse-dependency pin checks keyed by
     /// `(dep_cpn, old_slot, new_slot)` (`true` = an in-scope installed consumer
     /// pins `old_slot`, suppressing speculative new-slot rebuilds).
     pub(super) new_slot_pinned_cache: HashMap<(Cpn, String, String), bool>,
-    /// `/etc/portage/patches` digests for `--binpkg-respect-user-patches`
-    /// (`None` when binpkgs are off or `--binpkg-respect-user-patches=n`).
-    pub(super) user_patches: Option<UserPatchCache>,
     /// Lazily computed finite `--deep=<N>` BFS depths of `(Cpn, Slot)` keys
     /// (only populated when `request.deep_limit` is set).
     pub(super) deep_limit_depths: Option<HashMap<(Cpn, String), usize>>,
+}
+
+/// Uncached and unvalidated `_md5_` `Cpn` sets touched during resolution.
+#[derive(Debug, Default)]
+pub(crate) struct MissedHydration {
+    /// Touched `Cpn`s present in `repos.uncached_by_cpn` (triggers
+    /// `ResolveOutcome::NeedsHydration` in pure Phase 1).
+    pub(crate) uncached: BTreeSet<Cpn>,
+    /// Touched `Cpn`s with unvalidated `_md5_` digests (used only by live
+    /// Phase-0 `Engine::resolve_with_hydration` freshness checks).
+    pub(crate) unvalidated_md5: BTreeSet<Cpn>,
+}
+
+impl MissedHydration {
+    pub(super) fn extend_from(&mut self, (u, m): (BTreeSet<Cpn>, BTreeSet<Cpn>)) {
+        self.uncached.extend(u);
+        self.unvalidated_md5.extend(m);
+    }
+
+    pub(crate) fn combined(&self) -> BTreeSet<Cpn> {
+        let mut out = self.uncached.clone();
+        out.extend(self.unvalidated_md5.iter().cloned());
+        out
+    }
 }
 
 /// Result of Stage A + Stage B resolution (`OrderedPlan` or `ConflictReport` plus timings).
 pub(crate) type SolveOutcome =
     Result<(crate::dag::OrderedPlan, u64, u64), (mortis_plan::ConflictReport, u64, u64)>;
 
-/// Lazy CDCL `resolvo` provider implementing all 5 Day-1 PMS invariants.
+/// Lazy CDCL `resolvo` provider implementing all 5 Day-1 PMS invariants over a
+/// shared read-only [`PortageUniverse`] (`PROJ-01..05`).
 #[derive(Debug)]
 pub(crate) struct PortageProvider<'a> {
-    pub(super) data: &'a SolverData,
+    pub(crate) universe: &'a PortageUniverse<'a>,
     pub(crate) request: &'a ResolveRequest,
     pub(crate) filters: ResolveFilters,
-    pub(super) evaluator: UseEvaluator,
-    pub(super) repo_priorities: HashMap<String, i32>,
-    pub(super) binrepo_priorities: HashMap<String, i32>,
-    pub(super) provided_cpvs: Vec<Cpv>,
     /// `(Cpn, Slot)` pairs from explicit CLI atoms or rebuild/dynamic/plugin
     /// `@sets` that reinstall when Portage `selective` mode is off.
     pub(super) reinstall_target_slots: HashSet<(Cpn, String)>,
@@ -220,17 +226,6 @@ pub(crate) struct PortageProvider<'a> {
     pub(crate) vdb_reverse_blockers: HashMap<Cpn, Vec<VdbReverseBlocker>>,
     /// Installed `virtual/libc` provider `Cpn`s (for Portage `strip_libc_deps` in `--binpkg-changed-deps`).
     pub(super) libc_cpns: HashSet<Cpn>,
-    /// Per-repository scoped `profiles/updates` index (P-12).
-    pub(crate) updates: ScopedUpdates,
-    /// Host `BROOT` VDB resolver when `config.root != "/"` (D-03).
-    pub(super) broot_vdb: Option<Arc<VdbIndex>>,
-    pub(super) broot: Option<BrootResolver>,
-    /// Post-`profiles/updates` VDB lookup table (`None` when `updates` is empty).
-    pub(super) vdb_effective_by_cpn: Option<HashMap<Cpn, Vec<usize>>>,
-    /// Post-`profiles/updates` binpkg lookup table (`None` when `updates` is empty).
-    pub(super) binpkg_effective_by_cpn: Option<HashMap<Cpn, Vec<usize>>>,
-    /// Accepted `CHOST` regexes (`ACCEPT_CHOSTS`, defaulting to `[CHOST]`).
-    pub(super) accept_chosts: Vec<String>,
     /// Installed VDB indices pulled into SAT by the post-solve kept-VDB
     /// reverse-dependency integrity guard (`complete_if_new_ver`/`complete_if_new_use`).
     pub(super) complete_graph_vdb_idxs: HashSet<usize>,
@@ -242,79 +237,37 @@ pub(crate) struct PortageProvider<'a> {
     /// that were selected only by atoms with visible repo ebuilds and banned
     /// for re-solve so CDCL picks a valid fallback or emits the real conflict.
     pub(super) banned_unequiv_binpkg_idxs: HashSet<usize>,
-    /// Whether `--rebuild-if-new-slot` is active (Portage default `true`:
-    /// `_emerge/create_depgraph_params.py:131-133`).
+    /// Whether `--rebuild-if-new-slot` is active (Portage default `true`).
     pub(crate) rebuild_if_new_slot: bool,
     /// Interior-mutable interning and evaluation caches (single-threaded solver).
     pub(super) state: RefCell<ProviderState>,
 }
 
 impl<'a> PortageProvider<'a> {
-    /// Constructs a new lazy provider for `data`, `request`, pre-validated
-    /// `filters`, optional cross-root `broot_vdb`, and active `set_cache`.
+    /// Constructs a new lazy provider borrowing a warm [`PortageUniverse`],
+    /// `request`, pre-validated `filters`, and active `set_cache` (zero disk I/O).
     pub(crate) fn new(
-        data: &'a SolverData,
+        universe: &'a PortageUniverse<'a>,
         request: &'a ResolveRequest,
         filters: ResolveFilters,
-        broot_vdb: Option<Arc<VdbIndex>>,
         set_cache: &mut SetExpansionCache<'_>,
     ) -> Self {
-        // `--usepkgonly` propagates binhost `Packages` header implicit IUSE /
-        // `USE_EXPAND*` / `ARCH` into config defaults (Portage
-        // `actions.py:2990-2994`, `bintree.py:2340-2359` `_propagate_config`).
-        let (evaluator, host_arch) =
-            if request.usepkgonly && !data.binpkgs.propagated_header.is_empty() {
-                let mut config = data.config.clone();
-                merge_packages_header_iuse_vars(&data.binpkgs.propagated_header, &mut config.vars);
-                let arch = host_arch_from_config(&config).map(str::to_owned);
-                (UseEvaluator::new(&config), arch)
-            } else {
-                (
-                    UseEvaluator::new(&data.config),
-                    host_arch_from_config(&data.config).map(str::to_owned),
-                )
-            };
-        let repo_priorities = data
-            .config
-            .repos
-            .iter()
-            .map(|r| (r.name.clone(), r.priority))
-            .collect();
-        let binrepo_priorities = data
-            .config
-            .binrepos
-            .iter()
-            .map(|b| (b.name.clone(), b.priority))
-            .collect();
-        let updates = ScopedUpdates::from_config(&data.config);
-        let global_updates = updates.for_repo(None);
-        let provided_cpvs: Vec<Cpv> = data
-            .config
-            .package_provided
-            .iter()
-            .filter_map(|s| s.parse::<Cpv>().ok())
-            .map(|cpv| global_updates.rewrite_cpv(&cpv))
-            .collect();
-        let vdb_effective_by_cpn = build_effective_vdb_index(&updates, &data.vdb);
-        let binpkg_effective_by_cpn = build_effective_binpkg_index(&updates, &data.binpkgs);
-        let accept_chosts = accept_chosts_from_config(&data.config);
-
         let mut slot_sets: HashMap<Cpn, BTreeSet<String>> = HashMap::new();
-        for p in &data.vdb.packages {
-            let (eff_cpv, eff_slot) = updates.effective_vdb_cpv_slot(p);
+        for p in &universe.vdb.packages {
+            let (eff_cpv, eff_slot) = universe.updates.effective_vdb_cpv_slot(p);
             slot_sets
                 .entry(eff_cpv.cpn())
                 .or_default()
                 .insert(eff_slot.slot);
         }
-        for p in &data.repos.packages {
+        for p in &universe.repos.packages {
             slot_sets
                 .entry(p.cpn.clone())
                 .or_default()
                 .insert(p.slot.slot.clone());
         }
-        for p in &data.binpkgs.packages {
-            let (eff_cpv, eff_slot) = updates.effective_binpkg_cpv_slot(p);
+        for p in &universe.binpkgs.packages {
+            let (eff_cpv, eff_slot) = universe.updates.effective_binpkg_cpv_slot(p);
             slot_sets
                 .entry(eff_cpv.cpn())
                 .or_default()
@@ -327,58 +280,35 @@ impl<'a> PortageProvider<'a> {
 
         let binpkgs_on = request.usepkg
             || request.usepkgonly
-            || request.remote_binpkgs_enabled(data.config.features.contains("getbinpkg"));
+            || request.remote_binpkgs_enabled(universe.config.features.contains("getbinpkg"));
         let include_vdb_bdeps = request
             .with_bdeps
             .unwrap_or(!binpkgs_on && request.with_bdeps_auto != Some(false));
-        let cross_root = broot_vdb.is_some();
+        let cross_root = universe.is_cross_root();
         let rebuild_if_new_slot = request.rebuild_if_new_slot.unwrap_or(true);
         let track_new_slots = rebuild_if_new_slot && request.update && request.deep;
         let (subslot_bindings, vdb_bindings_by_idx) = if request.ignore_built_slot_operator_deps {
             Default::default()
         } else {
-            collect_subslot_bindings(
-                data,
-                &updates,
-                &evaluator,
-                &provided_cpvs,
-                vdb_effective_by_cpn.as_ref(),
-                include_vdb_bdeps,
-                cross_root,
-                track_new_slots,
-            )
+            collect_subslot_bindings(universe, include_vdb_bdeps, cross_root, track_new_slots)
         };
-        let user_patches = (binpkgs_on && request.binpkg_respect_user_patches != Some(false))
-            .then(|| UserPatchCache::from_config(&data.config));
         let world = WorldMatcher::from_config(
-            &data.config,
-            &updates,
-            &data.vdb,
+            universe.config,
+            &universe.updates,
+            universe.vdb,
             request.oneshot,
             set_cache,
         );
-        let vdb_reverse_blockers = collect_vdb_reverse_blockers(
-            data,
-            &updates,
-            &evaluator,
-            request.dynamic_deps,
-            cross_root,
-        );
-        let libc_cpns = collect_installed_libc_cpns(&data.vdb, &updates);
-        let broot = broot_vdb
-            .as_ref()
-            .map(|v| BrootResolver::new(broot_eroot(&data.config), Arc::clone(v), &updates));
+        let vdb_reverse_blockers =
+            collect_vdb_reverse_blockers(universe, request.dynamic_deps, cross_root);
+        let libc_cpns = collect_installed_libc_cpns(universe.vdb, &universe.updates);
         let mut arena = InternArena::default();
-        arena.host_arch = host_arch;
+        arena.host_arch = universe.host_arch.clone();
 
         Self {
-            data,
+            universe,
             request,
             filters,
-            evaluator,
-            repo_priorities,
-            binrepo_priorities,
-            provided_cpvs,
             reinstall_target_slots: HashSet::new(),
             root_target_slots: HashSet::new(),
             root_unslotted_atoms: Vec::new(),
@@ -389,12 +319,6 @@ impl<'a> PortageProvider<'a> {
             world,
             vdb_reverse_blockers,
             libc_cpns,
-            updates,
-            broot_vdb,
-            broot,
-            vdb_effective_by_cpn,
-            binpkg_effective_by_cpn,
-            accept_chosts,
             complete_graph_vdb_idxs: HashSet::new(),
             complete_graph_guard_exprs: HashMap::new(),
             banned_unequiv_binpkg_idxs: HashSet::new(),
@@ -412,11 +336,10 @@ impl<'a> PortageProvider<'a> {
                 solvable_typed_deps: HashMap::new(),
                 warnings: Vec::new(),
                 missed_uncached_cpns: BTreeSet::new(),
+                missed_unvalidated_md5_cpns: BTreeSet::new(),
                 required_graph_slots: None,
                 vdb_kept_dependents_cache: HashMap::new(),
-                dynamic_vdb_deps_cache: HashMap::new(),
                 new_slot_pinned_cache: HashMap::new(),
-                user_patches,
                 deep_limit_depths: None,
             }),
         }
@@ -424,16 +347,12 @@ impl<'a> PortageProvider<'a> {
 
     /// Returns VDB indices matching effective (post-`profiles/updates`) `cpn`.
     pub(crate) fn vdb_indices_for_cpn(&self, cpn: &Cpn) -> &[usize] {
-        vdb_indices_for_effective_cpn(&self.data.vdb, self.vdb_effective_by_cpn.as_ref(), cpn)
+        self.universe.vdb_indices_for_cpn(cpn)
     }
 
     /// Returns binpkg indices matching effective (post-`profiles/updates`) `cpn`.
     pub(crate) fn binpkg_indices_for_cpn(&self, cpn: &Cpn) -> &[usize] {
-        binpkg_indices_for_effective_cpn(
-            &self.data.binpkgs,
-            self.binpkg_effective_by_cpn.as_ref(),
-            cpn,
-        )
+        self.universe.binpkg_indices_for_cpn(cpn)
     }
 
     /// Returns whether installed VDB build-time (`DEPEND`/`BDEPEND`) deps are
@@ -446,23 +365,23 @@ impl<'a> PortageProvider<'a> {
 
     /// Returns `true` when cross-root (`ROOT != /`) build-host `BROOT` separation is active.
     pub(crate) fn is_cross_root(&self) -> bool {
-        self.broot.is_some()
+        self.universe.is_cross_root()
     }
 
     /// Returns `true` when build-time `DEPEND` for an `eapi` package targets
     /// host `BROOT` (`ESYSROOT == BROOT` or EAPI 0–6 under cross-root).
     pub(crate) fn depend_targets_broot(&self, eapi: &str) -> bool {
-        self.broot.is_some() && broot::depend_targets_broot(&self.data.config, eapi)
+        self.universe.is_cross_root() && broot::depend_targets_broot(self.universe.config, eapi)
     }
 
     /// Accesses the active host `BROOT` resolver when cross-root mode is enabled.
-    pub(crate) fn broot(&self) -> Option<&BrootResolver> {
-        self.broot.as_ref()
+    pub(crate) fn broot(&self) -> Option<&BrootResolver<'a>> {
+        self.universe.broot()
     }
 
     /// Accesses the precomputed per-repository scoped `profiles/updates` index.
     pub(crate) fn updates(&self) -> &ScopedUpdates {
-        &self.updates
+        &self.universe.updates
     }
 
     fn rebuild_with_passes(
@@ -472,13 +391,7 @@ impl<'a> PortageProvider<'a> {
         banned_unequiv_binpkg_idxs: HashSet<usize>,
         set_cache: &mut SetExpansionCache<'_>,
     ) -> Self {
-        let mut next = Self::new(
-            self.data,
-            self.request,
-            self.filters.clone(),
-            self.broot_vdb.clone(),
-            set_cache,
-        );
+        let mut next = Self::new(self.universe, self.request, self.filters.clone(), set_cache);
         next.complete_graph_vdb_idxs = complete_graph_vdb_idxs;
         next.complete_graph_guard_exprs = complete_graph_guard_exprs;
         next.banned_unequiv_binpkg_idxs = banned_unequiv_binpkg_idxs;
@@ -488,13 +401,7 @@ impl<'a> PortageProvider<'a> {
 
     /// Returns the single canonical VDB index for effective `(cpn, slot)`.
     pub(crate) fn canonical_vdb_idx_for_slot(&self, cpn: &Cpn, slot: &str) -> Option<usize> {
-        canonical_vdb_idx(
-            &self.data.vdb,
-            &self.updates,
-            self.vdb_effective_by_cpn.as_ref(),
-            cpn,
-            slot,
-        )
+        self.universe.canonical_vdb_idx(cpn, slot)
     }
 
     /// Returns `true` when Portage's `selective` mode is active (`--selective=y`,
@@ -520,7 +427,7 @@ impl<'a> PortageProvider<'a> {
     /// unkeyworded, USE-conflicting, or `--exclude`d atoms still enter SAT.
     fn has_any_matching_root_candidate(&self, atom: &GroundedAtom) -> bool {
         self.record_missed_uncached(&atom.cpn);
-        if self.data.repos.has_uncached(&atom.cpn) {
+        if self.universe.repos.has_uncached(&atom.cpn) {
             return true;
         }
         if self
@@ -531,7 +438,7 @@ impl<'a> PortageProvider<'a> {
             return true;
         }
         if !self.request.usepkgonly
-            && self.data.repos.get(&atom.cpn).any(|p| {
+            && self.universe.repos.get(&atom.cpn).any(|p| {
                 atom.matches_cpv(&p.cpv)
                     && atom.matches_slot(&p.slot)
                     && atom.matches_repo(Some(p.repo.as_str()))
@@ -541,7 +448,7 @@ impl<'a> PortageProvider<'a> {
         }
         if self.binpkgs_enabled()
             && self.binpkg_indices_for_cpn(&atom.cpn).iter().any(|&bi| {
-                let p = &self.data.binpkgs.packages[bi];
+                let p = &self.universe.binpkgs.packages[bi];
                 (!p.is_remote || self.remote_binpkgs_enabled())
                     && self.cached_binpkg_meta(bi).matches_atom_ignoring_use(atom)
             })
@@ -569,9 +476,10 @@ impl<'a> PortageProvider<'a> {
             if let Some(set_name) = trimmed.strip_prefix('@') {
                 let mut visited = HashSet::new();
                 let mut expanded = ExpandedSet::default();
-                expand_set(
-                    &self.data.config,
-                    &self.data.vdb,
+                expand_set_with_updates(
+                    self.universe.config,
+                    &self.universe.updates,
+                    self.universe.vdb,
                     set_name,
                     &mut visited,
                     set_cache,
@@ -682,9 +590,7 @@ impl<'a> PortageProvider<'a> {
             {
                 let mut st = self.state.borrow_mut();
                 for vdb_idx in sorted_vdb {
-                    let (eff_cpv, eff_slot) = self
-                        .updates
-                        .effective_vdb_cpv_slot(&self.data.vdb.packages[vdb_idx]);
+                    let (eff_cpv, eff_slot) = self.universe.effective_vdb_cpv_slot(vdb_idx);
                     let name = st.arena.intern_pkg_slot(eff_cpv.cpn(), eff_slot.slot);
                     let vs = st.arena.intern_vs(VersionSetKey::AnyInSlot { name });
                     guard_reqs.push(ConditionalRequirement::from(Requirement::Single(vs)));
@@ -759,30 +665,30 @@ impl<'a> PortageProvider<'a> {
 
     /// Returns the host `ARCH` derived from `ARCH` or `ACCEPT_KEYWORDS`.
     pub(crate) fn host_arch(&self) -> Option<&str> {
-        host_arch_from_config(&self.data.config)
+        host_arch_from_config(self.universe.config)
     }
 
     /// Returns all known `Cpn`s across VDB, repos, binpkgs, and uncached overlays.
     pub(crate) fn all_known_cpns(&self) -> Vec<Cpn> {
         let mut set: BTreeSet<Cpn> = self.state.borrow().known_slots.keys().cloned().collect();
-        set.extend(self.data.repos.uncached_by_cpn.keys().cloned());
+        set.extend(self.universe.repos.uncached_by_cpn.keys().cloned());
         set.into_iter().collect()
     }
 
     /// Returns `true` if `cpn` has any known candidate in VDB, repos, binpkgs,
     /// or uncached overlays.
     pub(crate) fn has_any_candidate_for_cpn(&self, cpn: &Cpn) -> bool {
-        self.state.borrow().known_slots.contains_key(cpn) || self.data.repos.has_uncached(cpn)
+        self.state.borrow().known_slots.contains_key(cpn) || self.universe.repos.has_uncached(cpn)
     }
 
-    /// Accesses the loaded `SolverData`.
-    pub(crate) fn data(&self) -> &'a SolverData {
-        self.data
+    /// Accesses the shared [`PortageUniverse`].
+    pub(crate) fn universe(&self) -> &'a PortageUniverse<'a> {
+        self.universe
     }
 
     /// Accesses the pre-indexed `UseEvaluator`.
     pub(crate) fn evaluator(&self) -> &UseEvaluator {
-        &self.evaluator
+        &self.universe.evaluator
     }
 
     /// Accesses the pre-indexed `@system`/`@profile`/`@world` matcher.
@@ -794,8 +700,8 @@ impl<'a> PortageProvider<'a> {
     /// `@<world_set> (@world)`, or `@selected (@world)`) if installed VDB
     /// package `vdb_idx` belongs to a protected set.
     pub(crate) fn vdb_protected_set_label(&self, vdb_idx: usize) -> Option<String> {
-        let vdb = &self.data.vdb.packages[vdb_idx];
-        let (eff_cpv, eff_slot) = self.updates.effective_vdb_cpv_slot(vdb);
+        let vdb = &self.universe.vdb.packages[vdb_idx];
+        let (eff_cpv, eff_slot) = self.universe.effective_vdb_cpv_slot(vdb_idx);
         self.world.protected_set_label(
             &eff_cpv,
             &eff_slot,
@@ -804,29 +710,9 @@ impl<'a> PortageProvider<'a> {
     }
 
     /// Lazily substitutes (and memoizes per `vdb_idx`) live repository cache
-    /// dependencies onto `vdb_idx` when `--dynamic-deps=y` is enabled,
-    /// preserving built `:=` sub-slot atoms.
+    /// dependencies onto `vdb_idx` when `--dynamic-deps=y` is enabled (`PROJ-02`).
     pub(crate) fn dynamic_vdb_deps(&self, vdb_idx: usize) -> Option<Rc<SubstitutedDeps>> {
-        if !self.request.dynamic_deps {
-            return None;
-        }
-        if let Some(cached) = self.state.borrow().dynamic_vdb_deps_cache.get(&vdb_idx) {
-            return cached.clone();
-        }
-        let vdb = &self.data.vdb.packages[vdb_idx];
-        let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
-        let (eff_cpv, _) = self.updates.effective_vdb_cpv_slot(vdb);
-        let computed = self
-            .data
-            .repos
-            .find(&eff_cpv, vdb_repo)
-            .and_then(|live| substitute_live_pkg_deps(vdb, live, self.updates.for_repo(vdb_repo)))
-            .map(Rc::new);
-        self.state
-            .borrow_mut()
-            .dynamic_vdb_deps_cache
-            .insert(vdb_idx, computed.clone());
-        computed
+        self.universe.dynamic_vdb_deps(vdb_idx)
     }
 
     pub(crate) fn binpkgs_enabled(&self) -> bool {
@@ -835,7 +721,7 @@ impl<'a> PortageProvider<'a> {
 
     pub(crate) fn remote_binpkgs_enabled(&self) -> bool {
         self.request
-            .remote_binpkgs_enabled(self.data.config.features.contains("getbinpkg"))
+            .remote_binpkgs_enabled(self.universe.config.features.contains("getbinpkg"))
     }
 
     pub(super) fn binpkg_respect_use(&self) -> bool {
@@ -901,59 +787,94 @@ pub(crate) fn host_arch_from_config(config: &PortageConfig) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
+
+    use mortis_store::snapshot::{ResolveSnapshot, collect_user_patch_digests};
+
     use crate::sets::SetExpansionCache;
+    use crate::universe::{PortageUniverse, UniverseOptions};
 
     #[test]
-    fn h7_user_patch_cache_gating_and_digest() {
+    fn h7_user_patch_digests_pure_phase1_lookup() {
         let dir =
             std::env::temp_dir().join(format!("mortis-h7-provider-test-{}", std::process::id()));
         let patch_dir = dir.join("etc/portage/patches/app-misc/foo");
         std::fs::create_dir_all(&patch_dir).unwrap();
         std::fs::write(patch_dir.join("01-fix.patch"), b"--- a\n+++ b\n").unwrap();
 
-        let data = SolverData {
-            config: PortageConfig {
-                config_root: dir.clone(),
-                ..Default::default()
-            },
-            repos: RepoIndex::from_packages(Vec::new()),
-            vdb: VdbIndex::from_packages(Vec::new()),
-            binpkgs: BinpkgIndex::from_packages(Vec::new()),
-        };
         let cpv: Cpv = "app-misc/foo-1.0".parse().unwrap();
-        let filters = ResolveFilters::default();
-
-        // Binpkgs off -> None (zero syscalls).
-        let req_off = ResolveRequest::default();
-        let mut sc = SetExpansionCache::new(&mortis_store::config::PortageSetExpander);
-        let p_off = PortageProvider::new(&data, &req_off, filters.clone(), None, &mut sc);
-        assert!(p_off.state.borrow().user_patches.is_none());
-
-        // Binpkgs on + explicit `--binpkg-respect-user-patches=n` -> None (zero syscalls).
-        let req_no = ResolveRequest {
-            usepkg: true,
-            binpkg_respect_user_patches: Some(false),
+        let pkg = mortis_store::packages::BinpkgEntry {
+            cpn: cpv.cpn(),
+            cpv: cpv.clone(),
+            slot: "0".parse().unwrap(),
+            build_id: None,
+            build_time: 100,
+            mtime: None,
+            size: Some(1024),
+            digests: mortis_plan::Digests::default(),
+            path: std::path::PathBuf::from("app-misc/foo-1.0.gpkg.tar"),
+            base_uri: None,
+            cross_origin_uri: false,
+            binhost: None,
+            is_remote: false,
+            verify_signature: None,
+            chost: None,
+            repo: "gentoo".into(),
+            eapi: "8".into(),
+            keywords: Vec::new(),
+            iuse: Vec::new(),
+            iuse_effective: None,
+            use_enabled: BTreeSet::new(),
+            rdepend: String::new(),
+            idepend: String::new(),
+            pdepend: String::new(),
+            depend: String::new(),
+            bdepend: String::new(),
+            license: String::new(),
+            restrict: String::new(),
+            properties: String::new(),
+            defined_phases: Vec::new(),
+        };
+        let cfg = PortageConfig {
+            config_root: dir.clone(),
             ..Default::default()
         };
-        let p_no = PortageProvider::new(&data, &req_no, filters.clone(), None, &mut sc);
-        assert!(p_no.state.borrow().user_patches.is_none());
+        let binpkgs = BinpkgIndex::from_packages(vec![pkg]);
+        let digests = collect_user_patch_digests(&cfg, &binpkgs);
+        assert!(
+            digests
+                .get(&(cpv.clone(), "0".to_owned()))
+                .is_some_and(|d| !d.is_empty())
+        );
 
-        // Binpkgs on + default (`None`) -> populated once and returns patch digest.
+        let mut snap = ResolveSnapshot::new(
+            cfg,
+            RepoIndex::from_packages(Vec::new()),
+            VdbIndex::from_packages(Vec::new()),
+            None,
+            binpkgs,
+        );
+        snap.user_patch_digests = digests;
+        // Remove the on-disk patch directory to prove Phase 1 reads strictly from snapshot.
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let universe = PortageUniverse::from_snapshot(&snap, UniverseOptions::default());
+        let filters = ResolveFilters::default();
         let req_on = ResolveRequest {
             usepkg: true,
             ..Default::default()
         };
-        let p_on = PortageProvider::new(&data, &req_on, filters, None, &mut sc);
-        let digest = p_on
-            .state
-            .borrow_mut()
-            .user_patches
-            .as_mut()
-            .expect("user_patches populated when binpkgs enabled")
-            .digest(&cpv, "0")
-            .to_owned();
-        assert!(!digest.is_empty());
-
-        let _ = std::fs::remove_dir_all(&dir);
+        let empty_sets = BTreeMap::new();
+        let mut sc = SetExpansionCache::from_snapshot(&empty_sets, None);
+        let p_on = PortageProvider::new(&universe, &req_on, filters, &mut sc);
+        assert!(
+            p_on.check_binpkg_user_patches(0, &cpv, "0", true).is_some(),
+            "binpkg without matching USER_PATCHES must be excluded purely from snapshot digests"
+        );
+        assert!(
+            p_on.check_binpkg_user_patches(0, &cpv, "0", false)
+                .is_none(),
+            "--binpkg-respect-user-patches=n disables exclusion"
+        );
     }
 }

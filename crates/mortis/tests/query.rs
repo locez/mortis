@@ -573,8 +573,9 @@ fn snapshot_matches_no_repo_cache_for_search_and_show() {
 
     let root = tmp.0.to_str().unwrap();
 
-    // Warm the repository snapshots for both `md5-cache` repositories.
-    let warm = run_with_cache(
+    // 0. Read-only queries (`search` and `show`) MUST NOT create `repo-index-*.bin` on read.
+    let cache_dir = tmp.0.join("var/cache/mortis");
+    let cold_search = run_with_cache(
         &[
             "search",
             "--json",
@@ -586,10 +587,43 @@ fn snapshot_matches_no_repo_cache_for_search_and_show() {
         ],
         false,
     );
-    assert_eq!(warm.status.code(), Some(0));
+    assert_eq!(cold_search.status.code(), Some(0));
+    let cold_show = run_with_cache(
+        &[
+            "show",
+            "--json",
+            "--config-root",
+            root,
+            "--root",
+            root,
+            "sys-apps/ripgrep",
+        ],
+        false,
+    );
+    assert_eq!(cold_show.status.code(), Some(0));
+    let existing_bins: Vec<PathBuf> = fs::read_dir(&cache_dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("bin"))
+        .collect();
+    assert!(
+        existing_bins.is_empty(),
+        "read-only search/show must not write repo snapshots: {existing_bins:?}"
+    );
+
+    // Explicitly warm the repository snapshots in Phase 0 for both `md5-cache` repositories.
+    let cfg = mortis_store::config::PortageConfig::load(&mortis_store::config::LoadOptions {
+        config_root: tmp.0.clone(),
+        root: tmp.0.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let warmed = mortis_store::cache::warm_repo_cache(&cfg).unwrap();
 
     if !mortis_store::sys::safe_fs::is_effective_root() {
-        let cache_dir = tmp.0.join("var/cache/mortis");
+        assert_eq!(warmed, 2, "expected 2 warmed repo snapshots");
         let mut snaps: Vec<PathBuf> = fs::read_dir(&cache_dir)
             .expect("snapshot cache dir should exist")
             .flatten()

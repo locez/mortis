@@ -615,11 +615,11 @@ fn analyze_and_format_edge(
 
     let (ast, allow_breakers) = match (edge.kind, nodes[u].source.as_ref()) {
         (kind, Some(SolvableEntry::Ebuild { repo_idx, .. })) => (
-            parse_repo_strict_ast(&provider.data().repos.packages[*repo_idx], kind),
+            parse_repo_strict_ast(&provider.universe().repos.packages[*repo_idx], kind),
             true,
         ),
         (EdgeKind::Idepend, Some(SolvableEntry::Binpkg { binpkg_idx, .. })) => (
-            parse_dep_expr(&provider.data().binpkgs.packages[*binpkg_idx].idepend).ok(),
+            parse_dep_expr(&provider.universe().binpkgs.packages[*binpkg_idx].idepend).ok(),
             false,
         ),
         _ => return uncond(),
@@ -737,7 +737,7 @@ fn evaluate_use_breaker(
     let Some(SolvableEntry::Ebuild { repo_idx, .. }) = view.nodes[u].source else {
         return None;
     };
-    let pkg = &provider.data().repos.packages[repo_idx];
+    let pkg = &provider.universe().repos.packages[repo_idx];
     let eff = &provider.cached_repo_meta(repo_idx).eff_use;
     if !eff.iuse.contains(flag)
         || (!flip_to_enabled && (eff.forced.contains(flag) || provider.host_arch() == Some(flag)))
@@ -853,7 +853,7 @@ fn find_available_binpkgs(provider: &PortageProvider<'_>, view: &SccView<'_>) ->
             continue;
         }
         let has_matching = idxs.iter().copied().any(|bi| {
-            let bp = &provider.data().binpkgs.packages[bi];
+            let bp = &provider.universe().binpkgs.packages[bi];
             let would_activate = (!bp.is_remote && !provider.binpkgs_enabled())
                 || (bp.is_remote && !provider.remote_binpkgs_enabled());
             let meta = provider.cached_binpkg_meta(bi);

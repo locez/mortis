@@ -1,4 +1,4 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
@@ -6,17 +6,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_plan::DepcleanRequest;
 use mortis_pms::{Cpn, Cpv, parse_iuse, parse_keywords};
-use mortis_store::cache::{PortageHydrator, RepoPkg};
-use mortis_store::config::{PortageConfig, PortageSetExpander, PreservedLib, RepoConfig};
-use mortis_store::use_eval::UseEvaluator;
+use mortis_store::cache::{RepoIndex, RepoPkg};
+use mortis_store::config::{PortageConfig, PreservedLib, RepoConfig};
+use mortis_store::snapshot::collect_elf_linkage;
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
-use crate::depclean::{DepcleanCtx, compute_depclean};
-use crate::depclean_dynamic::{
-    apply_dynamic_deps, evaluate_vdb_visibilities, substitute_live_pkg_deps,
-};
+use crate::Engine;
+use crate::depclean::DepcleanCtx;
 use crate::depclean_libs::preserved_rebuild_consumers;
 use crate::model::GroundedAtom;
+use crate::universe::{PortageUniverse, substitute_live_pkg_deps};
 use crate::updates::{ScopedUpdates, canonical_vdb_idx};
 
 struct TempDir(PathBuf);
@@ -197,7 +196,7 @@ fn m21_chost_and_accept_chosts_govern_depclean_tier2_visibility() {
 
     // With CHOST=x86_64-pc-linux-gnu, foo-2.0 (aarch64) is masked by CHOST (tier 1),
     // so depclean keeps foo-1.0 (tier 2) and removes foo-2.0.
-    let plan = compute_depclean(&cfg, &vdb, &req, &PortageSetExpander, &PortageHydrator).unwrap();
+    let plan = Engine::depclean_loaded(&cfg, &vdb, &req).unwrap();
     let removed: Vec<&str> = plan.remove.iter().map(|e| e.cpv.as_str()).collect();
     assert_eq!(removed, ["dev-libs/foo-2.0"]);
 
@@ -207,7 +206,7 @@ fn m21_chost_and_accept_chosts_govern_depclean_tier2_visibility() {
         "ACCEPT_CHOSTS".into(),
         "x86_64-pc-linux-gnu aarch64-.*-linux-gnu".into(),
     );
-    let plan2 = compute_depclean(&cfg, &vdb, &req, &PortageSetExpander, &PortageHydrator).unwrap();
+    let plan2 = Engine::depclean_loaded(&cfg, &vdb, &req).unwrap();
     let removed2: Vec<&str> = plan2.remove.iter().map(|e| e.cpv.as_str()).collect();
     assert_eq!(removed2, ["dev-libs/foo-1.0"]);
 }
@@ -230,25 +229,14 @@ fn m5_eapis_banned_is_qa_only_and_does_not_hide_equiv_ebuild() {
 
     let mut live = mk_repo("dev-libs/foo-2.0", "2");
     live.eapi = "7".into();
-    let mut primary_live = HashMap::new();
-    primary_live.insert(0usize, live);
+    let repos = RepoIndex::from_packages(vec![live]);
 
-    let evaluator = UseEvaluator::new(&cfg);
-    let updates = ScopedUpdates::from_config(&cfg);
-    let enabled = vec![BTreeSet::from(["amd64".to_owned()])];
-    let vis = evaluate_vdb_visibilities(
-        &cfg,
-        &vdb,
-        &updates,
-        &evaluator,
-        &enabled,
-        Some(&primary_live),
-        &PortageHydrator,
-    );
+    let universe = PortageUniverse::from_config_repos_vdb(&cfg, &repos, &vdb, None, true);
+    let vis = universe.eval_vdb_visibility(0);
     assert!(
-        vis[0].equiv_ebuild_visible,
+        vis.equiv_ebuild_visible,
         "layout.conf eapis-banned must be QA-only and not mask equiv ebuild: {:?}",
-        vis[0]
+        vis
     );
 }
 
@@ -297,23 +285,22 @@ fn m6_dynamic_deps_overlays_live_eapi_and_keywords_in_depclean() {
     assert!(substitute_live_pkg_deps(&foo2, &bad_live, updates.for_repo(Some("gentoo"))).is_none());
 
     let vdb = VdbIndex::from_packages(vec![app, foo1, foo2]);
-    let (eff_vdb, _) = apply_dynamic_deps(&cfg, &vdb, &PortageHydrator);
-    assert_eq!(eff_vdb.packages[2].eapi, "8");
+    let live_repos = RepoIndex::from_packages(vec![mk_repo("dev-libs/foo-2.0", "2")]);
+    let uni_dyn = PortageUniverse::from_config_repos_vdb(&cfg, &live_repos, &vdb, None, true);
+    assert_eq!(uni_dyn.vdb_effective_eapi(2), "8");
     assert_eq!(
-        eff_vdb.packages[2].keywords,
+        uni_dyn.dynamic_vdb_deps(2).unwrap().keywords,
         parse_keywords("amd64").unwrap()
     );
 
     // With --dynamic-deps=y, foo-2.0 inherits live KEYWORDS=amd64 (tier 3) and beats foo-1.0.
-    let plan_dyn = compute_depclean(
+    let plan_dyn = Engine::depclean_loaded(
         &cfg,
         &vdb,
         &DepcleanRequest {
             dynamic_deps: true,
             ..Default::default()
         },
-        &PortageSetExpander,
-        &PortageHydrator,
     )
     .unwrap();
     assert_eq!(
@@ -327,15 +314,13 @@ fn m6_dynamic_deps_overlays_live_eapi_and_keywords_in_depclean() {
 
     // With --dynamic-deps=n, stale VDB KEYWORDS=~amd64 keeps foo-2.0 at tier 1,
     // so stable foo-1.0 stays kept and foo-2.0 is removed.
-    let plan_static = compute_depclean(
+    let plan_static = Engine::depclean_loaded(
         &cfg,
         &vdb,
         &DepcleanRequest {
             dynamic_deps: false,
             ..Default::default()
         },
-        &PortageSetExpander,
-        &PortageHydrator,
     )
     .unwrap();
     assert_eq!(
@@ -375,7 +360,9 @@ fn m1_depclean_ignores_stale_vdb_iuse_effective_and_handles_eapi_lt5_vs_ge5() {
     ]);
 
     let vdb = VdbIndex::from_packages(vec![dep, old]);
-    let ctx = DepcleanCtx::new(&cfg, &vdb, true, None, &PortageHydrator);
+    let empty_repos = RepoIndex::default();
+    let universe = PortageUniverse::from_config_repos_vdb(&cfg, &empty_repos, &vdb, None, true);
+    let ctx = DepcleanCtx::new(&universe, true);
 
     let empty = BTreeSet::new();
     let atom_new =
@@ -470,15 +457,13 @@ fn m2_depclean_lib_check_uses_vdb_provides_requires_without_individual_files() {
     let libfoo = mk_vdb("dev-libs/libfoo-1.0", "0");
     let vdb = VdbIndex::from_packages(vec![app, libfoo]);
 
-    let plan = compute_depclean(
+    let plan = Engine::depclean_loaded(
         &cfg,
         &vdb,
         &DepcleanRequest {
             dynamic_deps: false,
             ..Default::default()
         },
-        &PortageSetExpander,
-        &PortageHydrator,
     )
     .unwrap();
     assert!(
@@ -554,7 +539,8 @@ fn bug406837_preserved_rebuild_ignores_redirected_symlink_and_honors_intra_entry
         mk_vdb("app-misc/real-app-1.0", "0"),
     ]);
 
-    let consumers = preserved_rebuild_consumers(&cfg, &vdb);
+    let elf = collect_elf_linkage(&cfg, &vdb);
+    let consumers = preserved_rebuild_consumers(Some(&elf));
     assert_eq!(
         consumers,
         vec![1],

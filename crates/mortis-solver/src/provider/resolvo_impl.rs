@@ -13,6 +13,11 @@ use crate::intern::{BranchItem, NameKey, OwnedDisplay, SolvableEntry, VersionSet
 use crate::model::{
     DepClass, ExclusionTag, GroundedAtom, GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi,
 };
+use crate::policy::disposition::BeatsVdbQuery;
+use crate::policy::rank::{SlotCandidateRankKey, classify_candidate_bucket};
+use crate::policy::routing::{
+    DepRouteCtx, DepRouting, SolvableKind, parse_eapi_num, route_dep_class,
+};
 use crate::updates::rewrite_dep_expr;
 
 impl Interner for PortageProvider<'_> {
@@ -23,16 +28,16 @@ impl Interner for PortageProvider<'_> {
         let st = self.state.borrow();
         let text = match &st.arena.solvables[solvable.to_index()] {
             SolvableEntry::Vdb { vdb_idx, .. } => {
-                let p = &self.data.vdb.packages[*vdb_idx];
+                let p = &self.universe.vdb.packages[*vdb_idx];
                 format!("{}:{} [installed]", p.cpv, p.slot)
             }
             SolvableEntry::Binpkg { binpkg_idx, .. } => {
-                let p = &self.data.binpkgs.packages[*binpkg_idx];
+                let p = &self.universe.binpkgs.packages[*binpkg_idx];
                 let bid = p.build_id.map(|b| format!("-{b}")).unwrap_or_default();
                 format!("{}{bid}:{} [binpkg]", p.cpv, p.slot)
             }
             SolvableEntry::Ebuild { repo_idx, .. } => {
-                let p = &self.data.repos.packages[*repo_idx];
+                let p = &self.universe.repos.packages[*repo_idx];
                 format!("{}:{}::{}", p.cpv, p.slot, p.repo)
             }
             SolvableEntry::AnyOfBranch { label, .. } => label.clone(),
@@ -129,35 +134,7 @@ impl DependencyProvider for PortageProvider<'_> {
                 if let Some(cached) = self.state.borrow().slot_candidates.get(&name).cloned() {
                     return Some(cached);
                 }
-                let mut built = self.build_pkg_slot_candidates(name, &cpn, &slot);
-                // Finite `--deep=<N>` (Portage `depgraph.py:3822, 7387-7402`):
-                // packages beyond depth N are still satisfied if pulled by a
-                // merging parent, but must not receive deep upgrade/rebuild
-                // preferences over an already-installed VDB candidate.
-                if self.request.deep_limit.is_some()
-                    && !self.request.empty_tree
-                    && !self.slot_within_deep_limit(&cpn, &slot)
-                {
-                    let mut st = self.state.borrow_mut();
-                    if let Some(vdb_sid) = built
-                        .candidates
-                        .iter()
-                        .copied()
-                        .find(|s| st.meta.get(s).is_some_and(|m| m.is_vdb))
-                        && let Some(m) = st.meta.get(&vdb_sid)
-                        && m.excluded.is_none()
-                        && !m.speculative_subslot_rebuild
-                    {
-                        let mut adjusted = (**m).clone();
-                        adjusted.upgrade_ver_preferred = false;
-                        adjusted.same_ver_rebuild_preferred = false;
-                        adjusted.repo_change_preferred = None;
-                        adjusted.masked_downgrade_preferred = false;
-                        adjusted.rebuilt_binpkg_preferred = false;
-                        st.meta.insert(vdb_sid, std::rc::Rc::new(adjusted));
-                        built.favored = Some(vdb_sid);
-                    }
-                }
+                let built = self.build_pkg_slot_candidates(name, &cpn, &slot);
                 self.state
                     .borrow_mut()
                     .slot_candidates
@@ -229,64 +206,42 @@ impl DependencyProvider for PortageProvider<'_> {
                         })
                     })
                 });
-                let highest_visible_ebuild_ver = if !self.request.usepkgonly
-                    && vdb_meta_opt.is_some_and(|vm| vm.rebuilt_binpkg_preferred)
-                {
-                    solvables
-                        .iter()
-                        .copied()
-                        .filter_map(|s| st.meta.get(&s))
-                        .filter(|m| !m.is_vdb && !m.is_binpkg && m.excluded.is_none())
-                        .map(|m| &m.cpv.version)
-                        .max()
-                } else {
-                    None
-                };
+                let highest_visible_ebuild_ver =
+                    self.highest_visible_ebuild_for_rebuilt(&st, solvables, vdb_meta_opt);
 
                 solvables.sort_by(|a, b| {
                     let (Some(ma), Some(mb)) = (st.meta.get(a), st.meta.get(b)) else {
                         return std::cmp::Ordering::Equal;
                     };
-                    let bucket = |sid: SolvableId, m: &CandidateMeta| -> u8 {
-                        if m.excluded.is_some() {
-                            return 3;
-                        }
-                        if has_verified_non_vdb && m.binpkg_no_equiv_ebuild {
-                            return 2;
-                        }
-                        let Some(vm) = vdb_meta_opt else {
-                            return 0;
-                        };
-                        let any_pref = vm.repo_change_preferred.is_some()
-                            || vm.same_ver_rebuild_preferred
-                            || vm.speculative_subslot_rebuild
-                            || vm.upgrade_ver_preferred
-                            || vm.rebuilt_binpkg_preferred
-                            || vm.masked_downgrade_preferred;
-                        if !any_pref {
-                            // No upgrade/rebuild requested: keep VDB first.
-                            return if m.is_vdb { 0 } else { 1 };
-                        }
-                        if m.is_vdb {
-                            return 1;
-                        }
-                        // If the preferred switch fails SAT, no other origin
-                        // or older version inherits its priority over the VDB.
-                        let beats_vdb = vm.masked_downgrade_preferred
-                            || vm.repo_change_preferred == Some(sid)
-                            || ((vm.same_ver_rebuild_preferred || vm.speculative_subslot_rebuild)
-                                && m.cpv.version >= vm.cpv.version)
-                            || (vm.upgrade_ver_preferred && m.cpv.version > vm.cpv.version)
-                            || (vm.rebuilt_binpkg_preferred
-                                && m.is_binpkg
-                                && self.binpkg_matches_rebuilt_time(m.build_time, vm.build_time)
-                                && highest_visible_ebuild_ver
-                                    .is_none_or(|ev| m.cpv.version >= *ev));
-                        if beats_vdb { 0 } else { 2 }
+                    let bucket_for = |sid: SolvableId, m: &CandidateMeta| {
+                        let beats_query = vdb_meta_opt.map(|vm| BeatsVdbQuery {
+                            cand_sid: Some(sid),
+                            cand_version: &m.cpv.version,
+                            cand_is_binpkg: m.is_binpkg,
+                            cand_build_time: m.build_time,
+                            vdb_version: &vm.cpv.version,
+                            vdb_build_time: vm.build_time,
+                            highest_visible_ebuild: highest_visible_ebuild_ver,
+                            rebuilt_binaries_timestamp: self.request.rebuilt_binaries_timestamp,
+                        });
+                        classify_candidate_bucket(
+                            m.excluded.is_some(),
+                            m.is_vdb,
+                            m.binpkg_no_equiv_ebuild,
+                            has_verified_non_vdb,
+                            vdb_meta_opt.map(|vm| &vm.vdb_disposition),
+                            beats_query.as_ref(),
+                        )
                     };
-                    bucket(*a, ma)
-                        .cmp(&bucket(*b, mb))
-                        .then_with(|| self.cmp_replacement(ma, mb))
+                    let ka = SlotCandidateRankKey {
+                        bucket: bucket_for(*a, ma),
+                        replacement: self.candidate_rank_key(ma),
+                    };
+                    let kb = SlotCandidateRankKey {
+                        bucket: bucket_for(*b, mb),
+                        replacement: self.candidate_rank_key(mb),
+                    };
+                    ka.cmp(&kb)
                 });
             }
         }
@@ -335,7 +290,7 @@ impl DependencyProvider for PortageProvider<'_> {
                 }
             }
             SolvableEntry::Vdb { vdb_idx, .. } => {
-                let vdb = &self.data.vdb.packages[vdb_idx];
+                let vdb = &self.universe.vdb.packages[vdb_idx];
                 let meta = self.state.borrow().meta.get(&solvable).cloned();
                 let enabled = meta
                     .as_ref()
@@ -361,9 +316,9 @@ impl DependencyProvider for PortageProvider<'_> {
                 };
 
                 let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
-                let vdb_updates = self.updates.for_repo(vdb_repo);
+                let vdb_updates = self.universe.updates.for_repo(vdb_repo);
                 let cross_root = self.is_cross_root();
-                let dep_is_broot = self.depend_targets_broot(&vdb.eapi);
+                let eapi_num = parse_eapi_num(&self.universe.vdb_effective_eapi(vdb_idx));
                 let mut typed = Vec::new();
                 if self.request.empty_tree
                     && let Some(guard_exprs) = self.complete_graph_guard_exprs.get(&vdb_idx)
@@ -381,47 +336,24 @@ impl DependencyProvider for PortageProvider<'_> {
                             Some((*class, &mut typed)),
                         );
                     }
-                } else if (!self.request.deep || !self.vdb_within_deep_limit(vdb_idx))
-                    && !self.request.empty_tree
-                {
-                    // Non-deep cutoff (or beyond finite `--deep=<N>`, Portage
-                    // `depgraph.py:3834`): never expand transitive VDB RDEPEND/IDEPEND/PDEPEND
-                    // or VDB DEPEND/BDEPEND unless this VDB package was pulled in by
-                    // the kept-VDB reverse-dependency integrity guard (`complete_if_new_ver`/
-                    // `complete_if_new_use` / `--complete-graph`). Otherwise keep only tracked
-                    // VDB-satisfied bound `:=` sub-slot constraints (respecting `include_vdb_bdeps`)
-                    // and unconditional runtime blockers (`constrains` only), while still
+                } else {
+                    // DEP-05 / DEP-06: unified VDB dependency routing via `route_dep_class`,
                     // validating effective `*DEPEND` syntax lazily on touched VDB solvables
-                    // (Portage `_emerge/Package.py:345-359, 447-448, 503-504`).
-                    let expand_runtime = self.complete_graph_vdb_idxs.contains(&vdb_idx);
+                    // (Portage `Package._validate_metadata`).
+                    let deep_active = self.request.empty_tree
+                        || (self.request.deep && self.vdb_within_deep_limit(vdb_idx));
+                    let in_complete_graph = self.complete_graph_vdb_idxs.contains(&vdb_idx);
+                    let full_complete_graph = self.request.complete_graph == Some(true);
+                    let include_vdb_bdeps = self.include_vdb_bdeps();
                     let binding_idxs = self.vdb_bindings_by_idx.get(&vdb_idx);
-                    let include_bdeps = self.include_vdb_bdeps();
-                    let fields: [(DepClass, &str, bool, bool, bool); 5] = [
-                        (DepClass::Rdepend, rdepend, true, expand_runtime, true),
-                        (DepClass::Pdepend, pdepend, true, expand_runtime, true),
-                        (
-                            DepClass::Idepend,
-                            idepend,
-                            !cross_root,
-                            !cross_root && expand_runtime,
-                            !cross_root,
-                        ),
-                        (
-                            DepClass::Depend,
-                            depend,
-                            false,
-                            false,
-                            include_bdeps && !dep_is_broot,
-                        ),
-                        (
-                            DepClass::Bdepend,
-                            bdepend,
-                            false,
-                            false,
-                            include_bdeps && !cross_root,
-                        ),
-                    ];
-                    for (class, raw, check_blockers, full_vdb_sat, track_bindings) in fields {
+
+                    for (class, raw) in [
+                        (DepClass::Rdepend, rdepend),
+                        (DepClass::Pdepend, pdepend),
+                        (DepClass::Idepend, idepend),
+                        (DepClass::Depend, depend),
+                        (DepClass::Bdepend, bdepend),
+                    ] {
                         if raw.trim().is_empty() {
                             continue;
                         }
@@ -440,119 +372,106 @@ impl DependencyProvider for PortageProvider<'_> {
                                 return Dependencies::Unknown(sid);
                             }
                         };
-                        let want_bindings = track_bindings
-                            && binding_idxs.is_some()
-                            && raw.contains('=')
-                            && raw.contains('/');
-                        let want_blockers = check_blockers && raw.contains('!');
-                        if !full_vdb_sat && !want_bindings && !want_blockers {
-                            continue;
-                        }
-                        self.rewrite_built_dep_expr(vdb_updates, &mut expr);
-                        let grounded = ground_dep_expr(&expr, &enabled);
-                        if full_vdb_sat {
-                            let filtered = if self.request.complete_graph == Some(true) {
-                                grounded
-                            } else {
-                                self.filter_vdb_satisfied_exprs(&grounded)
-                            };
-                            self.encode_grounded_exprs(
-                                &filtered,
-                                solvable,
-                                meta.as_deref(),
-                                &mut reqs,
-                                &mut constrains,
-                                Some((class, &mut typed)),
-                            );
-                        } else {
-                            if let Some(bidxs) = binding_idxs.filter(|_| want_bindings) {
-                                self.encode_non_deep_vdb_subslot_constraints(
+                        let routing = route_dep_class(DepRouteCtx {
+                            kind: SolvableKind::Vdb,
+                            class,
+                            eapi_num,
+                            cross_root,
+                            include_vdb_bdeps,
+                            deep_active,
+                            in_complete_graph,
+                            full_complete_graph,
+                        });
+                        match routing {
+                            DepRouting::Drop | DepRouting::CheckHostBroot => continue,
+                            DepRouting::VdbSubslotOnly => {
+                                let want_bindings = binding_idxs.is_some()
+                                    && raw.contains('=')
+                                    && raw.contains('/');
+                                if !want_bindings {
+                                    continue;
+                                }
+                                self.rewrite_built_dep_expr(vdb_updates, &mut expr);
+                                let grounded = ground_dep_expr(&expr, &enabled);
+                                if let Some(bidxs) = binding_idxs {
+                                    self.encode_non_deep_vdb_subslot_constraints(
+                                        &grounded,
+                                        solvable,
+                                        meta.as_deref(),
+                                        bidxs,
+                                        &mut reqs,
+                                        &mut constrains,
+                                    );
+                                }
+                            }
+                            DepRouting::VdbSubslotAndBlockers => {
+                                let want_bindings = binding_idxs.is_some()
+                                    && raw.contains('=')
+                                    && raw.contains('/');
+                                let want_blockers = raw.contains('!');
+                                if !want_bindings && !want_blockers {
+                                    continue;
+                                }
+                                self.rewrite_built_dep_expr(vdb_updates, &mut expr);
+                                let grounded = ground_dep_expr(&expr, &enabled);
+                                if let Some(bidxs) = binding_idxs.filter(|_| want_bindings) {
+                                    self.encode_non_deep_vdb_subslot_constraints(
+                                        &grounded,
+                                        solvable,
+                                        meta.as_deref(),
+                                        bidxs,
+                                        &mut reqs,
+                                        &mut constrains,
+                                    );
+                                }
+                                if want_blockers {
+                                    collect_unconditional_blockers(&grounded, &mut |atom| {
+                                        constrains.extend(self.encode_blocker_atom(
+                                            atom,
+                                            solvable,
+                                            meta.as_deref(),
+                                        ));
+                                    });
+                                }
+                            }
+                            DepRouting::VdbSatisfiedOnly => {
+                                self.rewrite_built_dep_expr(vdb_updates, &mut expr);
+                                let grounded = ground_dep_expr(&expr, &enabled);
+                                let filtered = self.filter_vdb_satisfied_exprs(&grounded);
+                                self.encode_grounded_exprs(
+                                    &filtered,
+                                    solvable,
+                                    meta.as_deref(),
+                                    &mut reqs,
+                                    &mut constrains,
+                                    Some((class, &mut typed)),
+                                );
+                            }
+                            DepRouting::OptionalSatisfiable => {
+                                self.rewrite_built_dep_expr(vdb_updates, &mut expr);
+                                let grounded = ground_dep_expr(&expr, &enabled);
+                                let filtered = self.filter_satisfiable_bdep_exprs(&grounded);
+                                self.encode_grounded_exprs(
+                                    &filtered,
+                                    solvable,
+                                    meta.as_deref(),
+                                    &mut reqs,
+                                    &mut constrains,
+                                    Some((class, &mut typed)),
+                                );
+                            }
+                            DepRouting::FullRequire => {
+                                self.rewrite_built_dep_expr(vdb_updates, &mut expr);
+                                let grounded = ground_dep_expr(&expr, &enabled);
+                                self.encode_grounded_exprs(
                                     &grounded,
                                     solvable,
                                     meta.as_deref(),
-                                    bidxs,
                                     &mut reqs,
                                     &mut constrains,
+                                    Some((class, &mut typed)),
                                 );
                             }
-                            if want_blockers {
-                                collect_unconditional_blockers(&grounded, &mut |atom| {
-                                    constrains.extend(self.encode_blocker_atom(
-                                        atom,
-                                        solvable,
-                                        meta.as_deref(),
-                                    ));
-                                });
-                            }
-                        }
-                    }
-                } else {
-                    let include_bdeps = self.include_vdb_bdeps();
-                    // Portage marks VDB DEPEND/BDEPEND `optional=True` under both
-                    // `bdeps="auto"` and `bdeps="y"` (`_emerge/depgraph.py:4211,4292,4302`):
-                    // resolve against VDB/visible repos/binpkgs, ignore build-time blockers,
-                    // and skip unresolvable historical build deps without failing UNSAT.
-                    let dep_strings: [(DepClass, &str, bool, bool); 5] = [
-                        (DepClass::Rdepend, rdepend, false, true),
-                        (DepClass::Pdepend, pdepend, false, true),
-                        (DepClass::Idepend, idepend, false, !cross_root),
-                        (
-                            DepClass::Depend,
-                            depend,
-                            true,
-                            include_bdeps && !dep_is_broot,
-                        ),
-                        (
-                            DepClass::Bdepend,
-                            bdepend,
-                            true,
-                            include_bdeps && !cross_root,
-                        ),
-                    ];
-
-                    for (class, raw, optional_bdep, active) in dep_strings {
-                        if raw.trim().is_empty() {
-                            continue;
-                        }
-                        let mut expr = match parse_dep_expr(raw) {
-                            Ok(expr) => expr,
-                            Err(e) => {
-                                let sid = self.state.borrow_mut().arena.intern_exclusion(
-                                    ExclusionTag::InvalidMetadata {
-                                        detail: format!(
-                                            "VDB {} {} deps: {e}",
-                                            vdb.cpv,
-                                            class.as_str()
-                                        ),
-                                    },
-                                );
-                                return Dependencies::Unknown(sid);
-                            }
-                        };
-                        if !active {
-                            continue;
-                        }
-                        self.rewrite_built_dep_expr(vdb_updates, &mut expr);
-                        let grounded = ground_dep_expr(&expr, &enabled);
-                        if optional_bdep {
-                            let filtered = self.filter_satisfiable_bdep_exprs(&grounded);
-                            self.encode_grounded_exprs(
-                                &filtered,
-                                solvable,
-                                meta.as_deref(),
-                                &mut reqs,
-                                &mut constrains,
-                                Some((class, &mut typed)),
-                            );
-                        } else {
-                            self.encode_grounded_exprs(
-                                &grounded,
-                                solvable,
-                                meta.as_deref(),
-                                &mut reqs,
-                                &mut constrains,
-                                Some((class, &mut typed)),
-                            );
                         }
                     }
                 }
@@ -564,81 +483,90 @@ impl DependencyProvider for PortageProvider<'_> {
                 }
             }
             SolvableEntry::Binpkg { binpkg_idx, .. } => {
-                // Invariant 2: Binpkg strictly requires IDEPEND + RDEPEND + PDEPEND;
-                // when `--with-bdeps=y` (`include_vdb_bdeps()`), Portage (`depgraph.py:4210-4219`,
-                // `pkg.built == True`) also pulls DEPEND/BDEPEND as `optional=True`.
-                let pkg = &self.data.binpkgs.packages[binpkg_idx];
+                // DEP-01 / DEP-02 / DEP-04 / DEP-05: unified binpkg routing via `route_dep_class`.
+                let pkg = &self.universe.binpkgs.packages[binpkg_idx];
                 let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
-                let pkg_updates = self.updates.for_repo(pkg_repo);
+                let pkg_updates = self.universe.updates.for_repo(pkg_repo);
                 let meta = self.state.borrow().meta.get(&solvable).cloned();
                 let enabled = meta
                     .as_ref()
                     .map(|m| m.eff_use.enabled.clone())
                     .unwrap_or_else(|| pkg.use_enabled.clone());
                 let cross_root = self.is_cross_root();
-                let dep_is_broot = self.depend_targets_broot(&pkg.eapi);
-                let mut dep_strings: Vec<(DepClass, &str, bool)> = vec![
-                    (DepClass::Idepend, pkg.idepend.as_str(), false),
-                    (DepClass::Rdepend, pkg.rdepend.as_str(), false),
-                    (DepClass::Pdepend, pkg.pdepend.as_str(), false),
-                ];
-                if self.include_vdb_bdeps() {
-                    if !dep_is_broot {
-                        dep_strings.push((DepClass::Depend, pkg.depend.as_str(), true));
-                    }
-                    if !cross_root {
-                        dep_strings.push((DepClass::Bdepend, pkg.bdepend.as_str(), true));
-                    }
-                }
+                let include_vdb_bdeps = self.include_vdb_bdeps();
+                let eapi_num = parse_eapi_num(&pkg.eapi);
                 let mut typed = Vec::new();
-                for (class, raw, optional_bdep) in dep_strings {
+                for (class, raw) in [
+                    (DepClass::Idepend, pkg.idepend.as_str()),
+                    (DepClass::Rdepend, pkg.rdepend.as_str()),
+                    (DepClass::Pdepend, pkg.pdepend.as_str()),
+                    (DepClass::Depend, pkg.depend.as_str()),
+                    (DepClass::Bdepend, pkg.bdepend.as_str()),
+                ] {
                     if raw.trim().is_empty() {
                         continue;
                     }
+                    let routing = route_dep_class(DepRouteCtx {
+                        kind: SolvableKind::Binpkg,
+                        class,
+                        eapi_num,
+                        cross_root,
+                        include_vdb_bdeps,
+                        deep_active: false,
+                        in_complete_graph: false,
+                        full_complete_graph: false,
+                    });
+                    if routing == DepRouting::Drop {
+                        continue;
+                    }
+                    let optional_bdep = routing == DepRouting::OptionalSatisfiable;
                     match parse_dep_expr(raw) {
                         Ok(mut expr) => {
                             self.rewrite_built_dep_expr(pkg_updates, &mut expr);
                             let grounded = ground_dep_expr_for_eapi(&expr, &enabled, &pkg.eapi);
-                            if optional_bdep {
-                                let filtered = self.filter_satisfiable_bdep_exprs(&grounded);
-                                self.encode_grounded_exprs(
-                                    &filtered,
-                                    solvable,
-                                    meta.as_deref(),
-                                    &mut reqs,
-                                    &mut constrains,
-                                    Some((class, &mut typed)),
-                                );
-                                continue;
-                            }
-                            // D-03: In cross-root mode, IDEPEND runs on host BROOT.
-                            if class == DepClass::Idepend
-                                && let Some(broot) = &self.broot
-                            {
-                                if let Some(missing) = broot.first_unsatisfied(
-                                    &grounded,
-                                    &self.updates,
-                                    &self.evaluator,
-                                ) {
-                                    let sid = self.state.borrow_mut().arena.intern_exclusion(
-                                        ExclusionTag::BrootUnsatisfied {
-                                            dep_class: class.as_str(),
-                                            expr: missing,
-                                            broot: broot.broot_path().display().to_string(),
-                                        },
+                            match routing {
+                                DepRouting::OptionalSatisfiable => {
+                                    let filtered = self.filter_satisfiable_bdep_exprs(&grounded);
+                                    self.encode_grounded_exprs(
+                                        &filtered,
+                                        solvable,
+                                        meta.as_deref(),
+                                        &mut reqs,
+                                        &mut constrains,
+                                        Some((class, &mut typed)),
                                     );
-                                    return Dependencies::Unknown(sid);
                                 }
-                                continue;
+                                DepRouting::CheckHostBroot => {
+                                    if let Some(broot) = self.universe.broot()
+                                        && let Some(missing) = broot.first_unsatisfied(
+                                            &grounded,
+                                            self.universe.config,
+                                            &self.universe.updates,
+                                            &self.universe.evaluator,
+                                        )
+                                    {
+                                        let sid = self.state.borrow_mut().arena.intern_exclusion(
+                                            ExclusionTag::BrootUnsatisfied {
+                                                dep_class: class.as_str(),
+                                                expr: missing,
+                                                broot: broot.broot_path().display().to_string(),
+                                            },
+                                        );
+                                        return Dependencies::Unknown(sid);
+                                    }
+                                }
+                                DepRouting::FullRequire => {
+                                    self.encode_grounded_exprs(
+                                        &grounded,
+                                        solvable,
+                                        meta.as_deref(),
+                                        &mut reqs,
+                                        &mut constrains,
+                                        Some((class, &mut typed)),
+                                    );
+                                }
+                                _ => {}
                             }
-                            self.encode_grounded_exprs(
-                                &grounded,
-                                solvable,
-                                meta.as_deref(),
-                                &mut reqs,
-                                &mut constrains,
-                                Some((class, &mut typed)),
-                            );
                         }
                         Err(e) => {
                             if optional_bdep {
@@ -667,14 +595,16 @@ impl DependencyProvider for PortageProvider<'_> {
                     .insert(solvable, typed);
             }
             SolvableEntry::Ebuild { repo_idx, .. } => {
-                // Invariant 2: Source Ebuild requires all 5 dep classes!
-                let pkg = &self.data.repos.packages[repo_idx];
-                let pkg_updates = self.updates.for_repo(Some(pkg.repo.as_str()));
+                // DEP-01 / DEP-02 / DEP-03: unified ebuild routing via `route_dep_class`.
+                let pkg = &self.universe.repos.packages[repo_idx];
+                let pkg_updates = self.universe.updates.for_repo(Some(pkg.repo.as_str()));
                 let meta = self.state.borrow().meta.get(&solvable).cloned();
                 let enabled = meta
                     .as_ref()
                     .map(|m| m.eff_use.enabled.clone())
                     .unwrap_or_default();
+                let cross_root = self.is_cross_root();
+                let eapi_num = parse_eapi_num(&pkg.eapi);
                 let mut typed = Vec::new();
                 for (class, raw) in [
                     (DepClass::Bdepend, pkg.bdepend.as_str()),
@@ -686,22 +616,28 @@ impl DependencyProvider for PortageProvider<'_> {
                     if raw.trim().is_empty() {
                         continue;
                     }
+                    let routing = route_dep_class(DepRouteCtx {
+                        kind: SolvableKind::Ebuild,
+                        class,
+                        eapi_num,
+                        cross_root,
+                        include_vdb_bdeps: false,
+                        deep_active: false,
+                        in_complete_graph: false,
+                        full_complete_graph: false,
+                    });
                     match parse_dep_expr(raw) {
                         Ok(mut expr) => {
                             rewrite_dep_expr(pkg_updates, &mut expr);
                             let grounded = ground_dep_expr_for_eapi(&expr, &enabled, &pkg.eapi);
-                            // D-03 / H13: In cross-root mode, resolve BDEPEND/IDEPEND
-                            // (and EAPI 0–6 DEPEND) against host BROOT VDB instead of
-                            // merging build tools into target ROOT.
-                            let route_to_broot =
-                                matches!(class, DepClass::Bdepend | DepClass::Idepend)
-                                    || (class == DepClass::Depend
-                                        && self.depend_targets_broot(&pkg.eapi));
-                            if route_to_broot && let Some(broot) = &self.broot {
+                            if routing == DepRouting::CheckHostBroot
+                                && let Some(broot) = self.universe.broot()
+                            {
                                 if let Some(missing) = broot.first_unsatisfied(
                                     &grounded,
-                                    &self.updates,
-                                    &self.evaluator,
+                                    self.universe.config,
+                                    &self.universe.updates,
+                                    &self.universe.evaluator,
                                 ) {
                                     let sid = self.state.borrow_mut().arena.intern_exclusion(
                                         ExclusionTag::BrootUnsatisfied {

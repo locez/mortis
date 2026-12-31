@@ -248,7 +248,7 @@ pub(crate) fn compute_keyword_tag(
     provider: &PortageProvider<'_>,
     entry: &SolvableEntry,
 ) -> Option<KeywordTag> {
-    let data = provider.data();
+    let data = provider.universe();
     let status = match *entry {
         SolvableEntry::Ebuild { repo_idx, .. } => {
             let pkg = &data.repos.packages[repo_idx];

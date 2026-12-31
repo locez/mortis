@@ -4,14 +4,17 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use mortis_pms::{Blocker, Cpn, parse_dep_expr};
-use mortis_store::use_eval::UseEvaluator;
 use resolvo::{DenseIndex, SolvableId};
 
-use super::{CandidateMeta, PortageProvider, SolverData, VdbReverseBlocker};
-use crate::depclean_dynamic::eapi_is_supported;
+use super::{CandidateMeta, PortageProvider, VdbReverseBlocker};
 use crate::intern::SolvableEntry;
-use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi};
-use crate::updates::{ScopedUpdates, rewrite_dep_expr};
+use crate::model::{
+    DepClass, GroundedAtom, GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi,
+};
+use crate::policy::routing::{DepRouteCtx, SolvableKind, parse_eapi_num, route_dep_class};
+use crate::policy::visibility::eapi_is_supported;
+use crate::universe::PortageUniverse;
+use crate::updates::rewrite_dep_expr;
 
 impl PortageProvider<'_> {
     /// Returns `Some("required by installed <cpv>")` when another kept VDB
@@ -102,7 +105,7 @@ impl PortageProvider<'_> {
             {
                 return Some(format!(
                     "required by installed {}",
-                    self.data.vdb.packages[kept_idx].cpv
+                    self.universe.vdb.packages[kept_idx].cpv
                 ));
             }
         }
@@ -113,34 +116,63 @@ impl PortageProvider<'_> {
         let entry = self.state.borrow().arena.solvables[owner_sid.to_index()].clone();
         let meta = self.state.borrow().meta.get(&owner_sid).cloned();
         let cross_root = self.is_cross_root();
-        let (eapi, repo, fields): (&str, Option<&str>, Vec<&str>) = match entry {
-            SolvableEntry::Ebuild { repo_idx, .. } => {
-                let p = &self.data.repos.packages[repo_idx];
-                let mut f = vec![p.depend.as_str(), p.rdepend.as_str(), p.pdepend.as_str()];
-                if !cross_root {
-                    f.push(p.bdepend.as_str());
-                    f.push(p.idepend.as_str());
+        let (kind, eapi, repo, fields): (SolvableKind, &str, Option<&str>, [(DepClass, &str); 5]) =
+            match entry {
+                SolvableEntry::Ebuild { repo_idx, .. } => {
+                    let p = &self.universe.repos.packages[repo_idx];
+                    (
+                        SolvableKind::Ebuild,
+                        &p.eapi,
+                        Some(p.repo.as_str()),
+                        [
+                            (DepClass::Depend, p.depend.as_str()),
+                            (DepClass::Rdepend, p.rdepend.as_str()),
+                            (DepClass::Pdepend, p.pdepend.as_str()),
+                            (DepClass::Bdepend, p.bdepend.as_str()),
+                            (DepClass::Idepend, p.idepend.as_str()),
+                        ],
+                    )
                 }
-                (&p.eapi, Some(p.repo.as_str()), f)
-            }
-            SolvableEntry::Binpkg { binpkg_idx, .. } => {
-                let p = &self.data.binpkgs.packages[binpkg_idx];
-                let mut f = vec![p.rdepend.as_str(), p.pdepend.as_str()];
-                if !cross_root {
-                    f.push(p.idepend.as_str());
+                SolvableEntry::Binpkg { binpkg_idx, .. } => {
+                    let p = &self.universe.binpkgs.packages[binpkg_idx];
+                    (
+                        SolvableKind::Binpkg,
+                        &p.eapi,
+                        (!p.repo.is_empty()).then_some(p.repo.as_str()),
+                        [
+                            (DepClass::Rdepend, p.rdepend.as_str()),
+                            (DepClass::Pdepend, p.pdepend.as_str()),
+                            (DepClass::Idepend, p.idepend.as_str()),
+                            (DepClass::Depend, ""),
+                            (DepClass::Bdepend, ""),
+                        ],
+                    )
                 }
-                (&p.eapi, (!p.repo.is_empty()).then_some(p.repo.as_str()), f)
-            }
-            _ => return Vec::new(),
-        };
+                _ => return Vec::new(),
+            };
+        let eapi_num = parse_eapi_num(eapi);
         let enabled = meta
             .as_ref()
             .map(|m| m.eff_use.enabled.clone())
             .unwrap_or_default();
-        let updates = self.updates.for_repo(repo);
+        let updates = self.universe.updates.for_repo(repo);
         let mut out = Vec::new();
-        for raw in fields {
+        for (class, raw) in fields {
             if !raw.contains('!') {
+                continue;
+            }
+            if !route_dep_class(DepRouteCtx {
+                kind,
+                class,
+                eapi_num,
+                cross_root,
+                include_vdb_bdeps: false,
+                deep_active: false,
+                in_complete_graph: false,
+                full_complete_graph: false,
+            })
+            .is_target_root()
+            {
                 continue;
             }
             if let Ok(mut expr) = parse_dep_expr(raw) {
@@ -160,17 +192,18 @@ impl PortageProvider<'_> {
         let target_cpn = target_meta.cpv.cpn();
         let target_aliases: Vec<String> = {
             let mut names: BTreeSet<String> = self
+                .universe
                 .updates
                 .reverse_move_aliases(&target_cpn)
                 .into_iter()
                 .map(|c| c.package)
                 .collect();
-            names.insert(self.data.vdb.packages[vdb_idx].cpn.package.clone());
+            names.insert(self.universe.vdb.packages[vdb_idx].cpn.package.clone());
             names.into_iter().collect()
         };
 
         let mut dependents = Vec::new();
-        for (kept_idx, kept) in self.data.vdb.packages.iter().enumerate() {
+        for (kept_idx, kept) in self.universe.vdb.packages.iter().enumerate() {
             if kept_idx == vdb_idx {
                 continue;
             }
@@ -193,7 +226,7 @@ impl PortageProvider<'_> {
             };
             let idep = if self.is_cross_root() { "" } else { idepend };
             let kept_repo = (!kept.repo.is_empty()).then_some(kept.repo.as_str());
-            let kept_updates = self.updates.for_repo(kept_repo);
+            let kept_updates = self.universe.updates.for_repo(kept_repo);
             let mentions = target_aliases.iter().any(|pkg| {
                 [rdepend, idep, pdepend]
                     .iter()
@@ -260,29 +293,26 @@ impl PortageProvider<'_> {
 }
 
 /// Collects unconditional runtime blocker atoms (`RDEPEND`/`IDEPEND`/`PDEPEND`)
-/// declared by installed VDB packages, indexed by the blocked `Cpn`.
+/// declared by installed VDB packages, indexed by the blocked `Cpn` (`BLK-04`).
 pub(super) fn collect_vdb_reverse_blockers(
-    data: &SolverData,
-    updates: &ScopedUpdates,
-    evaluator: &UseEvaluator,
+    universe: &PortageUniverse<'_>,
     dynamic_deps: bool,
     cross_root: bool,
 ) -> HashMap<Cpn, Vec<VdbReverseBlocker>> {
     let mut by_cpn: HashMap<Cpn, Vec<VdbReverseBlocker>> = HashMap::new();
-    let profile_iuse = evaluator.profile_iuse_effective();
 
-    for (vdb_idx, vdb) in data.vdb.packages.iter().enumerate() {
+    for (vdb_idx, vdb) in universe.vdb.packages.iter().enumerate() {
         let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
-        let vdb_updates = updates.for_repo(vdb_repo);
+        let vdb_updates = universe.updates.for_repo(vdb_repo);
         let has_vdb_bang = vdb.rdepend.contains('!')
             || (!cross_root && vdb.idepend.contains('!'))
             || vdb.pdepend.contains('!');
         // Fast path: blockers never carry `:=` slot-op bindings, so reading the
         // live ebuild's runtime dep fields directly avoids full 5-field `DepExpr`
-        // parsing/rewriting in `substitute_live_pkg_deps` across all 1,300+ VDB pkgs.
+        // parsing/rewriting in `substitute_live_pkg_deps` across all installed VDB pkgs.
         let (rdepend, idepend, pdepend) = if dynamic_deps {
-            let (eff_cpv, _) = updates.effective_vdb_cpv_slot(vdb);
-            match data.repos.find(&eff_cpv, vdb_repo) {
+            let (eff_cpv, _) = universe.effective_vdb_cpv_slot(vdb_idx);
+            match universe.repos.find(&eff_cpv, vdb_repo) {
                 Some(live) if eapi_is_supported(&vdb.eapi) && eapi_is_supported(&live.eapi) => (
                     live.rdepend.as_str(),
                     live.idepend.as_str(),
@@ -308,27 +338,14 @@ pub(super) fn collect_vdb_reverse_blockers(
         if !rdepend.contains('!') && !idep.contains('!') && !pdepend.contains('!') {
             continue;
         }
-        let mut eff_iuse = vdb.iuse_effective.clone().unwrap_or_else(|| {
-            let mut s: BTreeSet<String> = vdb.iuse.iter().map(|e| e.flag.clone()).collect();
-            s.extend(profile_iuse.iter().cloned());
-            s
-        });
-        for e in &vdb.iuse {
-            eff_iuse.insert(e.flag.clone());
-        }
-        let enabled: BTreeSet<String> = vdb
-            .use_enabled
-            .iter()
-            .filter(|f| eff_iuse.contains(*f))
-            .cloned()
-            .collect();
+        let vdb_use = universe.effective_vdb_use(vdb_idx);
         for raw in [rdepend, idep, pdepend] {
             if !raw.contains('!') {
                 continue;
             }
             if let Ok(mut expr) = parse_dep_expr(raw) {
                 rewrite_dep_expr(vdb_updates, &mut expr);
-                let grounded = ground_dep_expr(&expr, &enabled);
+                let grounded = ground_dep_expr(&expr, &vdb_use.enabled);
                 collect_unconditional_vdb_blockers(&grounded, vdb_idx, &mut by_cpn);
             }
         }

@@ -296,7 +296,17 @@ fn m16_lazy_candidate_validation_skips_invalid_highest_version() {
         };
         let (filters, _) = ResolveFilters::from_request(&req).unwrap();
         let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
-        let provider = PortageProvider::new(&data, &req, filters, None, &mut set_cache);
+        let uni = crate::universe::PortageUniverse::from_parts(
+            &data.config,
+            &data.repos,
+            &data.vdb,
+            None,
+            &data.binpkgs,
+            None,
+            None,
+            crate::universe::UniverseOptions::default(),
+        );
+        let provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
         assert!(
             matches!(
                 provider.cached_repo_meta(1).excluded,

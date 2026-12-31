@@ -17,10 +17,10 @@ use mortis_pms::{Cpn, Cpv, Slot, parse_dep_expr};
 use resolvo::SolvableId;
 
 use super::dep_edge_rank;
-use crate::depclean_dynamic::substitute_live_pkg_deps;
 use crate::intern::SolvableEntry;
 use crate::model::{DepClass, GroundedExpr, ground_dep_expr};
 use crate::provider::{CandidateMeta, PortageProvider, SolveOutput};
+use crate::universe::substitute_live_pkg_deps;
 use crate::updates::rewrite_dep_expr;
 
 /// Lightweight parsed metadata for one finalized action at its topological index.
@@ -534,7 +534,7 @@ fn live_active_exprs_for_vdb(
     vdb_idx: usize,
     enabled: &BTreeSet<String>,
 ) -> Option<Vec<GroundedExpr>> {
-    let data = provider.data();
+    let data = provider.universe();
     let vdb = &data.vdb.packages[vdb_idx];
     let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
     let vdb_updates = provider.updates().for_repo(vdb_repo);
@@ -569,7 +569,7 @@ fn live_active_exprs_for_vdb(
                 f.push((sub.idepend.as_str(), LiveExprFilter::All));
             }
             if provider.include_vdb_bdeps() {
-                if !provider.depend_targets_broot(&vdb.eapi) {
+                if !provider.depend_targets_broot(&provider.universe.vdb_effective_eapi(vdb_idx)) {
                     f.push((sub.depend.as_str(), LiveExprFilter::SatisfiableBdep));
                 }
                 if !cross_root {

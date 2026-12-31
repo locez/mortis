@@ -2,6 +2,7 @@
 //! intentional refusal of unsafe `-C` / `--unmerge`.
 
 use std::ffi::OsString;
+use std::path::PathBuf;
 
 use lexopt::prelude::*;
 use mortis_plan::DepcleanRequest;
@@ -43,6 +44,10 @@ pub(crate) struct PruneArgs {
     pub(crate) explicit: ExplicitFlags,
     /// Disable `/etc/mortis/hooks.d` lifecycle hooks (`--no-hooks`).
     pub(crate) no_hooks: bool,
+    /// Optional path to write a sanitized offline `ResolveSnapshot` bundle (`--dump-snapshot`).
+    pub(crate) dump_snapshot: Option<PathBuf>,
+    /// Retain real host paths inside `--dump-snapshot` bundles (`--raw-paths`).
+    pub(crate) raw_paths: bool,
 }
 
 /// Standalone `mortis --deselect [OPTIONS] <atoms...>` options.
@@ -294,6 +299,7 @@ fn takes_separate_value(tok: &str) -> bool {
             | "--use"
             | "--solver"
             | "--plan"
+            | "--dump-snapshot"
             | "--distdir"
             | "--pkgdir"
     )
@@ -311,6 +317,8 @@ pub(crate) fn parse_prune(mut parser: lexopt::Parser) -> Result<Command, lexopt:
     let mut color = ColorChoice::Auto;
     let mut explicit = ExplicitFlags::default();
     let mut no_hooks = false;
+    let mut dump_snapshot = None;
+    let mut raw_paths = false;
 
     while let Some(arg) = parser.next()? {
         match arg {
@@ -321,6 +329,8 @@ pub(crate) fn parse_prune(mut parser: lexopt::Parser) -> Result<Command, lexopt:
             Short('C') | Long("unmerge") => return Err(UNMERGE_REFUSED.into()),
             Short('c') | Long("depclean") => {}
             Long("no-hooks") => no_hooks = true,
+            Long("dump-snapshot") => dump_snapshot = Some(PathBuf::from(parser.value()?)),
+            Long("raw-paths") => raw_paths = true,
             Long("deselect") => {
                 req.deselect = opt_yes_no(&mut parser, "deselect")?;
             }
@@ -405,6 +415,8 @@ pub(crate) fn parse_prune(mut parser: lexopt::Parser) -> Result<Command, lexopt:
         color,
         explicit,
         no_hooks,
+        dump_snapshot,
+        raw_paths,
     }))
 }
 

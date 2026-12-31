@@ -16,7 +16,7 @@ use mortis_store::StoreError;
 use mortis_store::cache::{
     EbuildHydrator, HydrateOutput, UncachedEbuild, load_repo_pkgs_for_vdb, load_repos,
     load_repos_cached_summary, load_repos_for_cpns, load_repos_for_query, load_repos_summary,
-    parse_md5_cache_entry,
+    parse_md5_cache_entry, warm_repo_cache,
 };
 use mortis_store::config::{PortageConfig, RepoConfig};
 use mortis_store::digest::{HashAlgo, md5_digest};
@@ -198,21 +198,23 @@ fn warmed_snapshot_preserves_ebuild_md5_detects_local_edit_and_replaces_in_place
     let cfg = fx.config();
     let opencv_cpn: Cpn = "media-libs/opencv".parse().unwrap();
 
-    // 1. Cold scan warms v2 repo-index-*.bin; warm load preserves `ebuild_md5` on both versions.
+    // 1. Cold read-only scan + explicit warm of v2 repo-index-*.bin; warm load preserves `ebuild_md5`.
     let cold = load_repos(&cfg).unwrap();
     assert_eq!(cold.len(), 2);
     assert!(cold.has_md5_entries());
     if !is_effective_root() {
+        assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
         let snap = fx.snapshot_path();
         let bytes = fs::read(&snap).unwrap();
         assert!(bytes.starts_with(b"MRTS\x02\x00\x00\x00"));
 
-        // Overwriting snapshot with legacy v1 header auto-invalidates and regenerates v2 cleanly.
+        // Overwriting snapshot with legacy v1 header falls back read-only; explicit warm regenerates v2.
         let mut legacy = b"MRTS\x01\x00\x00\x00".to_vec();
         legacy.extend_from_slice(&[0u8; 160]);
         fs::write(&snap, &legacy).unwrap();
-        let regenerated = load_repos(&cfg).unwrap();
-        assert_eq!(regenerated.len(), 2);
+        let fallback = load_repos(&cfg).unwrap();
+        assert_eq!(fallback.len(), 2);
+        assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
         assert!(
             fs::read(&snap)
                 .unwrap()
@@ -310,6 +312,7 @@ fn fresh_edb_dep_overlays_fast_md5_cache_even_when_older_than_timestamp_chk() {
     let opencv_cpn: Cpn = "media-libs/opencv".parse().unwrap();
 
     // Warm snapshot BEFORE editing ebuild or creating `/var/cache/edb/dep`.
+    let _ = warm_repo_cache(&cfg).unwrap();
     let _ = load_repos(&cfg).unwrap();
     let snap_bytes_before = (!is_effective_root()).then(|| fs::read(fx.snapshot_path()).unwrap());
 

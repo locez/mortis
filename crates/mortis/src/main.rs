@@ -9,6 +9,7 @@ mod cmd_deps;
 mod cmd_doctor;
 mod cmd_files;
 mod cmd_prune;
+mod cmd_replay;
 mod cmd_use;
 mod cmd_weave;
 mod completions;
@@ -89,6 +90,10 @@ fn main() -> ExitCode {
         Ok(Command::Resolve(args)) => {
             let (json_err, color) = (args.json, args.color);
             resolve(args).unwrap_or_else(|err| report_error(&err, json_err, color))
+        }
+        Ok(Command::Replay(args)) => {
+            let (json_err, color) = (args.json, args.color);
+            cmd_replay::replay_cmd(args).unwrap_or_else(|err| report_error(&err, json_err, color))
         }
         Ok(Command::Weave(args)) => {
             let (json_err, color) = (args.output != Output::Human, args.color);
@@ -284,11 +289,28 @@ fn resolve(args: ResolveArgs) -> Result<u8, String> {
         !args.json && args.verbosity != Verbosity::Quiet,
         args.color,
     );
-    let (mut data, load_ms) =
-        wiring::load_solver_data_for_request(config, &args.request, args.verbosity, args.color)?;
+    let binhost_overrides =
+        wiring::refresh_binhosts_phase0(&config, &args.request, args.verbosity, args.color);
+    let (mut data, load_ms) = wiring::load_solver_data_readonly(config, &binhost_overrides)?;
     spin.set_message("Resolving dependencies...");
-    let mut plan = solver.resolve_with_hydration(&mut data, &args.request, load_ms);
-    spin.stop();
+    let mut plan = if let Some(dump_path) = &args.dump_snapshot {
+        let res = cmd_replay::resolve_with_snapshot_dump(
+            solver,
+            &mut data,
+            &args.request,
+            load_ms,
+            dump_path,
+            args.raw_paths,
+            args.verbosity,
+            args.color,
+        );
+        spin.stop();
+        res?
+    } else {
+        let p = solver.resolve_with_hydration(&mut data, &args.request, load_ms);
+        spin.stop();
+        p
+    };
     if !plan.is_resolved() {
         resolve_out::append_autounmask_hint(&mut plan);
     }
@@ -405,8 +427,10 @@ fn fetch(mut args: FetchArgs) -> Result<u8, String> {
                 && !args.emit_plan
                 && args.verbosity != Verbosity::Quiet;
             let mut spin = Spinner::start("Loading repositories...", spin_ok, args.color);
+            let binhost_overrides =
+                wiring::refresh_binhosts_phase0(&config, &req, args.verbosity, args.color);
             let (mut data, load_ms) =
-                wiring::load_solver_data_for_request(config, &req, args.verbosity, args.color)?;
+                wiring::load_solver_data_readonly(config, &binhost_overrides)?;
             spin.set_message("Resolving dependencies...");
             let solver = SolverEngine::new(cfg);
             let plan = solver.resolve_with_hydration(&mut data, &req, load_ms);

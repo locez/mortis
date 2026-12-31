@@ -672,8 +672,8 @@ fn query_subcommands_and_emerge_search_shorthands_parse_cleanly() {
 fn help_and_version() {
     use crate::flag_spec::{
         BELONGS, COMPLETIONS, CONFIG, DEPS, DESELECT, DOCTOR, FETCH, FILES, FLAGS, HelpTopic,
-        PRUNE, RESOLVE, SEARCH, SHOW, SUBCOMMANDS, SYNC, UPGRADE, USE, ValueKind, WEAVE, WHY,
-        render_help,
+        PRUNE, REPLAY, RESOLVE, SEARCH, SHOW, SUBCOMMANDS, SYNC, UPGRADE, USE, ValueKind, WEAVE,
+        WHY, render_help,
     };
 
     assert_eq!(
@@ -707,6 +707,14 @@ fn help_and_version() {
     assert_eq!(
         parse_line("resolve -h").unwrap(),
         Command::Help(Some(HelpTopic::Resolve), ColorChoice::Auto)
+    );
+    assert_eq!(
+        parse_line("replay -h").unwrap(),
+        Command::Help(Some(HelpTopic::Replay), ColorChoice::Auto)
+    );
+    assert_eq!(
+        parse_line("replay --color=never --help").unwrap(),
+        Command::Help(Some(HelpTopic::Replay), ColorChoice::Never)
     );
     assert_eq!(
         parse_line("weave -h").unwrap(),
@@ -818,7 +826,7 @@ fn help_and_version() {
     let top = render_help(None);
     let top_lines = top.lines().count();
     assert!(
-        (22..=44).contains(&top_lines),
+        (22..=46).contains(&top_lines),
         "top-level help should stay compact, got {top_lines}:\n{top}"
     );
     for sub in SUBCOMMANDS {
@@ -894,6 +902,7 @@ fn help_and_version() {
     };
     for &(scope, subcmd, needs_target) in &[
         (RESOLVE, "resolve", true),
+        (REPLAY, "replay", true),
         (WEAVE, "weave", true),
         (UPGRADE, "upgrade", false),
         (PRUNE, "prune", false),
@@ -931,6 +940,8 @@ fn help_and_version() {
                 if needs_target && !matches!(flag.long, "plan" | "resume" | "skipfirst") {
                     argv.push(OsString::from(if scope == CONFIG {
                         "app-misc/hello"
+                    } else if scope == REPLAY {
+                        "bundle.json.zst"
                     } else {
                         "@world"
                     }));

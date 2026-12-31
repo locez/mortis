@@ -632,7 +632,7 @@ impl PortageProvider<'_> {
     /// (exempting it from forced rebuilds and upgrade triggers per Portage
     /// `_emerge/depgraph.py:7314-7336, 7919-7930, 8280-8285`).
     pub(crate) fn is_vdb_cli_excluded(&self, vdb_idx: usize) -> bool {
-        let vdb = &self.data.vdb.packages[vdb_idx];
+        let vdb = &self.universe.vdb.packages[vdb_idx];
         let repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
         if self
             .filters
@@ -641,7 +641,7 @@ impl PortageProvider<'_> {
         {
             return true;
         }
-        let (eff_cpv, eff_slot) = self.updates.effective_vdb_cpv_slot(vdb);
+        let (eff_cpv, eff_slot) = self.universe.effective_vdb_cpv_slot(vdb_idx);
         self.filters
             .match_exclude(&eff_cpv, Some(&eff_slot), repo)
             .is_some()

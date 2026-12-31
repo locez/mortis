@@ -2,19 +2,21 @@
 //! tightening, speculative sub-slot rebuild pruning, complete-graph VDB guard
 //! iteration, and solution finalization.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use mortis_pms::{Cpn, SlotDep, Version};
+use mortis_pms::{Cpn, SlotDep};
 use resolvo::{
-    Condition, ConditionalRequirement, DenseIndex, NameId, Problem, SolvableId, Solver,
+    Condition, ConditionalRequirement, DenseIndex, Problem, SolvableId, Solver,
     UnsolvableOrCancelled, VersionSetId,
 };
 
 use super::encode::expand_chosen_branch_item;
-use super::{CandidateMeta, PortageProvider, SolveOutcome, SolveOutput};
+use super::{CandidateMeta, MissedHydration, PortageProvider, SolveOutcome, SolveOutput};
 use crate::intern::{SolvableEntry, VersionSetKey};
 use crate::model::{DepClass, GroundedAtom, GroundedExpr};
+use crate::policy::rank::MultislotAtomRankKey;
 use crate::sets::SetExpansionCache;
 
 /// One tightenable unslotted/`*` multi-slot `Requirement::Union` candidate
@@ -36,7 +38,7 @@ impl PortageProvider<'_> {
     pub(crate) fn solve_and_order(
         self,
         set_cache: &mut SetExpansionCache<'_>,
-    ) -> (SolveOutcome, BTreeSet<Cpn>) {
+    ) -> (SolveOutcome, MissedHydration) {
         let t_solve = std::time::Instant::now();
         let mut complete_graph_vdb_idxs: HashSet<usize> = self.complete_graph_vdb_idxs.clone();
         let mut complete_graph_guard_exprs: HashMap<usize, Vec<(DepClass, GroundedExpr)>> =
@@ -44,7 +46,7 @@ impl PortageProvider<'_> {
         let mut banned_unequiv_binpkg_idxs: HashSet<usize> =
             self.banned_unequiv_binpkg_idxs.clone();
         let mut provider = self;
-        let mut all_missed = BTreeSet::new();
+        let mut all_missed = MissedHydration::default();
 
         const MAX_COMPLETE_GRAPH_PASSES: usize = 8;
         const MAX_BINPKG_BAN_PASSES: usize = 16;
@@ -55,7 +57,7 @@ impl PortageProvider<'_> {
                 Ok(r) => r,
                 Err(err) => {
                     let report = err.into_conflict_report();
-                    all_missed.extend(provider.take_missed_uncached());
+                    all_missed.extend_from(provider.take_missed_uncached());
                     return (
                         Err((report, t_solve.elapsed().as_millis() as u64, 0)),
                         all_missed,
@@ -72,7 +74,7 @@ impl PortageProvider<'_> {
                 Ok(sol) => sol,
                 Err(UnsolvableOrCancelled::Unsolvable(conflict)) => {
                     let report = crate::conflict::build_conflict_report(&conflict, &solver, &reqs);
-                    all_missed.extend(solver.provider().take_missed_uncached());
+                    all_missed.extend_from(solver.provider().take_missed_uncached());
                     return (
                         Err((report, t_solve.elapsed().as_millis() as u64, 0)),
                         all_missed,
@@ -90,7 +92,7 @@ impl PortageProvider<'_> {
                         withheld_license_conflict: false,
                         license_alternatives: Vec::new(),
                     };
-                    all_missed.extend(solver.provider().take_missed_uncached());
+                    all_missed.extend_from(solver.provider().take_missed_uncached());
                     return (
                         Err((report, t_solve.elapsed().as_millis() as u64, 0)),
                         all_missed,
@@ -151,7 +153,7 @@ impl PortageProvider<'_> {
                 .provider()
                 .find_unjustified_unequiv_binpkgs(&solution);
             if !unjustified_binpkgs.is_empty() {
-                all_missed.extend(solver.provider().take_missed_uncached());
+                all_missed.extend_from(solver.provider().take_missed_uncached());
                 if binpkg_ban_passes < MAX_BINPKG_BAN_PASSES {
                     binpkg_ban_passes += 1;
                     banned_unequiv_binpkg_idxs.extend(unjustified_binpkgs);
@@ -165,7 +167,11 @@ impl PortageProvider<'_> {
                 }
                 let cpvs: Vec<String> = unjustified_binpkgs
                     .iter()
-                    .map(|&bi| solver.provider().data.binpkgs.packages[bi].cpv.to_string())
+                    .map(|&bi| {
+                        solver.provider().universe.binpkgs.packages[bi]
+                            .cpv
+                            .to_string()
+                    })
                     .collect();
                 let solve_ms = t_solve.elapsed().as_millis() as u64;
                 return (
@@ -203,7 +209,7 @@ impl PortageProvider<'_> {
             // if `MAX_COMPLETE_GRAPH_PASSES` still leaves broken kept VDB deps (D-14).
             let newly_broken = solver.provider().find_broken_kept_vdb_deps(&solution);
             if !newly_broken.is_empty() {
-                all_missed.extend(solver.provider().take_missed_uncached());
+                all_missed.extend_from(solver.provider().take_missed_uncached());
                 if complete_graph_passes < MAX_COMPLETE_GRAPH_PASSES {
                     complete_graph_passes += 1;
                     for (vdb_idx, exprs) in newly_broken {
@@ -223,7 +229,7 @@ impl PortageProvider<'_> {
                 }
                 let broken_cpvs: Vec<String> = newly_broken
                     .iter()
-                    .map(|(vi, _)| solver.provider().data.vdb.packages[*vi].cpv.to_string())
+                    .map(|(vi, _)| solver.provider().universe.vdb.packages[*vi].cpv.to_string())
                     .collect();
                 let solve_ms = t_solve.elapsed().as_millis() as u64;
                 return (
@@ -282,7 +288,7 @@ impl PortageProvider<'_> {
                     &solved,
                     &failing_required_use,
                 );
-                all_missed.extend(solver.provider().take_missed_uncached());
+                all_missed.extend_from(solver.provider().take_missed_uncached());
                 return (Err((report, solve_ms, 0)), all_missed);
             }
 
@@ -291,7 +297,7 @@ impl PortageProvider<'_> {
                 Ok(ordered) => Ok((ordered, solve_ms, t_order.elapsed().as_millis() as u64)),
                 Err(cycle) => Err((*cycle, solve_ms, t_order.elapsed().as_millis() as u64)),
             };
-            all_missed.extend(solver.provider().take_missed_uncached());
+            all_missed.extend_from(solver.provider().take_missed_uncached());
             return (ordered_res, all_missed);
         }
     }
@@ -583,7 +589,7 @@ impl PortageProvider<'_> {
 
         let slots = self.effective_slots_for_atom(atom, is_root);
         let prefer_installed = self.prefer_installed_slot_for_cpn(is_root, &atom.cpn);
-        let mut ranked: Vec<(bool, bool, Version, String)> = Vec::new();
+        let mut ranked: Vec<MultislotAtomRankKey> = Vec::new();
         for s in slots {
             let best_non_vdb = self
                 .visible_repo_candidates(&atom.cpn, Some(&s))
@@ -610,15 +616,15 @@ impl PortageProvider<'_> {
             let Some(best_ver) = best_ver else {
                 continue;
             };
-            ranked.push((changed_targets.contains(&s), slot_visible, best_ver, s));
+            ranked.push(MultislotAtomRankKey {
+                is_changed_target: Reverse(changed_targets.contains(&s)),
+                slot_visible: Reverse(slot_visible),
+                best_ver: Reverse(best_ver),
+                slot: Reverse(s),
+            });
         }
-        ranked.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| b.2.cmp(&a.2))
-                .then_with(|| b.3.cmp(&a.3))
-        });
-        ranked.into_iter().map(|(_, _, _, s)| s).collect()
+        ranked.sort();
+        ranked.into_iter().map(|k| k.slot.0).collect()
     }
 
     fn build_multislot_trial_req(
@@ -670,74 +676,6 @@ impl PortageProvider<'_> {
             }
         }
         None
-    }
-
-    /// Finds any speculative sub-slot rebuilds whose bound `:=` deps turned out
-    /// satisfied in `solution` (e.g. dep held back by an orphan) and returns
-    /// constraints pinning those slots back to their installed `Vdb` solvable.
-    fn find_unneeded_speculative_rebuild_pins(&self, solution: &[SolvableId]) -> Vec<VersionSetId> {
-        let mut st = self.state.borrow_mut();
-        let mut solved_subslots: HashMap<(Cpn, String), String> = HashMap::new();
-        for &sid in solution {
-            if let Some(m) = st.meta.get(&sid) {
-                solved_subslots.insert(
-                    (m.cpv.cpn(), m.slot.slot.clone()),
-                    m.slot.effective_subslot().to_owned(),
-                );
-            }
-        }
-
-        let mut to_pin: Vec<(NameId, SolvableId)> = Vec::new();
-        for &sid in solution {
-            let Some(cur_meta) = st.meta.get(&sid) else {
-                continue;
-            };
-            if cur_meta.is_vdb {
-                continue;
-            }
-            let name_id = st.arena.solvables[sid.to_index()].name();
-            let vdb_sid_opt = st.slot_candidates.get(&name_id).and_then(|c| {
-                c.candidates
-                    .iter()
-                    .copied()
-                    .find(|s| matches!(st.arena.solvables[s.to_index()], SolvableEntry::Vdb { .. }))
-            });
-            let Some(vdb_sid) = vdb_sid_opt else {
-                continue;
-            };
-            let Some(vdb_meta) = st.meta.get(&vdb_sid) else {
-                continue;
-            };
-            let SolvableEntry::Vdb { vdb_idx, .. } = st.arena.solvables[vdb_sid.to_index()] else {
-                continue;
-            };
-            if !vdb_meta.speculative_subslot_rebuild
-                || vdb_meta.excluded.is_some()
-                || vdb_meta.repo_change_preferred.is_some()
-                || vdb_meta.same_ver_rebuild_preferred
-                || cur_meta.cpv != vdb_meta.cpv
-                || !cur_meta.slot.same_effective(&vdb_meta.slot)
-            {
-                continue;
-            }
-            let any_bound_broken = self.vdb_bindings_by_idx.get(&vdb_idx).is_some_and(|idxs| {
-                idxs.iter()
-                    .any(|&bi| self.subslot_bindings[bi].is_broken(&solved_subslots))
-            });
-            if !any_bound_broken {
-                to_pin.push((name_id, vdb_sid));
-            }
-        }
-
-        to_pin
-            .into_iter()
-            .map(|(name, vdb_sid)| {
-                st.arena.intern_vs(VersionSetKey::PinBranches {
-                    name,
-                    allowed: vec![vdb_sid],
-                })
-            })
-            .collect()
     }
 
     fn finalize_solution(&self, raw: Vec<SolvableId>) -> SolveOutput {

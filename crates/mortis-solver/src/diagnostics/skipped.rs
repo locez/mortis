@@ -28,7 +28,7 @@ pub(crate) fn compute_skipped_updates(
     if !provider.request.update || provider.request.usepkgonly {
         return Vec::new();
     }
-    let data = provider.data();
+    let data = provider.universe();
 
     let explicit_atoms: Vec<DepAtom> = provider
         .request
@@ -48,7 +48,7 @@ pub(crate) fn compute_skipped_updates(
     for key in sorted_slots {
         let (_, _, cur_meta) = &solved_by_slot[key];
         let in_upgrade_scope = if cur_meta.is_vdb {
-            cur_meta.upgrade_ver_preferred
+            cur_meta.vdb_disposition.prefers_upgrade_ver()
         } else {
             (provider.request.deep && provider.slot_within_deep_limit(&key.0, &key.1))
                 || provider.root_target_slots.contains(key)
@@ -129,7 +129,7 @@ fn diagnose_skipped_candidate(
     cand_ri: usize,
     cand_meta: &CandidateMeta,
 ) -> SkipDiagnosis {
-    let data = provider.data();
+    let data = provider.universe();
     let cand_pkg = &data.repos.packages[cand_ri];
 
     let mut blocker_hit: Option<SkipDiagnosis> = None;
@@ -307,7 +307,7 @@ fn inspect_single_atom(
     }
 
     // Not satisfied by solved universe: inspect repo candidates for `atom`.
-    let data = provider.data();
+    let data = provider.universe();
     let mut visible_match: Option<(usize, std::rc::Rc<CandidateMeta>)> = None;
     let mut rejected: Vec<(mortis_pms::Version, String)> = Vec::new();
 
@@ -498,7 +498,7 @@ fn diagnose_reverse_constraints(
     cur_meta: &CandidateMeta,
     cand_meta: &CandidateMeta,
 ) -> Option<SkipDiagnosis> {
-    let data = provider.data();
+    let data = provider.universe();
     let cand_cpn = cand_meta.cpv.cpn();
     let verbose = provider.request.verbose_conflicts;
 
@@ -728,9 +728,12 @@ fn diagnose_broot_deps(
         };
         rewrite_dep_expr(pkg_updates, &mut expr);
         let grounded = ground_dep_expr_for_eapi(&expr, enabled, &pkg.eapi);
-        if let Some(missing) =
-            broot.first_unsatisfied(&grounded, provider.updates(), provider.evaluator())
-        {
+        if let Some(missing) = broot.first_unsatisfied(
+            &grounded,
+            provider.universe().config,
+            provider.updates(),
+            provider.evaluator(),
+        ) {
             return Some(SkipDiagnosis {
                 reason: format!("unsatisfied host BROOT {dep_class}"),
                 required_atom: Some(missing),

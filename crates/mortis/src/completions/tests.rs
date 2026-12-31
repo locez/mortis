@@ -38,6 +38,7 @@ fn completes_subcommands_flags_option_values_and_shells() {
         "weave",
         "prune",
         "resolve",
+        "replay",
         "fetch",
         "sync",
         "search",
@@ -129,6 +130,20 @@ fn completes_subcommands_flags_option_values_and_shells() {
     );
     let res_ask = complete_words(&vec_s(&["mortis", "resolve", "--ask"]), None, None);
     assert!(res_ask.is_empty(), "{res_ask:?}");
+    let res_dump = complete_words(&vec_s(&["mortis", "resolve", "--dump"]), None, None);
+    assert_eq!(values(&res_dump), ["--dump-snapshot"]);
+    let prune_dump = complete_words(&vec_s(&["mortis", "prune", "--dump"]), None, None);
+    assert_eq!(values(&prune_dump), ["--dump-snapshot"]);
+    let replay_flags = complete_words(&vec_s(&["mortis", "replay", "--"]), None, None);
+    let rvals = values(&replay_flags);
+    assert!(
+        rvals.contains(&"--json")
+            && rvals.contains(&"--tree")
+            && rvals.contains(&"--verbose-conflicts")
+            && !rvals.contains(&"--root")
+            && !rvals.contains(&"--config-root"),
+        "{rvals:?}"
+    );
     let res_a = complete_words(&vec_s(&["mortis", "resolve", "--a"]), None, None);
     assert!(
         values(&res_a).contains(&"--accept-properties")

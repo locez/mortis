@@ -19,6 +19,7 @@ use super::encode::expand_chosen_branch_item;
 use super::{CandidateMeta, PortageProvider};
 use crate::intern::SolvableEntry;
 use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::policy::routing::{DepRouteCtx, SolvableKind, parse_eapi_num, route_dep_class};
 use crate::updates::rewrite_dep_expr;
 
 struct SolutionSnapshot {
@@ -72,10 +73,10 @@ impl PortageProvider<'_> {
                 || !meta.slot.same_effective(&vdb_meta.slot)
                 || explicit_use_changed(meta, &vdb_meta);
             if changed {
-                for alias in self.updates.reverse_move_aliases(&cpn) {
+                for alias in self.universe.updates.reverse_move_aliases(&cpn) {
                     changed_pkgs.insert(alias.package);
                 }
-                changed_pkgs.insert(self.data.vdb.packages[vdb_idx].cpn.package.clone());
+                changed_pkgs.insert(self.universe.vdb.packages[vdb_idx].cpn.package.clone());
             }
         }
 
@@ -85,7 +86,7 @@ impl PortageProvider<'_> {
 
         let cross_root = self.is_cross_root();
         let mut broken = Vec::new();
-        for (kept_idx, kept) in self.data.vdb.packages.iter().enumerate() {
+        for (kept_idx, kept) in self.universe.vdb.packages.iter().enumerate() {
             if self.complete_graph_vdb_idxs.contains(&kept_idx) {
                 continue;
             }
@@ -119,16 +120,29 @@ impl PortageProvider<'_> {
                 ),
             };
             let kept_repo = (!kept.repo.is_empty()).then_some(kept.repo.as_str());
-            let kept_updates = self.updates.for_repo(kept_repo);
-            let fields: &[(DepClass, &str)] = if cross_root {
-                &[(DepClass::Rdepend, rdepend), (DepClass::Pdepend, pdepend)]
-            } else {
-                &[
-                    (DepClass::Rdepend, rdepend),
-                    (DepClass::Idepend, idepend),
-                    (DepClass::Pdepend, pdepend),
-                ]
-            };
+            let kept_updates = self.universe.updates.for_repo(kept_repo);
+            let eapi_num = parse_eapi_num(&kept.eapi);
+            let all_fields = [
+                (DepClass::Rdepend, rdepend),
+                (DepClass::Idepend, idepend),
+                (DepClass::Pdepend, pdepend),
+            ];
+            let fields: Vec<(DepClass, &str)> = all_fields
+                .into_iter()
+                .filter(|&(class, _)| {
+                    route_dep_class(DepRouteCtx {
+                        kind: SolvableKind::Vdb,
+                        class,
+                        eapi_num,
+                        cross_root,
+                        include_vdb_bdeps: false,
+                        deep_active: true,
+                        in_complete_graph: false,
+                        full_complete_graph: false,
+                    })
+                    .is_target_root()
+                })
+                .collect();
             if !full_complete_graph {
                 let mentions_changed = fields
                     .iter()
@@ -142,7 +156,7 @@ impl PortageProvider<'_> {
             }
 
             let mut broken_exprs: Vec<(DepClass, GroundedExpr)> = Vec::new();
-            for &(class, raw) in fields {
+            for &(class, raw) in &fields {
                 if raw.trim().is_empty() {
                     continue;
                 }
@@ -347,12 +361,7 @@ mod tests {
             is_vdb: false,
             is_binpkg: false,
             binpkg_no_equiv_ebuild: false,
-            speculative_subslot_rebuild: false,
-            same_ver_rebuild_preferred: false,
-            repo_change_preferred: None,
-            rebuilt_binpkg_preferred: false,
-            upgrade_ver_preferred: false,
-            masked_downgrade_preferred: false,
+            vdb_disposition: crate::policy::disposition::VdbDisposition::Keep,
             repo_priority: 0,
             build_time: 0,
             build_id: None,

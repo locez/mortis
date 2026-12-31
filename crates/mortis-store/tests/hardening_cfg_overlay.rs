@@ -438,7 +438,9 @@ fn cfg4_overlay_volatile_partial_md5_cache_validation_and_clean_main_fast_path()
     let cfg = fx.load();
     let idx = load_repos(&cfg).unwrap();
 
-    // Clean main repo wrote its fast binary snapshot.
+    // `load_repos` is strictly read-only; explicit `warm_repo_cache` snapshots ONLY clean main repo.
+    assert!(!fx.path("var/cache/mortis").exists());
+    assert_eq!(mortis_store::cache::warm_repo_cache(&cfg).unwrap(), 1);
     let snaps: Vec<_> = fs::read_dir(fx.path("var/cache/mortis"))
         .unwrap()
         .flatten()

@@ -436,7 +436,7 @@ pub(crate) fn build_conflict_report(
                         acc.summary_subjects.insert(atom.to_string());
                         let mut specific = false;
                         for &vdb_idx in provider.vdb_indices_for_cpn(&atom.cpn) {
-                            let vdb = &provider.data().vdb.packages[vdb_idx];
+                            let vdb = &provider.universe().vdb.packages[vdb_idx];
                             let m = provider.cached_vdb_meta(vdb_idx);
                             if !m.matches_atom(&atom) {
                                 continue;

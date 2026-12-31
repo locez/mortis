@@ -6,7 +6,8 @@ use mortis_plan::{Digests, ResolveRequest};
 use mortis_pms::{parse_iuse, parse_keywords};
 use mortis_store::cache::{RepoIndex, RepoPkg, parse_md5_cache_entry};
 use mortis_store::config::{PortageConfig, PortageSetExpander, ProfileNode};
-use mortis_store::packages::{BinpkgEntry, BinpkgIndex, UserPatchCache};
+use mortis_store::packages::{BinpkgEntry, BinpkgIndex};
+use mortis_store::snapshot::collect_user_patch_digests;
 use mortis_store::vdb::{VdbIndex, VdbPkg, load_vdb_pkg};
 
 use crate::SolverData;
@@ -14,6 +15,23 @@ use crate::model::ExclusionTag;
 use crate::provider::PortageProvider;
 use crate::provider::exclude::ResolveFilters;
 use crate::sets::SetExpansionCache;
+use crate::universe::{PortageUniverse, UniverseOptions};
+
+fn make_universe<'a>(data: &'a SolverData, req: &ResolveRequest) -> PortageUniverse<'a> {
+    PortageUniverse::from_parts(
+        &data.config,
+        &data.repos,
+        &data.vdb,
+        None,
+        &data.binpkgs,
+        None,
+        None,
+        UniverseOptions {
+            propagate_binpkg_header: req.usepkgonly,
+            dynamic_deps: req.dynamic_deps,
+        },
+    )
+}
 
 fn make_binpkg(cpv: &str, build_id: Option<u64>, keywords: &str) -> BinpkgEntry {
     let cpv: mortis_pms::Cpv = cpv.parse().unwrap();
@@ -127,7 +145,8 @@ fn r2_mask2_binpkg_build_id_mask_excludes_only_matching_build() {
     };
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
     let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
-    let provider = PortageProvider::new(&data, &req, filters, None, &mut set_cache);
+    let uni = make_universe(&data, &req);
+    let provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
     assert!(provider.cached_binpkg_meta(0).excluded.is_none());
     assert!(matches!(
         provider.cached_binpkg_meta(1).excluded,
@@ -149,7 +168,8 @@ fn r2_binpkg1_empty_keywords_does_not_inherit_live_ebuild_keywords() {
     };
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
     let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
-    let provider = PortageProvider::new(&data, &req, filters, None, &mut set_cache);
+    let uni = make_universe(&data, &req);
+    let provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
     assert!(matches!(
         provider.cached_binpkg_meta(0).excluded,
         Some(ExclusionTag::Keyword { ref missing }) if missing == &["**"]
@@ -191,7 +211,8 @@ fn h6_shadowing_requires_full_five_tuple_match() {
     };
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
     let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
-    let provider = PortageProvider::new(&data, &req, filters, None, &mut set_cache);
+    let uni = make_universe(&data, &req);
+    let provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
     assert!(!provider.is_shadowed_by_local_binpkg(0));
     assert!(provider.is_shadowed_by_local_binpkg(1));
     assert!(!provider.is_shadowed_by_local_binpkg(2));
@@ -230,7 +251,8 @@ fn m1_binpkg_respect_use_ignores_implicit_profile_flag_toggle() {
     };
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
     let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
-    let provider = PortageProvider::new(&data, &req, filters, None, &mut set_cache);
+    let uni = make_universe(&data, &req);
+    let provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
     let meta = provider.cached_binpkg_meta(0);
     assert!(meta.excluded.is_none(), "{:?}", meta.excluded);
     assert_eq!(meta.binpkg_use_mismatch, 0);
@@ -258,7 +280,8 @@ fn m16_binpkg_allows_built_subslot_but_rejects_eapi0_iuse_default() {
     };
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
     let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
-    let provider = PortageProvider::new(&data, &req, filters, None, &mut set_cache);
+    let uni = make_universe(&data, &req);
+    let provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
     assert!(provider.cached_binpkg_meta(0).excluded.is_none());
     assert!(matches!(
         provider.cached_binpkg_meta(1).excluded,
@@ -281,10 +304,23 @@ fn h7_check_binpkg_user_patches_handles_absent_matching_mismatched_and_disabled(
     std::fs::create_dir_all(&patch_dir).unwrap();
     std::fs::write(patch_dir.join("fix.patch"), "diff --git a/x b/x\n").unwrap();
 
-    let mut empty_cache = UserPatchCache::new(&empty_root);
-    let mut patch_cache = UserPatchCache::new(&patched_root);
+    let empty_cfg = PortageConfig {
+        config_root: empty_root.clone(),
+        ..base_config()
+    };
+    let patched_cfg = PortageConfig {
+        config_root: patched_root.clone(),
+        ..base_config()
+    };
     let cpv: mortis_pms::Cpv = "app-misc/foo-1.0".parse().unwrap();
-    let expected_digest = patch_cache.digest(&cpv, "0").to_owned();
+    let probe_binpkgs =
+        BinpkgIndex::from_packages(vec![make_binpkg("app-misc/foo-1.0", Some(1), "amd64")]);
+    let empty_digests = collect_user_patch_digests(&empty_cfg, &probe_binpkgs);
+    let patch_digests = collect_user_patch_digests(&patched_cfg, &probe_binpkgs);
+    let expected_digest = patch_digests
+        .get(&(cpv.clone(), "0".to_owned()))
+        .cloned()
+        .unwrap_or_default();
     assert!(!expected_digest.is_empty());
 
     let mut binpkgs = BinpkgIndex::from_packages(vec![
@@ -308,46 +344,67 @@ fn h7_check_binpkg_user_patches_handles_absent_matching_mismatched_and_disabled(
     };
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
     let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
-    let provider = PortageProvider::new(&data, &req, filters, None, &mut set_cache);
+    let uni_empty = PortageUniverse::from_parts(
+        &data.config,
+        &data.repos,
+        &data.vdb,
+        None,
+        &data.binpkgs,
+        Some(&empty_digests),
+        None,
+        UniverseOptions::default(),
+    );
+    let provider_empty = PortageProvider::new(&uni_empty, &req, filters.clone(), &mut set_cache);
 
     // Absent /etc/portage/patches: unpatched binpkg matches, patched binpkg excluded.
     assert!(
-        provider
-            .check_binpkg_user_patches(0, &cpv, "0", &mut empty_cache, true)
+        provider_empty
+            .check_binpkg_user_patches(0, &cpv, "0", true)
             .is_none()
     );
     assert!(matches!(
-        provider.check_binpkg_user_patches(1, &cpv, "0", &mut empty_cache, true),
+        provider_empty.check_binpkg_user_patches(1, &cpv, "0", true),
         Some(ExclusionTag::BinpkgExcluded { ref reason }) if reason.contains("none active locally")
     ));
 
+    let uni_patched = PortageUniverse::from_parts(
+        &data.config,
+        &data.repos,
+        &data.vdb,
+        None,
+        &data.binpkgs,
+        Some(&patch_digests),
+        None,
+        UniverseOptions::default(),
+    );
+    let provider_patched = PortageProvider::new(&uni_patched, &req, filters, &mut set_cache);
+
     // Active patch: unpatched & wrong-digest binpkgs excluded; uppercase match accepted.
     assert!(matches!(
-        provider.check_binpkg_user_patches(0, &cpv, "0", &mut patch_cache, true),
+        provider_patched.check_binpkg_user_patches(0, &cpv, "0", true),
         Some(ExclusionTag::BinpkgExcluded { ref reason })
-            if reason.contains("app-misc/foo/fix.patch")
+            if reason.contains("active user patches")
     ));
     assert!(
-        provider
-            .check_binpkg_user_patches(1, &cpv, "0", &mut patch_cache, true)
+        provider_patched
+            .check_binpkg_user_patches(1, &cpv, "0", true)
             .is_none()
     );
     assert!(matches!(
-        provider.check_binpkg_user_patches(2, &cpv, "0", &mut patch_cache, true),
+        provider_patched.check_binpkg_user_patches(2, &cpv, "0", true),
         Some(ExclusionTag::BinpkgExcluded { ref reason })
-            if reason.contains("differs from active patches")
-                && reason.contains("app-misc/foo/fix.patch")
+            if reason.contains("USER_PATCHES digest mismatch")
     ));
 
     // `--binpkg-respect-user-patches=n` bypasses all mismatches.
     assert!(
-        provider
-            .check_binpkg_user_patches(0, &cpv, "0", &mut patch_cache, false)
+        provider_patched
+            .check_binpkg_user_patches(0, &cpv, "0", false)
             .is_none()
     );
     assert!(
-        provider
-            .check_binpkg_user_patches(2, &cpv, "0", &mut patch_cache, false)
+        provider_patched
+            .check_binpkg_user_patches(2, &cpv, "0", false)
             .is_none()
     );
 
@@ -379,7 +436,8 @@ fn m21_vdb_chost_mismatch_triggers_replacement_only_under_usepkgonly_update() {
     };
     let (filters, _) = ResolveFilters::from_request(&req_pkgonly).unwrap();
     let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
-    let provider = PortageProvider::new(&data, &req_pkgonly, filters, None, &mut set_cache);
+    let uni_pkgonly = make_universe(&data, &req_pkgonly);
+    let provider = PortageProvider::new(&uni_pkgonly, &req_pkgonly, filters, &mut set_cache);
     let vm = provider.cached_vdb_meta(0);
     assert!(provider.vdb_needs_visible_replacement(0, &vm, true));
     assert!(!provider.vdb_needs_visible_replacement(0, &vm, false));
@@ -390,7 +448,8 @@ fn m21_vdb_chost_mismatch_triggers_replacement_only_under_usepkgonly_update() {
         ..Default::default()
     };
     let (f2, _) = ResolveFilters::from_request(&req_src).unwrap();
-    let provider_src = PortageProvider::new(&data, &req_src, f2, None, &mut set_cache);
+    let uni_src = make_universe(&data, &req_src);
+    let provider_src = PortageProvider::new(&uni_src, &req_src, f2, &mut set_cache);
     let vm2 = provider_src.cached_vdb_meta(0);
     assert!(!provider_src.vdb_needs_visible_replacement(0, &vm2, true));
 
@@ -404,7 +463,8 @@ fn m21_vdb_chost_mismatch_triggers_replacement_only_under_usepkgonly_update() {
         ..data
     };
     let (f3, _) = ResolveFilters::from_request(&req_pkgonly).unwrap();
-    let provider_acc = PortageProvider::new(&data_acc, &req_pkgonly, f3, None, &mut set_cache);
+    let uni_acc = make_universe(&data_acc, &req_pkgonly);
+    let provider_acc = PortageProvider::new(&uni_acc, &req_pkgonly, f3, &mut set_cache);
     let vm3 = provider_acc.cached_vdb_meta(0);
     assert!(!provider_acc.vdb_needs_visible_replacement(0, &vm3, true));
 }
@@ -451,7 +511,8 @@ fn m6_dynamic_deps_overlays_vdb_keywords_and_eapi_visibility() {
             ..Default::default()
         };
         let (filters, _) = ResolveFilters::from_request(&req).unwrap();
-        let provider = PortageProvider::new(&data, &req, filters, None, &mut set_cache);
+        let uni = make_universe(&data, &req);
+        let provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
         let vm_kw = provider.cached_vdb_meta(0);
         assert_eq!(
             provider.vdb_needs_visible_replacement(0, &vm_kw, true),
@@ -498,7 +559,8 @@ fn low_binpkg_changed_deps_respects_eapi_empty_any_of() {
     };
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
     let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
-    let provider = PortageProvider::new(&data, &req, filters, None, &mut set_cache);
+    let uni = make_universe(&data, &req);
+    let provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
 
     assert_eq!(
         provider.cached_binpkg_meta(0).excluded,

@@ -11,7 +11,13 @@ use resolvo::{DenseIndex, SolvableId};
 
 use super::{CandidateMeta, PortageProvider};
 use crate::intern::{BranchItem, SolvableEntry};
-use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::policy::rank::{
+    AnyOfBranchKey, AnyOfBranchTier, AnyOfCohortEntry, promote_any_of_cohort,
+};
+use crate::policy::routing::{
+    DepRouteCtx, DepRouting, SolvableKind, parse_eapi_num, route_dep_class,
+};
 use crate::updates::{IndexedUpdates, rewrite_dep_expr};
 
 const MAX_REQUIRED_GRAPH_SLOTS: usize = 8192;
@@ -40,24 +46,14 @@ impl BfsCandidate {
 }
 
 impl PortageProvider<'_> {
-    /// Scores one `AnyOfBranch` by Portage precedence (lower tuple = preferred):
-    /// 0: already satisfied by installed VDB AND already in root/merge graph
-    ///    (without blocking another installed VDB pkg)
-    /// 1: already satisfied by installed VDB (orphan VDB, without blocking
-    ///    another installed VDB pkg)
-    /// 2: root target
-    /// 3: already unconditionally pulled in merge graph
-    /// 4: upgradable installed `(Cpn, Slot)` provider (D-17)
-    /// 5: binpkg (when `-k/-g`)
-    /// 6: viable positive branch
-    /// 7: viable branch containing a blocker matching another installed VDB package (D-17)
-    /// 8: unviable
+    /// Scores one `AnyOfBranch` into a derived [`AnyOfBranchKey`] (`RANK-02`,
+    /// lower key wins).
     pub(super) fn score_any_of_branch(
         &self,
         owner_sid: Option<SolvableId>,
         items: &[BranchItem],
         branch_idx: usize,
-    ) -> (u8, usize) {
+    ) -> AnyOfBranchKey {
         self.ensure_required_graph_slots();
         let owner_meta = owner_sid.and_then(|o| self.state.borrow().meta.get(&o).cloned());
 
@@ -172,31 +168,31 @@ impl PortageProvider<'_> {
                     let sub_branches = self.any_of_sub_branches(*sub_gid);
                     let best_tier = sub_branches
                         .iter()
-                        .map(|(own, it, bi)| self.score_any_of_branch(*own, it, *bi).0)
+                        .map(|(own, it, bi)| self.score_any_of_branch(*own, it, *bi).tier)
                         .min()
-                        .unwrap_or(8);
-                    if best_tier > 0 {
+                        .unwrap_or(AnyOfBranchTier::Unviable);
+                    if best_tier > AnyOfBranchTier::VdbInGraph {
                         all_vdb_in_graph = false;
                     }
-                    if best_tier > 1 {
+                    if best_tier > AnyOfBranchTier::Vdb {
                         all_vdb = false;
                     }
-                    if best_tier > 2 {
+                    if best_tier > AnyOfBranchTier::RootTarget {
                         all_root_targeted = false;
                     }
-                    if best_tier > 3 {
+                    if best_tier > AnyOfBranchTier::InGraph {
                         all_in_graph = false;
                     }
-                    if best_tier > 4 {
+                    if best_tier > AnyOfBranchTier::UpgradableVdb {
                         all_upgradable_vdb = false;
                     }
-                    if best_tier > 5 {
+                    if best_tier > AnyOfBranchTier::Binpkg {
                         all_binpkg = false;
                     }
-                    if best_tier == 7 {
+                    if best_tier == AnyOfBranchTier::ViableBlockingVdb {
                         blocks_installed_vdb = true;
                     }
-                    if best_tier > 7 {
+                    if best_tier > AnyOfBranchTier::ViableBlockingVdb {
                         all_viable = false;
                     }
                 }
@@ -204,36 +200,33 @@ impl PortageProvider<'_> {
         }
 
         let tier = if all_vdb_in_graph {
-            0
+            AnyOfBranchTier::VdbInGraph
         } else if all_vdb {
-            1
+            AnyOfBranchTier::Vdb
         } else if all_root_targeted {
-            2
+            AnyOfBranchTier::RootTarget
         } else if all_in_graph {
-            3
+            AnyOfBranchTier::InGraph
         } else if all_upgradable_vdb {
-            4
+            AnyOfBranchTier::UpgradableVdb
         } else if all_binpkg {
-            5
+            AnyOfBranchTier::Binpkg
         } else if all_viable && !blocks_installed_vdb {
-            6
+            AnyOfBranchTier::Viable
         } else if all_viable {
-            7
+            AnyOfBranchTier::ViableBlockingVdb
         } else {
-            8
+            AnyOfBranchTier::Unviable
         };
-        (tier, branch_idx)
+        AnyOfBranchKey { tier, branch_idx }
     }
 
     /// Ranks all sibling branches of one `|| ( ... )` group by Portage
-    /// `dep_zapdeps` precedence (`portage/dep/dep_check.py:378-380, 581-617,
-    /// 694-703, 765-810`). Outside `--emptytree` (which preserves §5's
-    /// already-in-graph tier preference), already-in-graph (`tier <= 3`) and
-    /// CPN-installed viable non-blocking branches share the top cohort
-    /// (`preferred_in_graph` = `preferred_installed` = `preferred_any_slot`),
-    /// promoting installed-slot branches over new-slot branches when
-    /// `!want_update`, promoting higher-version same-CPN upgrades, and
-    /// preferring already-in-graph branches without downgrading.
+    /// `dep_zapdeps` precedence (`RANK-02`). Outside `--emptytree` (which
+    /// preserves `COMPATIBILITY.md` §5's already-in-graph tier preference),
+    /// already-in-graph (`tier <= InGraph`) and CPN-installed viable
+    /// non-blocking branches share the top cohort promoted via
+    /// [`promote_any_of_cohort`].
     pub(super) fn rank_any_of_branches(
         &self,
         branches: &[(SolvableId, Option<SolvableId>, Vec<BranchItem>, usize)],
@@ -244,7 +237,7 @@ impl PortageProvider<'_> {
         let owner_sid = branches[0].1;
         let is_root = owner_sid.is_none();
         if self.request.empty_tree {
-            let mut scored: Vec<((u8, usize), SolvableId)> = branches
+            let mut scored: Vec<(AnyOfBranchKey, SolvableId)> = branches
                 .iter()
                 .map(|(sid, own, items, bidx)| (self.score_any_of_branch(*own, items, *bidx), *sid))
                 .collect();
@@ -257,19 +250,12 @@ impl PortageProvider<'_> {
             self.request.update && self.request.deep
         };
 
-        struct CohortEntry {
-            sid: SolvableId,
-            all_in_graph: bool,
-            all_installed_slots: bool,
-            cp_best_ver: HashMap<Cpn, Version>,
-        }
-
-        let mut cohort: Vec<CohortEntry> = Vec::new();
-        let mut rest: Vec<((u8, usize), SolvableId)> = Vec::new();
+        let mut cohort: Vec<AnyOfCohortEntry> = Vec::new();
+        let mut rest: Vec<(AnyOfBranchKey, SolvableId)> = Vec::new();
 
         for (sid, own, items, bidx) in branches {
-            let (tier, _) = self.score_any_of_branch(*own, items, *bidx);
-            if tier <= 6 {
+            let key = self.score_any_of_branch(*own, items, *bidx);
+            if key.tier <= AnyOfBranchTier::Viable {
                 let mut cp_best_ver = HashMap::new();
                 let mut all_cpn_installed = true;
                 let mut all_installed_slots = true;
@@ -282,58 +268,22 @@ impl PortageProvider<'_> {
                     &mut all_installed_slots,
                     &mut saw_installed_cpn,
                 );
-                let in_cpn_cohort = tier <= 3 || (all_cpn_installed && saw_installed_cpn);
+                let in_cpn_cohort = key.tier <= AnyOfBranchTier::InGraph
+                    || (all_cpn_installed && saw_installed_cpn);
                 if in_cpn_cohort {
-                    cohort.push(CohortEntry {
+                    cohort.push(AnyOfCohortEntry {
                         sid: *sid,
-                        all_in_graph: matches!(tier, 0 | 2 | 3),
+                        all_in_graph: key.tier.is_in_graph(),
                         all_installed_slots: all_cpn_installed && all_installed_slots,
                         cp_best_ver,
                     });
                     continue;
                 }
             }
-            rest.push(((tier, *bidx), *sid));
+            rest.push((key, *sid));
         }
 
-        // Portage `dep_check.py:765-810`: pairwise promotion within the
-        // `preferred_in_graph`/`preferred_installed`/`preferred_any_slot` cohort.
-        for idx in 1..cohort.len() {
-            let mut promote_to = None;
-            for j in 0..idx {
-                let c1 = &cohort[idx];
-                let c2 = &cohort[j];
-                if c1.all_installed_slots && !c2.all_installed_slots && !want_update {
-                    promote_to = Some(j);
-                    break;
-                }
-                let mut has_upgrade = false;
-                let mut has_downgrade = false;
-                for (cpn, v1) in &c1.cp_best_ver {
-                    if let Some(v2) = c2.cp_best_ver.get(cpn) {
-                        match v1.cmp(v2) {
-                            std::cmp::Ordering::Greater => has_upgrade = true,
-                            std::cmp::Ordering::Less => has_downgrade = true,
-                            std::cmp::Ordering::Equal => {}
-                        }
-                    }
-                }
-                let prefer_upgrade = has_upgrade && !has_downgrade;
-                let prefer_in_graph = c1.all_in_graph
-                    && !c2.all_in_graph
-                    && !(c2.all_installed_slots && !c1.all_installed_slots && !want_update)
-                    && !(has_downgrade && !has_upgrade);
-                if prefer_upgrade || prefer_in_graph {
-                    promote_to = Some(j);
-                    break;
-                }
-            }
-            if let Some(j) = promote_to {
-                let entry = cohort.remove(idx);
-                cohort.insert(j, entry);
-            }
-        }
-
+        promote_any_of_cohort(&mut cohort, want_update);
         rest.sort_by_key(|(score, _)| *score);
         cohort
             .into_iter()
@@ -620,7 +570,7 @@ impl PortageProvider<'_> {
         let enabled = &cand.meta().eff_use.enabled;
         let strip_built_slots = self.request.ignore_built_slot_operator_deps
             && matches!(cand, BfsCandidate::Vdb { .. } | BfsCandidate::Binpkg { .. });
-        let mut parse = |raw: &str, updates: &IndexedUpdates, out: &mut Vec<GroundedAtom>| {
+        let parse = |raw: &str, updates: &IndexedUpdates, out: &mut Vec<GroundedAtom>| {
             parse_unconditional_atoms_into(
                 raw,
                 enabled,
@@ -630,13 +580,20 @@ impl PortageProvider<'_> {
                 out,
             );
         };
-        match cand {
+        let include_vdb_bdeps = self.include_vdb_bdeps();
+        let live_sub;
+        let (kind, eapi_num, updates, fields): (
+            SolvableKind,
+            u32,
+            &IndexedUpdates,
+            [(DepClass, &str); 5],
+        ) = match cand {
             BfsCandidate::Vdb { vdb_idx, .. } => {
                 if !depth_scan && (!self.request.deep || !self.vdb_within_deep_limit(*vdb_idx)) {
                     return;
                 }
-                let vdb = &self.data.vdb.packages[*vdb_idx];
-                let live_sub = self.dynamic_vdb_deps(*vdb_idx);
+                let vdb = &self.universe.vdb.packages[*vdb_idx];
+                live_sub = self.dynamic_vdb_deps(*vdb_idx);
                 let (rdepend, idepend, pdepend, depend, bdepend) = match &live_sub {
                     Some(sub) => (
                         sub.rdepend.as_str(),
@@ -654,87 +611,84 @@ impl PortageProvider<'_> {
                     ),
                 };
                 let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
-                let updates = self.updates.for_repo(vdb_repo);
-                parse(rdepend, updates, out);
-                parse(pdepend, updates, out);
-                if !cross_root {
-                    parse(idepend, updates, out);
-                }
-                if self.include_vdb_bdeps() {
-                    let depend = self.target_root_depend(depend, &vdb.eapi);
-                    self.collect_optional_bdep_atoms(depend, bdepend, &mut parse, updates, out);
-                }
+                (
+                    SolvableKind::Vdb,
+                    parse_eapi_num(&self.universe.vdb_effective_eapi(*vdb_idx)),
+                    self.universe.updates.for_repo(vdb_repo),
+                    [
+                        (DepClass::Rdepend, rdepend),
+                        (DepClass::Pdepend, pdepend),
+                        (DepClass::Idepend, idepend),
+                        (DepClass::Depend, depend),
+                        (DepClass::Bdepend, bdepend),
+                    ],
+                )
             }
             BfsCandidate::Binpkg { binpkg_idx, .. } => {
-                let pkg = &self.data.binpkgs.packages[*binpkg_idx];
+                let pkg = &self.universe.binpkgs.packages[*binpkg_idx];
                 let updates = self
+                    .universe
                     .updates
                     .for_repo((!pkg.repo.is_empty()).then_some(pkg.repo.as_str()));
-                parse(&pkg.rdepend, updates, out);
-                parse(&pkg.pdepend, updates, out);
-                if !cross_root {
-                    parse(&pkg.idepend, updates, out);
-                }
-                if self.include_vdb_bdeps() {
-                    let depend = self.target_root_depend(&pkg.depend, &pkg.eapi);
-                    self.collect_optional_bdep_atoms(
-                        depend,
-                        &pkg.bdepend,
-                        &mut parse,
-                        updates,
-                        out,
-                    );
-                }
+                (
+                    SolvableKind::Binpkg,
+                    parse_eapi_num(&pkg.eapi),
+                    updates,
+                    [
+                        (DepClass::Rdepend, pkg.rdepend.as_str()),
+                        (DepClass::Pdepend, pkg.pdepend.as_str()),
+                        (DepClass::Idepend, pkg.idepend.as_str()),
+                        (DepClass::Depend, pkg.depend.as_str()),
+                        (DepClass::Bdepend, pkg.bdepend.as_str()),
+                    ],
+                )
             }
             BfsCandidate::Ebuild { repo_idx, .. } => {
-                let pkg = &self.data.repos.packages[*repo_idx];
-                let updates = self.updates.for_repo(Some(pkg.repo.as_str()));
-                parse(
-                    self.target_root_depend(&pkg.depend, &pkg.eapi),
+                let pkg = &self.universe.repos.packages[*repo_idx];
+                let updates = self.universe.updates.for_repo(Some(pkg.repo.as_str()));
+                (
+                    SolvableKind::Ebuild,
+                    parse_eapi_num(&pkg.eapi),
                     updates,
-                    out,
-                );
-                parse(&pkg.rdepend, updates, out);
-                parse(&pkg.pdepend, updates, out);
-                if !cross_root {
-                    parse(&pkg.bdepend, updates, out);
-                    parse(&pkg.idepend, updates, out);
+                    [
+                        (DepClass::Depend, pkg.depend.as_str()),
+                        (DepClass::Rdepend, pkg.rdepend.as_str()),
+                        (DepClass::Pdepend, pkg.pdepend.as_str()),
+                        (DepClass::Bdepend, pkg.bdepend.as_str()),
+                        (DepClass::Idepend, pkg.idepend.as_str()),
+                    ],
+                )
+            }
+        };
+
+        for (class, raw) in fields {
+            let routing = route_dep_class(DepRouteCtx {
+                kind,
+                class,
+                eapi_num,
+                cross_root,
+                include_vdb_bdeps,
+                deep_active: true,
+                in_complete_graph: false,
+                full_complete_graph: false,
+            });
+            match routing {
+                DepRouting::FullRequire => parse(raw, updates, out),
+                DepRouting::OptionalSatisfiable => {
+                    let start = out.len();
+                    parse(raw, updates, out);
+                    let mut keep_idx = start;
+                    for i in start..out.len() {
+                        if self.is_atom_satisfiable_for_bdep(&out[i]) {
+                            out.swap(keep_idx, i);
+                            keep_idx += 1;
+                        }
+                    }
+                    out.truncate(keep_idx);
                 }
+                _ => {}
             }
         }
-    }
-
-    /// `DEPEND` resolved in target `ROOT` (empty when EAPI 0–6 `DEPEND` routes
-    /// to host `BROOT` under cross-root, matching `resolvo_impl.rs`).
-    fn target_root_depend<'s>(&self, depend: &'s str, eapi: &str) -> &'s str {
-        if self.depend_targets_broot(eapi) {
-            ""
-        } else {
-            depend
-        }
-    }
-
-    fn collect_optional_bdep_atoms(
-        &self,
-        depend: &str,
-        bdepend: &str,
-        parse: &mut impl FnMut(&str, &IndexedUpdates, &mut Vec<GroundedAtom>),
-        updates: &IndexedUpdates,
-        out: &mut Vec<GroundedAtom>,
-    ) {
-        let start = out.len();
-        parse(depend, updates, out);
-        if !self.is_cross_root() {
-            parse(bdepend, updates, out);
-        }
-        let mut keep_idx = start;
-        for i in start..out.len() {
-            if self.is_atom_satisfiable_for_bdep(&out[i]) {
-                out.swap(keep_idx, i);
-                keep_idx += 1;
-            }
-        }
-        out.truncate(keep_idx);
     }
 
     fn best_bfs_slot_for_atom(&self, atom: &GroundedAtom) -> Option<String> {
@@ -829,9 +783,7 @@ impl PortageProvider<'_> {
         let Some(limit) = self.request.deep_limit else {
             return true;
         };
-        let (eff_cpv, eff_slot) = self
-            .updates
-            .effective_vdb_cpv_slot(&self.data.vdb.packages[vdb_idx]);
+        let (eff_cpv, eff_slot) = self.universe.effective_vdb_cpv_slot(vdb_idx);
         self.deep_limit_slot_depth(&eff_cpv.cpn(), &eff_slot.slot)
             .is_some_and(|d| d < limit)
     }

@@ -1,33 +1,31 @@
-//! VDB-only safe `depclean` reachability engine and reverse-dependency
-//! unmerge scheduler matching Portage 3.0.83 `_calc_depclean` semantics.
+//! Pure Phase-1 safe `depclean` reachability engine and reverse-dependency
+//! unmerge scheduler matching Portage `_calc_depclean` semantics (`PROJ-01..05`,
+//! `VIS-01..07`, `DEP-01..06`).
 
-use std::borrow::Cow;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::rc::Rc;
 use std::time::Instant;
 
 use mortis_plan::{
     DepcleanEntry, DepcleanPlan, DepcleanRequest, PlanError, ProtectedTarget, ReverseDep,
     SCHEMA_VERSION,
 };
-use mortis_pms::{Cpn, Cpv, DepAtom, Slot, parse_dep_expr};
-use mortis_store::cache::{EbuildHydrator, RepoPkg};
-use mortis_store::config::{PortageConfig, SetPluginExpander};
-use mortis_store::use_eval::UseEvaluator;
+use mortis_pms::{Cpv, DepAtom, Slot, parse_dep_expr};
+use mortis_store::config::PortageConfig;
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
 use crate::depclean_anyof::{all_selected_already_kept, format_any_of_expr, select_any_of_atoms};
-use crate::depclean_dynamic::{
-    VdbMeta, VdbVisibility, apply_dynamic_deps, build_vdb_meta, evaluate_vdb_visibilities,
-};
 use crate::depclean_order::order_removals;
 use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
+use crate::policy::routing::{
+    DepRouteCtx, DepRouting, SolvableKind, parse_eapi_num, route_dep_class,
+};
 use crate::provider::broot::is_cross_root;
 use crate::provider::exclude::FilterPattern;
-use crate::sets::{ExpandedSet, SetExpansionCache, expand_set, selected_only_atoms};
+use crate::sets::{ExpandedSet, SetExpansionCache, expand_set_with_updates, selected_only_atoms};
 use crate::target::{VdbTargetResult, format_did_you_mean, resolve_vdb_target};
-use crate::updates::{
-    ScopedUpdates, build_effective_vdb_index, rewrite_dep_expr, vdb_indices_for_effective_cpn,
-};
+use crate::universe::{PortageUniverse, VdbEffectiveUse, VdbVisibility};
+use crate::updates::{ScopedUpdates, rewrite_dep_expr};
 
 /// Origin of a reverse-dependency protection edge in [`DepcleanCtx`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -60,12 +58,9 @@ struct PendingAnyOf {
 }
 
 pub(crate) struct DepcleanCtx<'a> {
-    vdb: &'a VdbIndex,
-    updates: ScopedUpdates,
-    effective_by_cpn: Option<HashMap<Cpn, Vec<usize>>>,
-    metas: Vec<VdbMeta>,
+    universe: &'a PortageUniverse<'a>,
+    uses: Vec<Rc<VdbEffectiveUse>>,
     visibilities: Vec<VdbVisibility>,
-    provided_cpvs: Vec<Cpv>,
     targeted_vdb: HashSet<usize>,
     kept: Vec<bool>,
     expanded: Vec<bool>,
@@ -77,16 +72,16 @@ pub(crate) struct DepcleanCtx<'a> {
     cross_root: bool,
 }
 
-/// Computes a safe [`DepcleanPlan`] purely from `config` and `vdb` (no repo
-/// `md5-cache` or binpkg index required).
-pub(crate) fn compute_depclean(
-    config: &PortageConfig,
-    vdb: &VdbIndex,
+/// Pure Phase-1 safe `depclean` calculation over a projected
+/// [`PortageUniverse`] (zero disk, network, or subprocess I/O).
+pub(crate) fn compute_depclean_on_universe(
+    universe: &PortageUniverse<'_>,
     req: &DepcleanRequest,
-    expander: &dyn SetPluginExpander,
-    hydrator: &dyn EbuildHydrator,
+    set_cache: &mut SetExpansionCache<'_>,
 ) -> Result<DepcleanPlan, PlanError> {
     let t0 = Instant::now();
+    let config = universe.config;
+    let vdb = universe.vdb;
     if config.sets.system.is_empty()
         && config.sets.profile.is_empty()
         && config.sets.selected_packages.is_empty()
@@ -98,32 +93,17 @@ pub(crate) fn compute_depclean(
         ));
     }
 
-    let (effective_vdb, live_repo_map) = if req.dynamic_deps {
-        let (ev, lm) = apply_dynamic_deps(config, vdb, hydrator);
-        (ev, Some(lm))
-    } else {
-        (Cow::Borrowed(vdb), None)
-    };
-    let vdb = effective_vdb.as_ref();
-
     let mut warnings = config.warnings.clone();
     warnings.extend(vdb.warnings.iter().cloned());
 
-    let mut ctx = DepcleanCtx::new(
-        config,
-        vdb,
-        req.with_bdeps.unwrap_or(true),
-        live_repo_map.as_ref(),
-        hydrator,
-    );
-    let mut set_cache = SetExpansionCache::new(expander);
+    let mut ctx = DepcleanCtx::new(universe, req.with_bdeps.unwrap_or(true));
 
     let target_atoms = parse_atom_list(
         config,
-        &ctx.updates,
+        &universe.updates,
         vdb,
         &req.targets,
-        &mut set_cache,
+        set_cache,
         &mut warnings,
         "target",
     )?;
@@ -143,12 +123,13 @@ pub(crate) fn compute_depclean(
             if let Some(set_name) = tok.strip_prefix('@') {
                 let mut visited = HashSet::new();
                 let mut expanded = ExpandedSet::default();
-                expand_set(
+                expand_set_with_updates(
                     config,
+                    &universe.updates,
                     vdb,
                     set_name,
                     &mut visited,
-                    &mut set_cache,
+                    set_cache,
                     true,
                     &mut expanded,
                 )
@@ -163,7 +144,7 @@ pub(crate) fn compute_depclean(
                     .map_err(|err| PlanError::Source(err.format_flat()))?;
                 for (idx, pkg) in vdb.packages.iter().enumerate() {
                     let repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
-                    let (eff_cpv, eff_slot) = ctx.updates.effective_vdb_cpv_slot(pkg);
+                    let (eff_cpv, eff_slot) = universe.effective_vdb_cpv_slot(idx);
                     if pat.matches_pkg(&pkg.cpv, Some(&pkg.slot), repo)
                         || pat.matches_pkg(&eff_cpv, Some(&eff_slot), repo)
                     {
@@ -179,7 +160,7 @@ pub(crate) fn compute_depclean(
     ctx.seed_world_roots(
         config,
         targeted_mode && req.deselect,
-        &mut set_cache,
+        set_cache,
         &mut warnings,
         true,
     )?;
@@ -205,7 +186,7 @@ pub(crate) fn compute_depclean(
 
     // Fixed-point reachability: settle unconditional atoms before `|| ( )`.
     // Always fail closed on unparseable VDB deps; fail closed on missing hard
-    // deps only in global mode (`_emerge/actions.py:1178, 1381, 1410`).
+    // deps only in global mode (Portage `_calc_depclean`).
     ctx.run_fixed_point(true, !allow_missing_deps, &mut warnings)?;
 
     let mut clean_set: HashSet<usize>;
@@ -223,6 +204,7 @@ pub(crate) fn compute_depclean(
         };
         if !crate::depclean_libs::protect_elf_lib_consumers(
             config,
+            universe.elf_linkage,
             &mut ctx,
             &clean_set,
             &mut warnings,
@@ -238,12 +220,10 @@ pub(crate) fn compute_depclean(
         .zip(removal_deps)
         .map(|(idx, entry_deps)| {
             let pkg = &vdb.packages[idx];
-            let (eff_cpv, _) = ctx.updates.effective_vdb_cpv_slot(pkg);
+            let (eff_cpv, _) = universe.effective_vdb_cpv_slot(idx);
             let mut protected_versions = Vec::new();
             let mut omitted_versions = Vec::new();
-            for &sib in
-                vdb_indices_for_effective_cpn(vdb, ctx.effective_by_cpn.as_ref(), &eff_cpv.cpn())
-            {
+            for &sib in universe.vdb_indices_for_cpn(&eff_cpv.cpn()) {
                 if clean_set.contains(&sib) {
                     continue;
                 }
@@ -294,7 +274,7 @@ pub(crate) fn compute_depclean(
             let Ok(atom) = raw.parse::<DepAtom>() else {
                 continue;
             };
-            let rewritten = ctx.updates.rewrite_root_atom(vdb, &atom);
+            let rewritten = universe.updates.rewrite_root_atom(vdb, &atom);
             let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
             let hits = ctx.matching_vdb_indices(&g);
             if !hits.is_empty()
@@ -330,48 +310,18 @@ pub(crate) fn compute_depclean(
 }
 
 impl<'a> DepcleanCtx<'a> {
-    /// Initializes a VDB-only reverse-dependency context for `depclean` or `why`.
-    pub(crate) fn new(
-        config: &'a PortageConfig,
-        vdb: &'a VdbIndex,
-        with_bdeps: bool,
-        primary_live: Option<&HashMap<usize, RepoPkg>>,
-        hydrator: &dyn EbuildHydrator,
-    ) -> Self {
-        let evaluator = UseEvaluator::new(config);
-        let profile_iuse_eff = evaluator.profile_iuse_effective();
-        let updates = ScopedUpdates::from_config(config);
-        let metas: Vec<VdbMeta> = vdb
-            .packages
-            .iter()
-            .map(|p| build_vdb_meta(config, &evaluator, &updates, p, profile_iuse_eff))
-            .collect();
-        let enabled_uses: Vec<BTreeSet<String>> = metas.iter().map(|m| m.enabled.clone()).collect();
-        let visibilities = evaluate_vdb_visibilities(
-            config,
-            vdb,
-            &updates,
-            &evaluator,
-            &enabled_uses,
-            primary_live,
-            hydrator,
-        );
-        let global_updates = updates.for_repo(None);
-        let provided_cpvs: Vec<Cpv> = config
-            .package_provided
-            .iter()
-            .filter_map(|s| s.parse::<Cpv>().ok())
-            .map(|cpv| global_updates.rewrite_cpv(&cpv))
-            .collect();
-        let effective_by_cpn = build_effective_vdb_index(&updates, vdb);
-        let n = vdb.packages.len();
+    /// Initializes a pure reverse-dependency context backed by `universe`
+    /// (`PROJ-01..05`).
+    pub(crate) fn new(universe: &'a PortageUniverse<'a>, with_bdeps: bool) -> Self {
+        let n = universe.vdb.packages.len();
+        let uses: Vec<Rc<VdbEffectiveUse>> =
+            (0..n).map(|i| universe.effective_vdb_use(i)).collect();
+        let visibilities: Vec<VdbVisibility> =
+            (0..n).map(|i| universe.eval_vdb_visibility(i)).collect();
         Self {
-            vdb,
-            updates,
-            effective_by_cpn,
-            metas,
+            universe,
+            uses,
             visibilities,
-            provided_cpvs,
             targeted_vdb: HashSet::new(),
             kept: vec![false; n],
             expanded: vec![false; n],
@@ -380,16 +330,20 @@ impl<'a> DepcleanCtx<'a> {
             pending_any_of: Vec::new(),
             unsatisfied_deps: BTreeSet::new(),
             with_bdeps,
-            cross_root: is_cross_root(config),
+            cross_root: is_cross_root(universe.config),
         }
     }
 
-    pub(crate) fn updates(&self) -> &ScopedUpdates {
-        &self.updates
+    pub(crate) fn universe(&self) -> &'a PortageUniverse<'a> {
+        self.universe
     }
 
-    pub(crate) fn include_host_bdeps(&self) -> bool {
-        self.with_bdeps && !self.cross_root
+    pub(crate) fn updates(&self) -> &ScopedUpdates {
+        &self.universe.updates
+    }
+
+    pub(crate) fn with_bdeps(&self) -> bool {
+        self.with_bdeps
     }
 
     pub(crate) fn is_cross_root(&self) -> bool {
@@ -397,15 +351,15 @@ impl<'a> DepcleanCtx<'a> {
     }
 
     pub(crate) fn vdb_len(&self) -> usize {
-        self.vdb.packages.len()
+        self.universe.vdb.packages.len()
     }
 
     pub(crate) fn vdb_pkg(&self, idx: usize) -> &'a VdbPkg {
-        &self.vdb.packages[idx]
+        &self.universe.vdb.packages[idx]
     }
 
     pub(crate) fn enabled_use(&self, idx: usize) -> &BTreeSet<String> {
-        &self.metas[idx].enabled
+        &self.uses[idx].enabled
     }
 
     /// Seeds the four Portage world protection roots: `@system`, `@profile`,
@@ -432,7 +386,10 @@ impl<'a> DepcleanCtx<'a> {
             }
             match trimmed.parse::<DepAtom>() {
                 Ok(atom) => {
-                    let rewritten = self.updates.rewrite_root_atom(self.vdb, &atom);
+                    let rewritten = self
+                        .universe
+                        .updates
+                        .rewrite_root_atom(self.universe.vdb, &atom);
                     let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
                     self.protect_atom(&RevSource::System, &g);
                 }
@@ -455,7 +412,10 @@ impl<'a> DepcleanCtx<'a> {
             }
             match trimmed.parse::<DepAtom>() {
                 Ok(atom) => {
-                    let rewritten = self.updates.rewrite_root_atom(self.vdb, &atom);
+                    let rewritten = self
+                        .universe
+                        .updates
+                        .rewrite_root_atom(self.universe.vdb, &atom);
                     let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
                     self.protect_atom(&RevSource::Profile, &g);
                 }
@@ -478,9 +438,10 @@ impl<'a> DepcleanCtx<'a> {
             }
             let mut visited = HashSet::new();
             let mut expanded = ExpandedSet::default();
-            match expand_set(
+            match expand_set_with_updates(
                 config,
-                self.vdb,
+                &self.universe.updates,
+                self.universe.vdb,
                 clean_name,
                 &mut visited,
                 set_cache,
@@ -528,7 +489,10 @@ impl<'a> DepcleanCtx<'a> {
                     continue;
                 }
             };
-            let rewritten = self.updates.rewrite_root_atom(self.vdb, &atom);
+            let rewritten = self
+                .universe
+                .updates
+                .rewrite_root_atom(self.universe.vdb, &atom);
             let g = GroundedAtom::from_dep_atom(&rewritten, &empty_use);
             if deselect_targeted
                 && self
@@ -563,7 +527,7 @@ impl<'a> DepcleanCtx<'a> {
                 RevSource::Profile => "@profile".to_owned(),
                 RevSource::WorldSet(name) => format!("@{name}"),
                 RevSource::Exclude => "--exclude".to_owned(),
-                RevSource::Pkg { idx: p, .. } => self.vdb.packages[*p].cpv.to_string(),
+                RevSource::Pkg { idx: p, .. } => self.universe.vdb.packages[*p].cpv.to_string(),
             };
             set.insert(ReverseDep {
                 parent,
@@ -574,23 +538,26 @@ impl<'a> DepcleanCtx<'a> {
     }
 
     pub(crate) fn is_provided(&self, atom: &GroundedAtom) -> bool {
-        self.provided_cpvs.iter().any(|cpv| atom.matches_cpv(cpv))
+        self.universe
+            .provided_cpvs
+            .iter()
+            .any(|cpv| atom.matches_cpv(cpv))
     }
 
     pub(crate) fn effective_vdb_cpv_slot(&self, idx: usize) -> (Cpv, Slot) {
-        self.updates.effective_vdb_cpv_slot(&self.vdb.packages[idx])
+        self.universe.effective_vdb_cpv_slot(idx)
     }
 
     pub(crate) fn vdb_matches_atom(&self, idx: usize, atom: &GroundedAtom) -> bool {
-        let p = &self.vdb.packages[idx];
-        let m = &self.metas[idx];
-        let (cpv, slot) = self.updates.effective_vdb_cpv_slot(p);
+        let p = &self.universe.vdb.packages[idx];
+        let u = &self.uses[idx];
+        let (cpv, slot) = self.universe.effective_vdb_cpv_slot(idx);
         atom.matches_full(
             &cpv,
             &slot,
             (!p.repo.is_empty()).then_some(p.repo.as_str()),
-            &m.iuse_effective,
-            &m.enabled,
+            &u.iuse_effective,
+            &u.enabled,
         )
     }
 
@@ -601,10 +568,9 @@ impl<'a> DepcleanCtx<'a> {
 
     /// Returns all installed VDB indices matching `atom`, sorted ascending by
     /// `(visibility_tier, version, counter)` so `.last()` matches Portage
-    /// `_select_pkg_from_installed` (`_emerge/depgraph.py:8561-8595`).
+    /// `_select_pkg_from_installed`.
     pub(crate) fn matching_vdb_indices(&self, atom: &GroundedAtom) -> Vec<usize> {
-        let idxs =
-            vdb_indices_for_effective_cpn(self.vdb, self.effective_by_cpn.as_ref(), &atom.cpn);
+        let idxs = self.universe.vdb_indices_for_cpn(&atom.cpn);
         if idxs.is_empty() {
             return Vec::new();
         }
@@ -614,8 +580,8 @@ impl<'a> DepcleanCtx<'a> {
             .filter(|&i| self.vdb_matches_atom(i, atom))
             .collect();
         out.sort_by(|&a, &b| {
-            let pa = &self.vdb.packages[a];
-            let pb = &self.vdb.packages[b];
+            let pa = &self.universe.vdb.packages[a];
+            let pb = &self.universe.vdb.packages[b];
             self.visibilities[a]
                 .rank_tier()
                 .cmp(&self.visibilities[b].rank_tier())
@@ -745,7 +711,7 @@ impl<'a> DepcleanCtx<'a> {
             for (idx, class, atom) in &self.unsatisfied_deps {
                 lines.push(format!(
                     "  {} ({}) requires {}",
-                    self.vdb.packages[*idx].cpv,
+                    self.universe.vdb.packages[*idx].cpv,
                     class.as_str(),
                     atom
                 ));
@@ -764,30 +730,42 @@ impl<'a> DepcleanCtx<'a> {
         strict_deps: bool,
         warnings: &mut Vec<String>,
     ) -> Result<(), PlanError> {
-        let pkg = &self.vdb.packages[idx];
-        let enabled = self.metas[idx].enabled.clone();
+        let pkg = &self.universe.vdb.packages[idx];
+        let enabled = self.uses[idx].enabled.clone();
         let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
-        let mut raws: Vec<(DepClass, &str)> = vec![
-            (DepClass::Rdepend, &pkg.rdepend),
-            (DepClass::Pdepend, &pkg.pdepend),
-        ];
-        // D-03: exclude host `IDEPEND`/`BDEPEND` when depcleaning an alternate `ROOT != /`.
-        if !self.cross_root {
-            raws.push((DepClass::Idepend, &pkg.idepend));
-        }
-        if self.with_bdeps {
-            raws.push((DepClass::Depend, &pkg.depend));
-            if !self.cross_root {
-                raws.push((DepClass::Bdepend, &pkg.bdepend));
+        let eapi_num = parse_eapi_num(&self.universe.vdb_effective_eapi(idx));
+        // Delegate dependency-class filtering strictly to `policy::routing::route_dep_class` (`DEP-01..06`).
+        for class in [
+            DepClass::Rdepend,
+            DepClass::Pdepend,
+            DepClass::Idepend,
+            DepClass::Depend,
+            DepClass::Bdepend,
+        ] {
+            let routing = route_dep_class(DepRouteCtx {
+                kind: SolvableKind::Vdb,
+                class,
+                eapi_num,
+                cross_root: self.cross_root,
+                include_vdb_bdeps: self.with_bdeps,
+                deep_active: true,
+                in_complete_graph: false,
+                full_complete_graph: false,
+            });
+            if !routing.is_target_root() {
+                continue;
             }
-        }
-        for (class, raw) in raws {
+            debug_assert_eq!(
+                routing == DepRouting::FullRequire,
+                is_hard_unmerge_dep(class)
+            );
+            let raw = self.universe.vdb_effective_dep(idx, class);
             if raw.trim().is_empty() {
                 continue;
             }
-            match parse_dep_expr(raw) {
+            match parse_dep_expr(&raw) {
                 Ok(mut parsed) => {
-                    rewrite_dep_expr(self.updates.for_repo(pkg_repo), &mut parsed);
+                    rewrite_dep_expr(self.universe.updates.for_repo(pkg_repo), &mut parsed);
                     let grounded = ground_dep_expr(&parsed, &enabled);
                     let source = RevSource::Pkg { idx, class };
                     self.apply_grounded_exprs(&source, &grounded);
@@ -865,8 +843,9 @@ fn parse_atom_list(
         if let Some(set_name) = trimmed.strip_prefix('@') {
             let mut visited = HashSet::new();
             let mut expanded = ExpandedSet::default();
-            expand_set(
+            expand_set_with_updates(
                 config,
+                updates,
                 vdb,
                 set_name,
                 &mut visited,

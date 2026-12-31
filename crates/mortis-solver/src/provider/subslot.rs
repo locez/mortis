@@ -2,24 +2,24 @@
 //! preservation, lazy `Condition` construction, and installed `virtual/libc`
 //! discovery.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
-use mortis_pms::{Blocker, Cpn, Cpv, DepAtom, DepExpr, SlotDep, Version, parse_dep_expr};
-use mortis_store::use_eval::UseEvaluator;
-use mortis_store::vdb::{VdbIndex, VdbPkg};
+use mortis_pms::{Blocker, Cpn, DepAtom, DepExpr, SlotDep, Version, parse_dep_expr};
+use mortis_store::vdb::VdbIndex;
 use resolvo::{
-    Condition, ConditionId, ConditionalRequirement, Interner, LogicalOperator, Requirement,
-    SolvableId, VersionSetId,
+    Condition, ConditionId, ConditionalRequirement, DenseIndex, Interner, LogicalOperator, NameId,
+    Requirement, SolvableId, VersionSetId,
 };
 
-use super::broot::depend_targets_broot;
-use super::{CandidateMeta, PortageProvider, SolverData};
+use super::super::policy::disposition::BeatsVdbQuery;
+use super::{CandidateMeta, PortageProvider, SolvableEntry};
 use crate::intern::VersionSetKey;
-use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi};
-use crate::updates::{
-    IndexedUpdates, ScopedUpdates, canonical_vdb_idx, rewrite_dep_expr,
-    vdb_indices_for_effective_cpn,
+use crate::model::{
+    DepClass, GroundedAtom, GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi,
 };
+use crate::policy::routing::{DepRouteCtx, SolvableKind, parse_eapi_num, route_dep_class};
+use crate::universe::PortageUniverse;
+use crate::updates::{IndexedUpdates, ScopedUpdates, rewrite_dep_expr};
 
 /// One concrete bound `:slot/subslot=` dependency atom on a target `(Cpn, Slot)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -77,11 +77,7 @@ impl VdbSubslotBinding {
 }
 
 struct BindingScanCtx<'a> {
-    data: &'a SolverData,
-    updates: &'a ScopedUpdates,
-    profile_iuse: &'a BTreeSet<String>,
-    provided_cpvs: &'a [Cpv],
-    vdb_effective_by_cpn: Option<&'a HashMap<Cpn, Vec<usize>>>,
+    universe: &'a PortageUniverse<'a>,
     subslots_by_slot: &'a HashMap<(Cpn, String), HashSet<String>>,
     vdb_ver_by_slot: &'a HashMap<(Cpn, String), Version>,
     max_ver_by_cpn_slot: &'a HashMap<Cpn, HashMap<String, Version>>,
@@ -141,25 +137,29 @@ impl BindingScanCtx<'_> {
     }
 
     fn is_provided(&self, atom: &GroundedAtom) -> bool {
-        self.provided_cpvs.iter().any(|cpv| atom.matches_cpv(cpv))
+        self.universe
+            .provided_cpvs
+            .iter()
+            .any(|cpv| atom.matches_cpv(cpv))
     }
 
     fn atom_satisfied_in_vdb(&self, atom: &GroundedAtom) -> bool {
         if atom.blocker.is_blocker() || self.is_provided(atom) {
             return true;
         }
-        vdb_indices_for_effective_cpn(&self.data.vdb, self.vdb_effective_by_cpn, &atom.cpn)
+        self.universe
+            .vdb_indices_for_cpn(&atom.cpn)
             .iter()
             .any(|&vi| {
-                let p = &self.data.vdb.packages[vi];
-                let (cpv, slot) = self.updates.effective_vdb_cpv_slot(p);
-                let (eff_iuse, enabled) = built_vdb_use_sets(p, self.profile_iuse);
+                let p = &self.universe.vdb.packages[vi];
+                let (cpv, slot) = self.universe.effective_vdb_cpv_slot(vi);
+                let built = self.universe.effective_vdb_use(vi);
                 atom.matches_full(
                     &cpv,
                     &slot,
                     (!p.repo.is_empty()).then_some(p.repo.as_str()),
-                    &eff_iuse,
-                    &enabled,
+                    &built.iuse_effective,
+                    &built.enabled,
                 )
             })
     }
@@ -292,13 +292,8 @@ fn record_max_slot_ver(
 /// Extracts active bound `:=` sub-slot dependencies from canonical installed
 /// VDB packages without flattening disjunctive `|| ( a:0/1= b )` expressions
 /// into unconditional conjunctions.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn collect_subslot_bindings(
-    data: &SolverData,
-    updates: &ScopedUpdates,
-    evaluator: &UseEvaluator,
-    provided_cpvs: &[Cpv],
-    vdb_effective_by_cpn: Option<&HashMap<Cpn, Vec<usize>>>,
+    universe: &PortageUniverse<'_>,
     include_vdb_bdeps: bool,
     cross_root: bool,
     track_new_slots: bool,
@@ -307,8 +302,8 @@ pub(super) fn collect_subslot_bindings(
     let mut vdb_ver_by_slot: HashMap<(Cpn, String), Version> = HashMap::new();
     let mut max_ver_by_cpn_slot: HashMap<Cpn, HashMap<String, Version>> = HashMap::new();
 
-    for (vdb_idx, p) in data.vdb.packages.iter().enumerate() {
-        let (cpv, slot) = updates.effective_vdb_cpv_slot(p);
+    for (vdb_idx, _) in universe.vdb.packages.iter().enumerate() {
+        let (cpv, slot) = universe.effective_vdb_cpv_slot(vdb_idx);
         let cpn = cpv.cpn();
         subslots_by_slot
             .entry((cpn.clone(), slot.slot.clone()))
@@ -321,14 +316,12 @@ pub(super) fn collect_subslot_bindings(
                 slot.slot.clone(),
                 cpv.version.clone(),
             );
-            if canonical_vdb_idx(&data.vdb, updates, vdb_effective_by_cpn, &cpn, &slot.slot)
-                == Some(vdb_idx)
-            {
+            if universe.canonical_vdb_idx(&cpn, &slot.slot) == Some(vdb_idx) {
                 vdb_ver_by_slot.insert((cpn, slot.slot), cpv.version);
             }
         }
     }
-    for p in &data.repos.packages {
+    for p in &universe.repos.packages {
         subslots_by_slot
             .entry((p.cpn.clone(), p.slot.slot.clone()))
             .or_default()
@@ -342,8 +335,8 @@ pub(super) fn collect_subslot_bindings(
             );
         }
     }
-    for p in &data.binpkgs.packages {
-        let (cpv, slot) = updates.effective_binpkg_cpv_slot(p);
+    for p in &universe.binpkgs.packages {
+        let (cpv, slot) = universe.updates.effective_binpkg_cpv_slot(p);
         let cpn = cpv.cpn();
         subslots_by_slot
             .entry((cpn.clone(), slot.slot.clone()))
@@ -354,13 +347,8 @@ pub(super) fn collect_subslot_bindings(
         }
     }
 
-    let profile_iuse = evaluator.profile_iuse_effective();
     let scan = BindingScanCtx {
-        data,
-        updates,
-        profile_iuse,
-        provided_cpvs,
-        vdb_effective_by_cpn,
+        universe,
         subslots_by_slot: &subslots_by_slot,
         vdb_ver_by_slot: &vdb_ver_by_slot,
         max_ver_by_cpn_slot: &max_ver_by_cpn_slot,
@@ -370,44 +358,47 @@ pub(super) fn collect_subslot_bindings(
     let mut bindings = Vec::new();
     let mut by_idx: HashMap<usize, Vec<usize>> = HashMap::new();
 
-    for (vdb_idx, vdb) in data.vdb.packages.iter().enumerate() {
-        let (eff_cpv, eff_slot) = updates.effective_vdb_cpv_slot(vdb);
+    for (vdb_idx, vdb) in universe.vdb.packages.iter().enumerate() {
+        let (eff_cpv, eff_slot) = universe.effective_vdb_cpv_slot(vdb_idx);
         let eff_cpn = eff_cpv.cpn();
-        if canonical_vdb_idx(
-            &data.vdb,
-            updates,
-            vdb_effective_by_cpn,
-            &eff_cpn,
-            &eff_slot.slot,
-        ) != Some(vdb_idx)
-        {
+        if universe.canonical_vdb_idx(&eff_cpn, &eff_slot.slot) != Some(vdb_idx) {
             continue;
         }
         let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
-        let vdb_updates = updates.for_repo(vdb_repo);
-        let (_, enabled) = built_vdb_use_sets(vdb, profile_iuse);
+        let vdb_updates = universe.updates.for_repo(vdb_repo);
+        let vdb_use = universe.effective_vdb_use(vdb_idx);
         let mut seen: HashSet<Vec<Vec<BoundSubslotDep>>> = HashSet::new();
-        let mut raws = vec![&vdb.rdepend, &vdb.pdepend];
-        if !cross_root {
-            raws.push(&vdb.idepend);
-        }
-        if include_vdb_bdeps {
-            if !depend_targets_broot(&data.config, &vdb.eapi) {
-                raws.push(&vdb.depend);
-            }
-            if !cross_root {
-                raws.push(&vdb.bdepend);
-            }
-        }
-        for raw in raws {
+        let eapi_num = parse_eapi_num(&vdb.eapi);
+        let raws = [
+            (DepClass::Rdepend, &vdb.rdepend),
+            (DepClass::Pdepend, &vdb.pdepend),
+            (DepClass::Idepend, &vdb.idepend),
+            (DepClass::Depend, &vdb.depend),
+            (DepClass::Bdepend, &vdb.bdepend),
+        ];
+        for (class, raw) in raws {
             if !raw.contains('=') || !raw.contains('/') {
+                continue;
+            }
+            if !route_dep_class(DepRouteCtx {
+                kind: SolvableKind::Vdb,
+                class,
+                eapi_num,
+                cross_root,
+                include_vdb_bdeps,
+                deep_active: false,
+                in_complete_graph: false,
+                full_complete_graph: false,
+            })
+            .is_target_root()
+            {
                 continue;
             }
             let Ok(mut expr) = parse_dep_expr(raw) else {
                 continue;
             };
             rewrite_dep_expr(vdb_updates, &mut expr);
-            let grounded = ground_dep_expr(&expr, &enabled);
+            let grounded = ground_dep_expr(&expr, &vdb_use.enabled);
             let mut found = Vec::new();
             scan.collect_bindings_from_exprs(&grounded, &mut found);
             for branches in found {
@@ -426,28 +417,6 @@ pub(super) fn collect_subslot_bindings(
     }
 
     (bindings, by_idx)
-}
-
-/// Computes `(iuse_effective, enabled)` for an installed VDB package matching
-/// Portage 3.0.83 (`portage/dbapi/vartree.py:80-105`, `dbapi/__init__.py:240-279`):
-/// ignores stale on-disk `IUSE_EFFECTIVE` and unions explicit `IUSE`, current
-/// profile `IUSE_EFFECTIVE`, and (for EAPI 5+) the built `USE` set.
-pub(super) fn built_vdb_use_sets(
-    vdb: &VdbPkg,
-    profile_iuse: &BTreeSet<String>,
-) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut eff_iuse: BTreeSet<String> = vdb.iuse.iter().map(|e| e.flag.clone()).collect();
-    eff_iuse.extend(profile_iuse.iter().cloned());
-    if vdb.eapi.parse::<u32>().unwrap_or(0) >= 5 {
-        eff_iuse.extend(vdb.use_enabled.iter().cloned());
-    }
-    let enabled: BTreeSet<String> = vdb
-        .use_enabled
-        .iter()
-        .filter(|f| eff_iuse.contains(*f))
-        .cloned()
-        .collect();
-    (eff_iuse, enabled)
 }
 
 impl PortageProvider<'_> {
@@ -578,6 +547,7 @@ impl PortageProvider<'_> {
         vdb_idx: usize,
     ) -> bool {
         let vdb_meta = self.cached_vdb_meta(vdb_idx);
+        let cross_root = self.is_cross_root();
         let mut saw_candidate = false;
 
         for (repo_idx, meta) in self.visible_repo_candidates(dep_cpn, Some(dep_slot)) {
@@ -585,17 +555,31 @@ impl PortageProvider<'_> {
                 continue;
             }
             saw_candidate = true;
-            let pkg = &self.data.repos.packages[repo_idx];
-            let pkg_updates = self.updates.for_repo(Some(&pkg.repo));
+            let pkg = &self.universe.repos.packages[repo_idx];
+            let pkg_updates = self.universe.updates.for_repo(Some(&pkg.repo));
+            let eapi_num = parse_eapi_num(&pkg.eapi);
             let blocks = [
-                &pkg.bdepend,
-                &pkg.depend,
-                &pkg.idepend,
-                &pkg.rdepend,
-                &pkg.pdepend,
+                (DepClass::Bdepend, &pkg.bdepend),
+                (DepClass::Depend, &pkg.depend),
+                (DepClass::Idepend, &pkg.idepend),
+                (DepClass::Rdepend, &pkg.rdepend),
+                (DepClass::Pdepend, &pkg.pdepend),
             ]
             .into_iter()
-            .any(|raw| {
+            .filter(|(class, _)| {
+                route_dep_class(DepRouteCtx {
+                    kind: SolvableKind::Ebuild,
+                    class: *class,
+                    eapi_num,
+                    cross_root,
+                    include_vdb_bdeps: false,
+                    deep_active: false,
+                    in_complete_graph: false,
+                    full_complete_graph: false,
+                })
+                .is_target_root()
+            })
+            .any(|(_, raw)| {
                 raw.contains('!')
                     && parse_dep_expr(raw).is_ok_and(|mut expr| {
                         rewrite_dep_expr(pkg_updates, &mut expr);
@@ -614,20 +598,38 @@ impl PortageProvider<'_> {
                 continue;
             }
             saw_candidate = true;
-            let pkg = &self.data.binpkgs.packages[binpkg_idx];
+            let pkg = &self.universe.binpkgs.packages[binpkg_idx];
             let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
-            let pkg_updates = self.updates.for_repo(pkg_repo);
-            let blocks = [&pkg.idepend, &pkg.rdepend, &pkg.pdepend]
-                .into_iter()
-                .any(|raw| {
-                    raw.contains('!')
-                        && parse_dep_expr(raw).is_ok_and(|mut expr| {
-                            rewrite_dep_expr(pkg_updates, &mut expr);
-                            let grounded =
-                                ground_dep_expr_for_eapi(&expr, &meta.eff_use.enabled, &pkg.eapi);
-                            exprs_block_meta(&grounded, &vdb_meta)
-                        })
-                });
+            let pkg_updates = self.universe.updates.for_repo(pkg_repo);
+            let eapi_num = parse_eapi_num(&pkg.eapi);
+            let blocks = [
+                (DepClass::Idepend, &pkg.idepend),
+                (DepClass::Rdepend, &pkg.rdepend),
+                (DepClass::Pdepend, &pkg.pdepend),
+            ]
+            .into_iter()
+            .filter(|(class, _)| {
+                route_dep_class(DepRouteCtx {
+                    kind: SolvableKind::Binpkg,
+                    class: *class,
+                    eapi_num,
+                    cross_root,
+                    include_vdb_bdeps: false,
+                    deep_active: false,
+                    in_complete_graph: false,
+                    full_complete_graph: false,
+                })
+                .is_target_root()
+            })
+            .any(|(_, raw)| {
+                raw.contains('!')
+                    && parse_dep_expr(raw).is_ok_and(|mut expr| {
+                        rewrite_dep_expr(pkg_updates, &mut expr);
+                        let grounded =
+                            ground_dep_expr_for_eapi(&expr, &meta.eff_use.enabled, &pkg.eapi);
+                        exprs_block_meta(&grounded, &vdb_meta)
+                    })
+            });
             if !blocks {
                 return false;
             }
@@ -753,6 +755,92 @@ impl PortageProvider<'_> {
                 }
             }
         }
+    }
+
+    /// Finds any speculative sub-slot rebuilds whose bound `:=` deps turned out
+    /// satisfied in `solution` (e.g. dep held back by an orphan) and returns
+    /// constraints pinning those slots back to their installed `Vdb` solvable.
+    pub(super) fn find_unneeded_speculative_rebuild_pins(
+        &self,
+        solution: &[SolvableId],
+    ) -> Vec<VersionSetId> {
+        let mut st = self.state.borrow_mut();
+        let mut solved_subslots: HashMap<(Cpn, String), String> = HashMap::new();
+        for &sid in solution {
+            if let Some(m) = st.meta.get(&sid) {
+                solved_subslots.insert(
+                    (m.cpv.cpn(), m.slot.slot.clone()),
+                    m.slot.effective_subslot().to_owned(),
+                );
+            }
+        }
+
+        let mut to_pin: Vec<(NameId, SolvableId)> = Vec::new();
+        for &sid in solution {
+            let Some(cur_meta) = st.meta.get(&sid) else {
+                continue;
+            };
+            if cur_meta.is_vdb {
+                continue;
+            }
+            let name_id = st.arena.solvables[sid.to_index()].name();
+            let Some(slot_cands) = st.slot_candidates.get(&name_id) else {
+                continue;
+            };
+            let Some(vdb_sid) =
+                slot_cands.candidates.iter().copied().find(|s| {
+                    matches!(st.arena.solvables[s.to_index()], SolvableEntry::Vdb { .. })
+                })
+            else {
+                continue;
+            };
+            let Some(vdb_meta) = st.meta.get(&vdb_sid) else {
+                continue;
+            };
+            let SolvableEntry::Vdb { vdb_idx, .. } = st.arena.solvables[vdb_sid.to_index()] else {
+                continue;
+            };
+            let beats_query = BeatsVdbQuery {
+                cand_sid: Some(sid),
+                cand_version: &cur_meta.cpv.version,
+                cand_is_binpkg: cur_meta.is_binpkg,
+                cand_build_time: cur_meta.build_time,
+                vdb_version: &vdb_meta.cpv.version,
+                vdb_build_time: vdb_meta.build_time,
+                highest_visible_ebuild: self.highest_visible_ebuild_for_rebuilt(
+                    &st,
+                    &slot_cands.candidates,
+                    Some(vdb_meta),
+                ),
+                rebuilt_binaries_timestamp: self.request.rebuilt_binaries_timestamp,
+            };
+            if vdb_meta.excluded.is_some()
+                || !vdb_meta
+                    .vdb_disposition
+                    .is_only_speculative_for(&beats_query)
+                || cur_meta.cpv != vdb_meta.cpv
+                || !cur_meta.slot.same_effective(&vdb_meta.slot)
+            {
+                continue;
+            }
+            let any_bound_broken = self.vdb_bindings_by_idx.get(&vdb_idx).is_some_and(|idxs| {
+                idxs.iter()
+                    .any(|&bi| self.subslot_bindings[bi].is_broken(&solved_subslots))
+            });
+            if !any_bound_broken {
+                to_pin.push((name_id, vdb_sid));
+            }
+        }
+
+        to_pin
+            .into_iter()
+            .map(|(name, vdb_sid)| {
+                st.arena.intern_vs(VersionSetKey::PinBranches {
+                    name,
+                    allowed: vec![vdb_sid],
+                })
+            })
+            .collect()
     }
 }
 

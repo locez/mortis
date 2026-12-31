@@ -48,6 +48,8 @@ fn base_resolve() -> ResolveArgs {
         no_hooks: false,
         tree: false,
         backtrack: None,
+        dump_snapshot: None,
+        raw_paths: false,
     }
 }
 
@@ -64,6 +66,8 @@ fn base_prune() -> PruneArgs {
         color: ColorChoice::Auto,
         explicit: ExplicitFlags::default(),
         no_hooks: false,
+        dump_snapshot: None,
+        raw_paths: false,
     }
 }
 

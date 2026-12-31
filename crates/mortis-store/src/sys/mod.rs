@@ -3,5 +3,6 @@
 
 pub mod env_scrub;
 pub mod pgrp;
+pub mod redact;
 pub mod root_path;
 pub mod safe_fs;

@@ -51,6 +51,7 @@ use std::path::PathBuf;
 use lexopt::prelude::*;
 use mortis_plan::{ExecOptions, ResolveRequest};
 
+use crate::cmd_replay::{ReplayArgs, parse_replay};
 use crate::default_opts::ExplicitFlags;
 use crate::flag_spec::HelpTopic;
 use crate::hook_exec::{AutounmaskContinue, AutounmaskOptions};
@@ -198,6 +199,10 @@ pub(crate) struct ResolveArgs {
     pub(crate) tree: bool,
     /// Explicit CLI `--backtrack=<N>` (compat no-op with stderr SAT notice).
     pub(crate) backtrack: Option<usize>,
+    /// Optional path to write a sanitized offline `ResolveSnapshot` bundle (`--dump-snapshot`).
+    pub(crate) dump_snapshot: Option<PathBuf>,
+    /// Retain real host paths inside `--dump-snapshot` bundles (`--raw-paths`).
+    pub(crate) raw_paths: bool,
 }
 
 /// `mortis weave` / `mortis upgrade` options.
@@ -250,6 +255,8 @@ pub(crate) enum Command {
     Sync(SyncArgs),
     /// `mortis resolve ...`
     Resolve(ResolveArgs),
+    /// `mortis replay ...`
+    Replay(ReplayArgs),
     /// `mortis weave ...` / `mortis upgrade ...`
     Weave(WeaveArgs),
     /// `mortis prune ...` / `mortis -c ...` / `mortis --depclean ...`
@@ -487,6 +494,9 @@ fn parse_inner(raw: Vec<OsString>) -> Result<Command, lexopt::Error> {
     if first == "resolve" {
         return parse_resolve(lexopt::Parser::from_args(raw.into_iter().skip(1)));
     }
+    if first == "replay" {
+        return parse_replay(lexopt::Parser::from_args(raw.into_iter().skip(1)));
+    }
     if first == "weave" {
         return parse_weave(lexopt::Parser::from_args(raw.into_iter().skip(1)), false);
     }
@@ -650,6 +660,8 @@ fn parse_resolve(parser: lexopt::Parser) -> Result<Command, lexopt::Error> {
                 no_hooks: r.no_hooks,
                 tree: r.tree,
                 backtrack: r.backtrack,
+                dump_snapshot: r.dump_snapshot,
+                raw_paths: r.raw_paths,
             }))
         }
     }

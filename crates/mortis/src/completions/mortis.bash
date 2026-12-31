@@ -13,7 +13,7 @@ _mortis() {
                 COMPREPLY=( $(compgen -d -- "$cur") )
                 return 0
                 ;;
-            --plan)
+            --plan|--dump-snapshot)
                 COMPREPLY=( $(compgen -f -- "$cur") )
                 return 0
                 ;;
@@ -24,7 +24,7 @@ _mortis() {
             COMPREPLY=( $(compgen -d -- "$cur") )
             return 0
             ;;
-        --plan)
+        --plan|--dump-snapshot)
             COMPREPLY=( $(compgen -f -- "$cur") )
             return 0
             ;;
@@ -36,14 +36,14 @@ _mortis() {
             COMPREPLY=( $(compgen -d -P "$pfx" -- "$val") )
             return 0
             ;;
-        --plan=*)
+        --plan=*|--dump-snapshot=*)
             local pfx="${cur%%=*}="
             local val="${cur#*=}"
             COMPREPLY=( $(compgen -f -P "$pfx" -- "$val") )
             return 0
             ;;
     esac
-    if (( COMP_CWORD >= 2 )) && [[ "${COMP_WORDS[1]}" == "belongs" && "$cur" != -* && "$prev" != "--color" && "$prev" != "=" ]]; then
+    if (( COMP_CWORD >= 2 )) && [[ ( "${COMP_WORDS[1]}" == "belongs" || "${COMP_WORDS[1]}" == "replay" ) && "$cur" != -* && "$prev" != "--color" && "$prev" != "=" ]]; then
         COMPREPLY=( $(compgen -f -- "$cur") )
         return 0
     fi

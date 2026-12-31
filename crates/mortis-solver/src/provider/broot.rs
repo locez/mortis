@@ -1,9 +1,8 @@
-//! Cross-root (`ROOT != /`) build-host `BROOT` VDB loader and
-//! `BDEPEND`/`IDEPEND` satisfaction checks (D-03).
+//! Cross-root (`ROOT != /`) build-host `BROOT` VDB loader (Phase 0) and pure
+//! Phase-1 `BDEPEND`/`IDEPEND` satisfaction checks (`PROJ-04`, `DEP-01..02`).
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 
 use mortis_plan::PlanError;
 use mortis_pms::Cpn;
@@ -11,8 +10,9 @@ use mortis_store::config::PortageConfig;
 use mortis_store::use_eval::UseEvaluator;
 use mortis_store::vdb::{VdbIndex, load_vdb};
 
-use super::subslot::built_vdb_use_sets;
-use crate::model::{GroundedAtom, GroundedExpr};
+use crate::model::{DepClass, GroundedAtom, GroundedExpr};
+use crate::policy::routing::{DepRouteCtx, SolvableKind, parse_eapi_num, route_dep_class};
+use crate::universe::compute_built_use_sets;
 use crate::updates::{ScopedUpdates, build_effective_vdb_index, vdb_indices_for_effective_cpn};
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -63,14 +63,7 @@ pub(crate) fn broot_eroot(config: &PortageConfig) -> PathBuf {
 }
 
 /// Returns `true` when `config` targets a cross-root whose build host
-/// [`broot_eroot`] differs from `config.eroot()`.
-///
-/// - When `config.broot` is explicitly set, cross-root is active iff
-///   `normalize(config.broot) != normalize(config.eroot())`.
-/// - When `config.broot` is `None`, `ROOT == /` (including single-root Gentoo
-///   Prefix via `PORTAGE_OVERRIDE_EPREFIX` / `EPREFIX`) is NOT cross-root,
-///   whereas any `ROOT != /` (even when `config.root == config.config_root`)
-///   IS cross-root whenever host `broot_eroot(config) != config.eroot()`.
+/// [`broot_eroot`] differs from `config.eroot()` (`PROJ-04`).
 pub(crate) fn is_cross_root(config: &PortageConfig) -> bool {
     let eroot = normalize_path(&config.eroot());
     if let Some(explicit) = config
@@ -86,44 +79,46 @@ pub(crate) fn is_cross_root(config: &PortageConfig) -> bool {
     broot_eroot(config) != eroot
 }
 
-/// Returns `true` when build-time `DEPEND` for an `eapi` package targets host
-/// `BROOT` rather than target `ROOT` under cross-root (`ROOT != /`).
-///
-/// - Single-root (`!is_cross_root(config)`): always `false`.
-/// - Cross-root EAPI 0–6 (no `BDEPEND` in PMS; Portage `_emerge/depgraph.py:4238-4241`):
-///   `DEPEND` always targets host `BROOT` regardless of `SYSROOT`.
-/// - Cross-root EAPI 7+: kept on target `ROOT` until full `--sysroot` / `ESYSROOT`
-///   and multi-root `BROOT`/`SYSROOT` merge planning lands (`docs/COMPATIBILITY.md` §5;
-///   see `crates/mortis-solver/tests/binpkg_parity.rs`).
+/// Returns `true` when build-time `DEPEND` for an `eapi` ebuild targets host
+/// `BROOT` rather than target `ROOT` under cross-root (`DEP-02`).
 pub(crate) fn depend_targets_broot(config: &PortageConfig, eapi: &str) -> bool {
-    is_cross_root(config) && eapi.parse::<u32>().unwrap_or(0) < 7
+    route_dep_class(DepRouteCtx {
+        kind: SolvableKind::Ebuild,
+        class: DepClass::Depend,
+        eapi_num: parse_eapi_num(eapi),
+        cross_root: is_cross_root(config),
+        include_vdb_bdeps: false,
+        deep_active: false,
+        in_complete_graph: false,
+        full_complete_graph: false,
+    })
+    .is_host_broot()
 }
 
-/// Loads a fresh host `BROOT` VDB snapshot for `config` when cross-root is
-/// active, returning `None` for single-root resolutions.
-pub(crate) fn resolve_broot_vdb(
-    config: &PortageConfig,
-) -> Result<Option<Arc<VdbIndex>>, PlanError> {
+/// Phase-0 loader: loads a fresh host `BROOT` VDB snapshot for `config` when
+/// cross-root is active, returning `None` for single-root resolutions (`PROJ-04`).
+pub(crate) fn resolve_broot_vdb(config: &PortageConfig) -> Result<Option<VdbIndex>, PlanError> {
     if !is_cross_root(config) {
         return Ok(None);
     }
     let path = broot_eroot(config);
     let loaded = load_vdb(&path).map_err(|e| PlanError::Source(format!("broot vdb: {e}")))?;
-    Ok(Some(Arc::new(loaded)))
+    Ok(Some(loaded))
 }
 
-/// Pre-indexed view over host `BROOT` VDB used to check `BDEPEND`/`IDEPEND`
-/// during cross-root resolution without merging build tools into target `ROOT`.
+/// Pre-indexed pure Phase-1 view over host `BROOT` VDB (`snap.broot_vdb`) used
+/// to check `BDEPEND`/`IDEPEND` during cross-root resolution without touching
+/// disk or merging build tools into target `ROOT` (`PROJ-04`).
 #[derive(Debug)]
-pub(crate) struct BrootResolver {
+pub(crate) struct BrootResolver<'a> {
     broot_path: PathBuf,
-    vdb: Arc<VdbIndex>,
+    vdb: &'a VdbIndex,
     effective_by_cpn: Option<HashMap<Cpn, Vec<usize>>>,
 }
 
-impl BrootResolver {
-    pub(crate) fn new(broot_path: PathBuf, vdb: Arc<VdbIndex>, updates: &ScopedUpdates) -> Self {
-        let effective_by_cpn = build_effective_vdb_index(updates, &vdb);
+impl<'a> BrootResolver<'a> {
+    pub(crate) fn new(broot_path: PathBuf, vdb: &'a VdbIndex, updates: &ScopedUpdates) -> Self {
+        let effective_by_cpn = build_effective_vdb_index(updates, vdb);
         Self {
             broot_path,
             vdb,
@@ -140,11 +135,12 @@ impl BrootResolver {
     pub(crate) fn first_unsatisfied(
         &self,
         exprs: &[GroundedExpr],
+        config: &PortageConfig,
         updates: &ScopedUpdates,
         evaluator: &UseEvaluator,
     ) -> Option<String> {
         for expr in exprs {
-            if !self.satisfies_expr(expr, updates, evaluator) {
+            if !self.satisfies_expr(expr, config, updates, evaluator) {
                 return Some(format_grounded_expr(expr));
             }
         }
@@ -154,27 +150,29 @@ impl BrootResolver {
     fn satisfies_expr(
         &self,
         expr: &GroundedExpr,
+        config: &PortageConfig,
         updates: &ScopedUpdates,
         evaluator: &UseEvaluator,
     ) -> bool {
         match expr {
-            GroundedExpr::Atom(atom) => self.satisfies_atom(atom, updates, evaluator),
+            GroundedExpr::Atom(atom) => self.satisfies_atom(atom, config, updates, evaluator),
             GroundedExpr::AllOf(items) => items
                 .iter()
-                .all(|e| self.satisfies_expr(e, updates, evaluator)),
+                .all(|e| self.satisfies_expr(e, config, updates, evaluator)),
             GroundedExpr::AnyOf(branches) => branches
                 .iter()
-                .any(|e| self.satisfies_expr(e, updates, evaluator)),
+                .any(|e| self.satisfies_expr(e, config, updates, evaluator)),
         }
     }
 
     fn satisfies_atom(
         &self,
         atom: &GroundedAtom,
+        config: &PortageConfig,
         updates: &ScopedUpdates,
         evaluator: &UseEvaluator,
     ) -> bool {
-        let matched = self.matches_any_broot_pkg(atom, updates, evaluator);
+        let matched = self.matches_any_broot_pkg(atom, config, updates, evaluator);
         if atom.blocker.is_blocker() {
             // Blocker in BDEPEND/IDEPEND fails if a conflicting host package is installed.
             !matched
@@ -187,22 +185,28 @@ impl BrootResolver {
     fn matches_any_broot_pkg(
         &self,
         atom: &GroundedAtom,
+        config: &PortageConfig,
         updates: &ScopedUpdates,
         evaluator: &UseEvaluator,
     ) -> bool {
-        let profile_iuse = evaluator.profile_iuse_effective();
-        vdb_indices_for_effective_cpn(&self.vdb, self.effective_by_cpn.as_ref(), &atom.cpn)
+        vdb_indices_for_effective_cpn(self.vdb, self.effective_by_cpn.as_ref(), &atom.cpn)
             .iter()
             .any(|&vi| {
                 let pkg = &self.vdb.packages[vi];
                 let (eff_cpv, eff_slot) = updates.effective_vdb_cpv_slot(pkg);
-                let (eff_iuse, enabled) = built_vdb_use_sets(pkg, profile_iuse);
+                let built = compute_built_use_sets(
+                    config,
+                    evaluator,
+                    parse_eapi_num(&pkg.eapi),
+                    &pkg.iuse,
+                    &pkg.use_enabled,
+                );
                 atom.matches_full(
                     &eff_cpv,
                     &eff_slot,
                     (!pkg.repo.is_empty()).then_some(pkg.repo.as_str()),
-                    &eff_iuse,
-                    &enabled,
+                    &built.iuse_effective,
+                    &built.enabled,
                 )
             })
     }

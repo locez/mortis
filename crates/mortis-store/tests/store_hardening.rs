@@ -720,23 +720,29 @@ fn snapshot_invalidates_on_inplace_overwrite_git_index_volatile_eclass_and_chmod
     );
     let after_inplace = load_repos(&cfg).unwrap();
     assert_eq!(after_inplace.packages[0].description, "InPlace2");
+    assert!(warm_repo_snapshot(&tmp.0, &repo).unwrap());
 
-    // 2. `.git/index` mutation invalidates snapshot (new inode written).
-    let ino_before_idx = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&snap).unwrap());
+    // 2. `.git/index` mutation invalidates snapshot on read (verified via chmod 000 on md5-cache file).
+    let foo_path = tmp
+        .0
+        .join("repos/volatile-git/metadata/md5-cache/dev-libs/foo-1.0");
     tmp.write("repos/volatile-git/.git/index", "DIRC-v2-dirty");
-    let _ = load_repos(&cfg).unwrap();
-    let ino_after_idx = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&snap).unwrap());
-    assert_ne!(
-        ino_after_idx, ino_before_idx,
+    fs::set_permissions(&foo_path, fs::Permissions::from_mode(0o000)).unwrap();
+    let miss_idx = load_repos(&cfg).unwrap();
+    fs::set_permissions(&foo_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        !miss_idx.warnings.is_empty(),
         ".git/index edit must invalidate snapshot"
     );
+    assert!(warm_repo_snapshot(&tmp.0, &repo).unwrap());
 
     // 3. Volatile repo `eclass/` edit invalidates snapshot.
     tmp.write("repos/volatile-git/eclass/my.eclass", "# v2 updated\n");
-    let _ = load_repos(&cfg).unwrap();
-    let ino_after_eclass = std::os::unix::fs::MetadataExt::ino(&fs::metadata(&snap).unwrap());
-    assert_ne!(
-        ino_after_eclass, ino_after_idx,
+    fs::set_permissions(&foo_path, fs::Permissions::from_mode(0o000)).unwrap();
+    let miss_eclass = load_repos(&cfg).unwrap();
+    fs::set_permissions(&foo_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        !miss_eclass.warnings.is_empty(),
         "volatile eclass edit must invalidate snapshot"
     );
 }

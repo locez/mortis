@@ -465,11 +465,13 @@ fn matches_query(cpn: &Cpn, exact_cpn: Option<&Cpn>, bare_name: Option<&str>) ->
 /// Loads ebuild metadata for every repository in `config` in parallel using
 /// `std::thread::scope`.
 ///
-/// Repositories providing `<repo>/metadata/md5-cache` use the fast cache-only
-/// path with zero `.ebuild` disk walks, backed by a transparent self-invalidating
-/// columnar binary snapshot under `<config_root>/var/cache/mortis/` (bypassed
-/// when `MORTIS_NO_REPO_CACHE=1`). Repositories without `md5-cache` (common on
-/// overlays) walk `<repo>/<cat>/<pn>/<pf>.ebuild`, load fresh
+/// **Strictly read-only:** never creates or mutates `repo-index-*.bin` or
+/// `<config_root>/var/cache/mortis/`. Repositories providing
+/// `<repo>/metadata/md5-cache` hit any valid pre-warmed columnar binary
+/// snapshot created by [`warm_repo_cache`] or [`warm_repo_snapshot`] (bypassed
+/// when `MORTIS_NO_REPO_CACHE=1`), falling back to a parallel `md5-cache` scan
+/// on miss. Repositories without `md5-cache` (common on overlays) walk
+/// `<repo>/<cat>/<pn>/<pf>.ebuild`, load fresh
 /// `/var/cache/edb/dep/<repo_location>` entries (verified by `_md5_` or mtime
 /// fallback), and record missing or stale ebuilds in
 /// [`RepoIndex::uncached_by_cpn`] for lazy hydration via [`EbuildHydrator`].
@@ -480,11 +482,12 @@ pub fn load_repos(config: &PortageConfig) -> Result<RepoIndex, StoreError> {
 /// Loads summary ebuild metadata (`cpv`, `cpn`, `repo`, `slot`, `keywords`,
 /// `description`) across all repositories for fast search queries.
 ///
-/// On a snapshot hit, reads ONLY the header, metadata, and hot
-/// summary chunks in parallel (skipping cold detail chunks completely), leaving
-/// cold fields (`eapi`, `iuse`, dependency strings, `homepage`, `license`, etc.)
-/// empty. On a snapshot miss or for uncached overlays, falls back seamlessly to
-/// the normal parallel scan and writes the snapshot when eligible.
+/// **Strictly read-only:** on a pre-warmed snapshot hit, reads ONLY the
+/// header, metadata, and hot summary chunks in parallel (skipping cold detail
+/// chunks completely), leaving cold fields (`eapi`, `iuse`, dependency strings,
+/// `homepage`, `license`, etc.) empty. On a snapshot miss or for uncached
+/// overlays, falls back seamlessly to a read-only parallel scan without
+/// writing any snapshot files.
 pub fn load_repos_summary(config: &PortageConfig) -> Result<RepoIndex, StoreError> {
     load_repos_inner(config, LoadMode::Summary).map(|(index, _)| index)
 }
@@ -494,10 +497,10 @@ pub fn load_repos_summary(config: &PortageConfig) -> Result<RepoIndex, StoreErro
 /// `Some`), while also returning all repository CPNs in
 /// [`ShowRepoLoad::all_cpns`] for fuzzy suggestions.
 ///
-/// On a snapshot hit, reads ONLY the header, metadata, TOCs, and the
-/// specific hot + cold chunk(s) containing matching packages. On a snapshot
-/// miss or for uncached overlays, falls back seamlessly and populates the
-/// snapshot when eligible.
+/// **Strictly read-only:** on a pre-warmed snapshot hit, reads ONLY the
+/// header, metadata, TOCs, and the specific hot + cold chunk(s) containing
+/// matching packages. On a snapshot miss or for uncached overlays, falls back
+/// seamlessly to a read-only scan without writing any snapshot files.
 pub fn load_repos_for_query(
     config: &PortageConfig,
     exact_cpn: Option<&Cpn>,
@@ -524,8 +527,6 @@ fn load_repos_inner(
     let mut warnings = Vec::new();
     let mut cached_repos: Vec<Option<CachedRepoHit>> =
         (0..config.repos.len()).map(|_| None).collect();
-    let mut pending_snapshots: Vec<Option<snapshot::RepoFingerprint>> =
-        vec![None; config.repos.len()];
     let mut fast_repo_orders: Vec<usize> = Vec::new();
     let mut fast_tree_repos: Vec<String> = Vec::new();
     let mut repo_freshness_meta: HashMap<String, RepoFreshnessMeta> = HashMap::new();
@@ -589,7 +590,6 @@ fn load_repos_inner(
                             },
                         });
                     }
-                    pending_snapshots[repo_order] = Some(*fp);
                 } else {
                     let cats = list_subdirs(&md5_cache, false)?;
                     for (category, cat_cache_dir) in cats {
@@ -679,7 +679,7 @@ fn load_repos_inner(
     let mut uncached_by_cpn: HashMap<Cpn, Vec<UncachedEbuild>> = HashMap::new();
     let mut chunks_iter = collected.into_iter().peekable();
 
-    for (repo_order, repo) in config.repos.iter().enumerate() {
+    for (repo_order, _repo) in config.repos.iter().enumerate() {
         if let Some(hit) = cached_repos[repo_order].take() {
             match hit {
                 CachedRepoHit::Payload(mut payload) => {
@@ -700,57 +700,26 @@ fn load_repos_inner(
             bare_name,
         } = mode
         {
-            let mut repo_pkgs = Vec::new();
-            let mut repo_uncached = Vec::new();
-            let mut repo_warnings = Vec::new();
-            let mut repo_had_io_error = false;
-            while let Some(mut chunk) = chunks_iter.next_if(|c| c.repo_order == repo_order) {
-                repo_had_io_error |= chunk.had_io_error;
-                repo_pkgs.append(&mut chunk.packages);
-                repo_uncached.append(&mut chunk.uncached);
-                repo_warnings.extend(chunk.warnings);
-            }
-            if let Some(fp) = pending_snapshots[repo_order].take()
-                && repo_uncached.is_empty()
-                && !repo_had_io_error
-            {
-                let _ = snapshot::write_snapshot(
-                    &config.config_root,
-                    &fp,
-                    &repo.location,
-                    &repo_pkgs,
-                    &repo_warnings,
-                );
-            }
-            for pkg in repo_pkgs {
-                all_cpns.push(pkg.cpn.clone());
-                if matches_query(&pkg.cpn, exact_cpn, bare_name) {
-                    packages.push(pkg);
+            while let Some(chunk) = chunks_iter.next_if(|c| c.repo_order == repo_order) {
+                for pkg in chunk.packages {
+                    all_cpns.push(pkg.cpn.clone());
+                    if matches_query(&pkg.cpn, exact_cpn, bare_name) {
+                        packages.push(pkg);
+                    }
                 }
-            }
-            for item in repo_uncached {
-                let cpn = item.cpv.cpn();
-                all_cpns.push(cpn.clone());
-                if matches_query(&cpn, exact_cpn, bare_name) {
-                    uncached_by_cpn.entry(cpn).or_default().push(item);
+                for item in chunk.uncached {
+                    let cpn = item.cpv.cpn();
+                    all_cpns.push(cpn.clone());
+                    if matches_query(&cpn, exact_cpn, bare_name) {
+                        uncached_by_cpn.entry(cpn).or_default().push(item);
+                    }
                 }
+                warnings.extend(chunk.warnings);
             }
-            warnings.extend(repo_warnings);
             continue;
         }
 
-        let pkg_start = packages.len();
-        let warn_start = warnings.len();
-        let mut repo_had_uncached = false;
-        let mut repo_had_io_error = false;
-
         while let Some(mut chunk) = chunks_iter.next_if(|c| c.repo_order == repo_order) {
-            if !chunk.uncached.is_empty() {
-                repo_had_uncached = true;
-            }
-            if chunk.had_io_error {
-                repo_had_io_error = true;
-            }
             packages.append(&mut chunk.packages);
             for item in chunk.uncached {
                 uncached_by_cpn
@@ -759,19 +728,6 @@ fn load_repos_inner(
                     .push(item);
             }
             warnings.extend(chunk.warnings);
-        }
-
-        if let Some(fp) = pending_snapshots[repo_order].take()
-            && !repo_had_uncached
-            && !repo_had_io_error
-        {
-            let _ = snapshot::write_snapshot(
-                &config.config_root,
-                &fp,
-                &repo.location,
-                &packages[pkg_start..],
-                &warnings[warn_start..],
-            );
         }
     }
 
@@ -821,6 +777,37 @@ fn load_repos_inner(
     Ok((index, all_cpns))
 }
 
+/// Explicitly warms (writes or refreshes) compact columnar binary snapshots
+/// under `<config.config_root>/var/cache/mortis/` for every configured
+/// repository eligible for the fast `md5-cache` path (skipping volatile
+/// overlays and non-`md5-dict` repos).
+///
+/// This is the Phase-0 counterpart to the strictly read-only [`load_repos`],
+/// [`load_repos_summary`], and [`load_repos_for_query`] loaders. Returns the
+/// number of repositories whose binary snapshot was written cleanly.
+pub fn warm_repo_cache(config: &PortageConfig) -> Result<usize, StoreError> {
+    if snapshot::repo_cache_disabled() || config.config_root.as_os_str().is_empty() {
+        return Ok(0);
+    }
+    if !snapshot::can_write_snapshot_root(&config.config_root) {
+        return Ok(0);
+    }
+    let allowed_categories = load_configured_categories(config)?;
+    let mut warmed = 0usize;
+    for repo in &config.repos {
+        if let RepoFastDecision::Fast {
+            md5_cache,
+            fp: Some(fp),
+            ..
+        } = inspect_repo_fast_path(config, repo, allowed_categories.as_ref(), true)?
+            && warm_repo_snapshot_from_fp(&config.config_root, repo, &md5_cache, &fp)
+        {
+            warmed += 1;
+        }
+    }
+    Ok(warmed)
+}
+
 /// Scans a single repository's `metadata/md5-cache` directory and writes or
 /// refreshes its compact binary snapshot under `<config_root>/var/cache/mortis/`.
 ///
@@ -841,6 +828,20 @@ pub fn warm_repo_snapshot(config_root: &Path, repo: &RepoConfig) -> Result<bool,
     }
 
     let fp = snapshot::compute_fingerprint(repo, &md5_cache)?;
+    Ok(warm_repo_snapshot_from_fp(
+        config_root,
+        repo,
+        &md5_cache,
+        &fp,
+    ))
+}
+
+fn warm_repo_snapshot_from_fp(
+    config_root: &Path,
+    repo: &RepoConfig,
+    md5_cache: &Path,
+    fp: &snapshot::RepoFingerprint,
+) -> bool {
     let work: Vec<CategoryWork> = fp
         .md5_cache_categories
         .iter()
@@ -868,16 +869,10 @@ pub fn warm_repo_snapshot(config_root: &Path, repo: &RepoConfig) -> Result<bool,
         warnings.extend(chunk.warnings);
     }
     if incomplete {
-        return Ok(false);
+        return false;
     }
 
-    Ok(snapshot::write_snapshot(
-        config_root,
-        &fp,
-        &repo.location,
-        &packages,
-        &warnings,
-    ))
+    snapshot::write_snapshot(config_root, fp, &repo.location, &packages, &warnings)
 }
 
 /// Loads live repository metadata only for the specific `(cpv, repo_name)`

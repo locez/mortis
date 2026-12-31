@@ -77,13 +77,13 @@ pub(crate) fn build_required_use_conflict_report(
 
     let mut sorted_failing = failing_ebuilds.to_vec();
     sorted_failing.sort_by(|(_, a), (_, b)| {
-        let pa = &provider.data().repos.packages[*a];
-        let pb = &provider.data().repos.packages[*b];
+        let pa = &provider.universe().repos.packages[*a];
+        let pb = &provider.universe().repos.packages[*b];
         pa.cpv.cmp(&pb.cpv).then_with(|| pa.repo.cmp(&pb.repo))
     });
 
     for &(sid, repo_idx) in &sorted_failing {
-        let pkg = &provider.data().repos.packages[repo_idx];
+        let pkg = &provider.universe().repos.packages[repo_idx];
         let cm = provider.cached_repo_meta(repo_idx);
         let expr = cm
             .required_use_failure

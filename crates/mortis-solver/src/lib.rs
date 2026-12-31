@@ -18,7 +18,6 @@ mod conflict;
 mod dag;
 mod depclean;
 mod depclean_anyof;
-mod depclean_dynamic;
 mod depclean_libs;
 mod depclean_order;
 mod deps_tree;
@@ -27,10 +26,13 @@ mod fetch_bridge;
 mod hydrate;
 mod intern;
 mod model;
+pub(crate) mod policy;
 mod provider;
 mod sets;
 mod sets_var;
+mod snapshot_prep;
 mod target;
+mod universe;
 mod updates;
 mod why;
 mod why_all;
@@ -49,14 +51,90 @@ use mortis_pms::Cpn;
 use mortis_store::cache::{EbuildHydrator, PortageHydrator, load_repos};
 use mortis_store::config::{LoadOptions, PortageConfig, PortageSetExpander, SetPluginExpander};
 use mortis_store::packages::load_binpkgs_with_overrides;
+use mortis_store::snapshot::ResolveSnapshot;
 use mortis_store::vdb::{VdbIndex, load_vdb};
 
+pub use dag::download::enrich_plan_download_sizes;
 pub use deps_tree::{DepsTreeNode, DepsTreeOptions, DepsTreeReport, deps_tree};
 pub use fetch_bridge::FetchPlanner;
 pub use provider::SolverData;
 pub use target::canonicalize_target;
 pub use why::{WhyChain, WhyNode, WhyReport, WhyRoot, WhyTarget, why};
 pub use why_all::{WhyAllDependent, WhyAllEdge, WhyAllReport, why_all};
+
+/// Outcome of pure Phase-1 dependency resolution ([`resolve`]).
+#[derive(Debug)]
+pub enum ResolveOutcome {
+    /// Dependency resolution and DAG scheduling succeeded.
+    Ready(Box<ResolvePlan>),
+    /// Stage-2 demand-driven overlay hydration is required for these `Cpn`s
+    /// before a final plan can be computed.
+    NeedsHydration(BTreeSet<Cpn>),
+    /// Resolution failed with a structured conflict report.
+    Conflict(Box<ConflictReport>),
+}
+
+/// Framing enum for `--dump-snapshot` and offline `mortis replay` bundles.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SolveIntent {
+    /// Dependency resolution intent (`mortis resolve` / `weave` / `upgrade`).
+    Resolve(ResolveRequest),
+    /// Safe orphan-cleanup intent (`mortis prune` / `depclean`).
+    Depclean(DepcleanRequest),
+}
+
+/// Pure Phase-1 dependency resolution entrypoint over an immutable
+/// [`ResolveSnapshot`] (zero disk, network, or subprocess I/O).
+///
+/// Leaves ebuild `download_size = 0` (call [`enrich_plan_download_sizes`]
+/// post-Phase-1 on live runs to populate missing distfile sizes from
+/// `Manifest` + `$DISTDIR`).
+pub fn resolve(snap: &ResolveSnapshot, req: &ResolveRequest) -> ResolveOutcome {
+    let universe = universe::PortageUniverse::from_snapshot(
+        snap,
+        universe::UniverseOptions {
+            propagate_binpkg_header: req.usepkgonly,
+            dynamic_deps: req.dynamic_deps,
+        },
+    );
+    let mut set_cache =
+        sets::SetExpansionCache::from_snapshot(&snap.expanded_sets, snap.elf_linkage.as_ref());
+    let (plan, _, missed) = resolve_on_universe(&universe, req, 0, &mut set_cache);
+    if !missed.uncached.is_empty() {
+        return ResolveOutcome::NeedsHydration(missed.uncached);
+    }
+    if plan.is_resolved() {
+        ResolveOutcome::Ready(Box::new(plan))
+    } else {
+        ResolveOutcome::Conflict(Box::new(plan.conflict.unwrap_or_else(|| ConflictReport {
+            reason: mortis_plan::ConflictReason::Unsatisfiable,
+            summary: "unsatisfiable dependencies".to_owned(),
+            explanation: String::new(),
+            hints: Vec::new(),
+            config_fixes: Vec::new(),
+            config_changes: Vec::new(),
+            has_unfixable_conjunctive: true,
+            withheld_license_conflict: false,
+            license_alternatives: Vec::new(),
+        })))
+    }
+}
+
+/// Pure Phase-1 safe `depclean` entrypoint over an immutable [`ResolveSnapshot`]
+/// (zero disk, network, or subprocess I/O).
+pub fn depclean(snap: &ResolveSnapshot, req: &DepcleanRequest) -> Result<DepcleanPlan, PlanError> {
+    let universe = universe::PortageUniverse::from_snapshot(
+        snap,
+        universe::UniverseOptions {
+            propagate_binpkg_header: false,
+            dynamic_deps: req.dynamic_deps,
+        },
+    );
+    let mut set_cache =
+        sets::SetExpansionCache::from_snapshot(&snap.expanded_sets, snap.elf_linkage.as_ref());
+    depclean::compute_depclean_on_universe(&universe, req, &mut set_cache)
+}
 
 /// Validates all package filter atom lists on `request` (`--exclude`,
 /// `--usepkg-exclude`, `--usepkg-include`, `--getbinpkg-exclude`,
@@ -230,18 +308,59 @@ impl Engine {
         Ok(t0.elapsed().as_millis() as u64)
     }
 
-    /// Runs Stage A + Stage B against an already-loaded [`SolverData`] snapshot
-    /// (zero disk I/O; ideal for synthetic tests and callers reusing loaded data).
+    /// Assembles a self-contained Phase-0 [`ResolveSnapshot`] for `intent`
+    /// (loading `broot_vdb` iff `ROOT != /`, hashing `user_patch_digests`,
+    /// pre-expanding referenced disk/plugin `@sets`, and collecting
+    /// `elf_linkage` only when needed by `Depclean` or `@preserved-rebuild`).
+    pub fn assemble_snapshot(
+        &self,
+        data: &SolverData,
+        intent: &SolveIntent,
+    ) -> Result<ResolveSnapshot, PlanError> {
+        snapshot_prep::assemble_snapshot(data, intent, self.set_expander.as_ref())
+    }
+
+    /// Assembles a compact, hydrated Phase-0 [`ResolveSnapshot`] for `depclean`
+    /// (`mortis prune --dump-snapshot`), loading and hydrating ONLY live repo
+    /// ebuilds matching installed VDB packages (matching [`Self::depclean`]
+    /// instead of scanning the entire repository tree).
+    pub fn assemble_depclean_snapshot(
+        &self,
+        config: &PortageConfig,
+        vdb: &VdbIndex,
+        req: &DepcleanRequest,
+    ) -> ResolveSnapshot {
+        snapshot_prep::assemble_depclean_snapshot(
+            config,
+            vdb,
+            req,
+            self.set_expander.as_ref(),
+            self.hydrator.as_ref(),
+        )
+    }
+
+    /// Hydrates uncached or stale overlay ebuilds for `cpns` in place on `data`
+    /// using this engine's [`EbuildHydrator`], returning the number of updated
+    /// packages (used by Phase-0 outer hydration loops around pure [`resolve`]).
+    pub fn hydrate_cpns(&self, data: &mut SolverData, cpns: BTreeSet<Cpn>) -> usize {
+        hydrate::hydrate_closure(data, self.hydrator.as_ref(), cpns).updated
+    }
+
+    /// Runs Stage A + Stage B against an already-loaded [`SolverData`] snapshot,
+    /// followed by post-Phase-1 `Manifest` download-size enrichment.
     pub fn resolve_loaded(data: &SolverData, request: &ResolveRequest) -> ResolvePlan {
-        let mut set_cache = sets::SetExpansionCache::new(&PortageSetExpander);
-        let (plan, _, _) = resolve_internal(data, request, 0, &mut set_cache);
+        let (mut plan, _) = resolve_loaded_internal(data, request, 0, &PortageSetExpander);
+        if plan.is_resolved() {
+            enrich_plan_download_sizes(&mut plan, &data.config, &data.repos);
+        }
         plan
     }
 
     /// Runs demand-driven lazy overlay hydration against `data` followed by
     /// Stage A + Stage B resolution (plus Stage 2 safety-net re-solve for deep
-    /// cached->uncached dependencies), mutating `data.repos` in place so
-    /// downstream callers (`FetchPlanner`, `Scheduler`) observe hydrated ebuilds.
+    /// cached->uncached dependencies) and post-Phase-1 `Manifest` download-size
+    /// enrichment, mutating `data.repos` in place so downstream callers
+    /// (`FetchPlanner`, `Scheduler`) observe hydrated ebuilds.
     pub fn resolve_with_hydration(
         &self,
         data: &mut SolverData,
@@ -258,40 +377,88 @@ impl Engine {
         request: &ResolveRequest,
         load_ms: u64,
     ) -> (ResolvePlan, Option<dag::OrderedPlan>) {
-        let mut set_cache = sets::SetExpansionCache::new(self.set_expander.as_ref());
         if provider::exclude::ResolveFilters::from_request(request).is_err()
             || request.targets.is_empty()
-            || (data.repos.uncached_by_cpn.is_empty() && !data.repos.has_md5_entries())
         {
-            let (plan, ordered, _) = resolve_internal(data, request, load_ms, &mut set_cache);
+            let (mut plan, ordered) =
+                resolve_loaded_internal(data, request, load_ms, self.set_expander.as_ref());
+            if plan.is_resolved() {
+                enrich_plan_download_sizes(&mut plan, &data.config, &data.repos);
+            }
             return (plan, ordered);
         }
 
+        let phase0 = match snapshot_prep::prepare_live_resolve_phase0(
+            data,
+            request,
+            self.set_expander.as_ref(),
+        ) {
+            Ok(p) => p,
+            Err(err) => {
+                return (
+                    broot_load_conflict_plan(data, load_ms, &err.to_string()),
+                    None,
+                );
+            }
+        };
+
         let mut total_load_ms = load_ms;
-        let t_stage1 = Instant::now();
-        let seeds = hydrate::collect_initial_seeds(data, request, &mut set_cache);
-        hydrate::hydrate_closure(data, self.hydrator.as_ref(), seeds);
-        total_load_ms = total_load_ms.saturating_add(t_stage1.elapsed().as_millis() as u64);
+        if !data.repos.uncached_by_cpn.is_empty() || data.repos.has_md5_entries() {
+            let t_stage1 = Instant::now();
+            let mut seed_cache = sets::SetExpansionCache::from_snapshot_with_errors(
+                &phase0.sets.expanded_sets,
+                phase0.elf_linkage.as_ref(),
+                phase0.sets.plugin_errors.clone(),
+            );
+            let seeds = hydrate::collect_initial_seeds(data, request, &mut seed_cache);
+            hydrate::hydrate_closure(data, self.hydrator.as_ref(), seeds);
+            total_load_ms = total_load_ms.saturating_add(t_stage1.elapsed().as_millis() as u64);
+        }
 
         for pass in 0..=hydrate::MAX_RESOLVE_HYDRATE_PASSES {
+            let universe = universe::PortageUniverse::from_parts(
+                &data.config,
+                &data.repos,
+                &data.vdb,
+                phase0.broot_vdb.as_ref(),
+                &data.binpkgs,
+                Some(&phase0.user_patch_digests),
+                phase0.elf_linkage.as_ref(),
+                universe::UniverseOptions {
+                    propagate_binpkg_header: request.usepkgonly,
+                    dynamic_deps: request.dynamic_deps,
+                },
+            );
+            let mut set_cache = sets::SetExpansionCache::from_snapshot_with_errors(
+                &phase0.sets.expanded_sets,
+                phase0.elf_linkage.as_ref(),
+                phase0.sets.plugin_errors.clone(),
+            );
             let (mut plan, ordered, missed) =
-                resolve_internal(data, request, total_load_ms, &mut set_cache);
+                resolve_on_universe(&universe, request, total_load_ms, &mut set_cache);
+            let all_missed = missed.combined();
             if pass == hydrate::MAX_RESOLVE_HYDRATE_PASSES
-                || missed.is_empty()
+                || all_missed.is_empty()
                 || (data.repos.uncached_by_cpn.is_empty() && !data.repos.has_md5_entries())
             {
+                if plan.is_resolved() {
+                    enrich_plan_download_sizes(&mut plan, &data.config, &data.repos);
+                }
                 return (plan, ordered);
             }
 
             let prev_warn_len = data.repos.warnings.len();
             let t_stage2 = Instant::now();
-            let summary = hydrate::hydrate_closure(data, self.hydrator.as_ref(), missed);
+            let summary = hydrate::hydrate_closure(data, self.hydrator.as_ref(), all_missed);
             total_load_ms = total_load_ms.saturating_add(t_stage2.elapsed().as_millis() as u64);
             if summary.updated == 0 {
                 plan.stats.load_ms = total_load_ms;
                 if summary.added_warnings {
                     plan.warnings
                         .extend(data.repos.warnings[prev_warn_len..].iter().cloned());
+                }
+                if plan.is_resolved() {
+                    enrich_plan_download_sizes(&mut plan, &data.config, &data.repos);
                 }
                 return (plan, ordered);
             }
@@ -306,8 +473,7 @@ impl Engine {
         request: &ResolveRequest,
     ) -> Result<FetchManifest, PlanError> {
         validate_resolve_filters(request)?;
-        let mut set_cache = sets::SetExpansionCache::new(&PortageSetExpander);
-        let (plan, ordered, _) = resolve_internal(data, request, 0, &mut set_cache);
+        let (plan, ordered) = resolve_loaded_internal(data, request, 0, &PortageSetExpander);
         if !plan.is_resolved() {
             let detail = plan
                 .conflict
@@ -348,11 +514,11 @@ impl Engine {
     }
 
     /// Computes a safe `depclean` plan by loading ONLY `PortageConfig` and VDB
-    /// (skipping repository `md5-cache` and binpkg indexes for `< 50 ms` speed).
+    /// (skipping full repository `md5-cache` and binpkg indexes for `< 50 ms` speed).
     pub fn depclean(&self, req: &DepcleanRequest) -> Result<DepcleanPlan, PlanError> {
         let t0 = Instant::now();
         let (config, vdb) = self.load_config_and_vdb()?;
-        let mut plan = depclean::compute_depclean(
+        let mut plan = run_live_depclean(
             &config,
             &vdb,
             req,
@@ -364,13 +530,13 @@ impl Engine {
     }
 
     /// Computes a safe `depclean` plan against an already-loaded
-    /// `(PortageConfig, VdbIndex)` snapshot (zero disk I/O).
+    /// `(PortageConfig, VdbIndex)` snapshot.
     pub fn depclean_loaded(
         config: &PortageConfig,
         vdb: &VdbIndex,
         req: &DepcleanRequest,
     ) -> Result<DepcleanPlan, PlanError> {
-        depclean::compute_depclean(config, vdb, req, &PortageSetExpander, &PortageHydrator)
+        run_live_depclean(config, vdb, req, &PortageSetExpander, &PortageHydrator)
     }
 
     /// Traces why an installed `target` package is kept on this host by loading
@@ -449,27 +615,156 @@ impl PlanSource for NativePlanSource {
     }
 }
 
-fn resolve_internal(
+fn run_live_depclean(
+    config: &PortageConfig,
+    vdb: &VdbIndex,
+    req: &DepcleanRequest,
+    expander: &dyn SetPluginExpander,
+    hydrator: &dyn EbuildHydrator,
+) -> Result<DepcleanPlan, PlanError> {
+    let (vdb_repos, elf_linkage, set_prep) =
+        snapshot_prep::prepare_live_depclean_phase0(config, vdb, req, expander, hydrator);
+    let universe = universe::PortageUniverse::from_config_repos_vdb(
+        config,
+        &vdb_repos,
+        vdb,
+        Some(&elf_linkage),
+        req.dynamic_deps,
+    );
+    let mut set_cache = sets::SetExpansionCache::from_snapshot_with_errors(
+        &set_prep.expanded_sets,
+        Some(&elf_linkage),
+        set_prep.plugin_errors,
+    );
+    depclean::compute_depclean_on_universe(&universe, req, &mut set_cache)
+}
+
+fn resolve_loaded_internal(
     data: &SolverData,
     request: &ResolveRequest,
     load_ms: u64,
-    set_cache: &mut sets::SetExpansionCache<'_>,
-) -> (ResolvePlan, Option<dag::OrderedPlan>, BTreeSet<Cpn>) {
+    expander: &dyn SetPluginExpander,
+) -> (ResolvePlan, Option<dag::OrderedPlan>) {
+    if provider::exclude::ResolveFilters::from_request(request).is_err()
+        || request.targets.is_empty()
+    {
+        let universe = universe::PortageUniverse::from_parts(
+            &data.config,
+            &data.repos,
+            &data.vdb,
+            None,
+            &data.binpkgs,
+            None,
+            None,
+            universe::UniverseOptions {
+                propagate_binpkg_header: request.usepkgonly,
+                dynamic_deps: request.dynamic_deps,
+            },
+        );
+        let empty_sets = BTreeMap::new();
+        let mut set_cache = sets::SetExpansionCache::from_snapshot(&empty_sets, None);
+        let (plan, ordered, _) = resolve_on_universe(&universe, request, load_ms, &mut set_cache);
+        return (plan, ordered);
+    }
+
+    let phase0 = match snapshot_prep::prepare_live_resolve_phase0(data, request, expander) {
+        Ok(p) => p,
+        Err(err) => {
+            return (
+                broot_load_conflict_plan(data, load_ms, &err.to_string()),
+                None,
+            );
+        }
+    };
+    let universe = universe::PortageUniverse::from_parts(
+        &data.config,
+        &data.repos,
+        &data.vdb,
+        phase0.broot_vdb.as_ref(),
+        &data.binpkgs,
+        Some(&phase0.user_patch_digests),
+        phase0.elf_linkage.as_ref(),
+        universe::UniverseOptions {
+            propagate_binpkg_header: request.usepkgonly,
+            dynamic_deps: request.dynamic_deps,
+        },
+    );
+    let mut set_cache = sets::SetExpansionCache::from_snapshot_with_errors(
+        &phase0.sets.expanded_sets,
+        phase0.elf_linkage.as_ref(),
+        phase0.sets.plugin_errors,
+    );
+    let (plan, ordered, _) = resolve_on_universe(&universe, request, load_ms, &mut set_cache);
+    (plan, ordered)
+}
+
+fn broot_load_conflict_plan(data: &SolverData, load_ms: u64, err: &str) -> ResolvePlan {
     let mut base_warnings = data.config.warnings.clone();
     base_warnings.extend(data.repos.warnings.iter().cloned());
     base_warnings.extend(data.vdb.warnings.iter().cloned());
     base_warnings.extend(data.binpkgs.warnings.iter().cloned());
+    ResolvePlan {
+        schema_version: SCHEMA_VERSION,
+        status: ResolveStatus::Unsat,
+        actions: Vec::new(),
+        nomerge_nodes: Vec::new(),
+        blockers: Vec::new(),
+        warnings: base_warnings,
+        conflict: Some(ConflictReport {
+            reason: mortis_plan::ConflictReason::Missing,
+            summary: format!("cannot load host BROOT VDB: {err}"),
+            explanation: String::new(),
+            hints: vec![
+                "Ensure the host BROOT /var/db/pkg is readable before cross-root resolution"
+                    .to_owned(),
+            ],
+            config_fixes: Vec::new(),
+            config_changes: Vec::new(),
+            has_unfixable_conjunctive: true,
+            withheld_license_conflict: false,
+            license_alternatives: Vec::new(),
+        }),
+        stats: ResolveStats {
+            load_ms,
+            solve_ms: 0,
+            order_ms: 0,
+            vdb_pkgs: data.vdb.len(),
+            repo_pkgs: data.repos.len() + data.binpkgs.len(),
+        },
+        skipped_updates: Vec::new(),
+        rebuild_causes: Vec::new(),
+        use_expand: split_config_tokens(&data.config, "USE_EXPAND"),
+        use_expand_hidden: split_config_tokens(&data.config, "USE_EXPAND_HIDDEN"),
+        autounmask_applied: false,
+        applied_changes: Vec::new(),
+    }
+}
+
+fn resolve_on_universe(
+    universe: &universe::PortageUniverse<'_>,
+    request: &ResolveRequest,
+    load_ms: u64,
+    set_cache: &mut sets::SetExpansionCache<'_>,
+) -> (
+    ResolvePlan,
+    Option<dag::OrderedPlan>,
+    provider::MissedHydration,
+) {
+    let mut base_warnings = universe.config.warnings.clone();
+    base_warnings.extend(universe.repos.warnings.iter().cloned());
+    base_warnings.extend(universe.vdb.warnings.iter().cloned());
+    base_warnings.extend(universe.binpkgs.warnings.iter().cloned());
 
     let mut stats = ResolveStats {
         load_ms,
         solve_ms: 0,
         order_ms: 0,
-        vdb_pkgs: data.vdb.len(),
-        repo_pkgs: data.repos.len() + data.binpkgs.len(),
+        vdb_pkgs: universe.vdb.len(),
+        repo_pkgs: universe.repos.len() + universe.binpkgs.len(),
     };
 
-    let use_expand = split_config_tokens(&data.config, "USE_EXPAND");
-    let use_expand_hidden = split_config_tokens(&data.config, "USE_EXPAND_HIDDEN");
+    let use_expand = split_config_tokens(universe.config, "USE_EXPAND");
+    let use_expand_hidden = split_config_tokens(universe.config, "USE_EXPAND_HIDDEN");
 
     let (filters, filter_warnings) = match provider::exclude::ResolveFilters::from_request(request)
     {
@@ -493,11 +788,11 @@ fn resolve_internal(
                     applied_changes: Vec::new(),
                 },
                 None,
-                BTreeSet::new(),
+                provider::MissedHydration::default(),
             );
         }
     };
-    let filters = filters.with_repo_config(&data.config, &mut base_warnings);
+    let filters = filters.with_repo_config(universe.config, &mut base_warnings);
     base_warnings.extend(filter_warnings);
 
     if request.targets.is_empty() {
@@ -528,48 +823,11 @@ fn resolve_internal(
                 action_sources: Vec::new(),
                 action_enabled_use: Vec::new(),
             }),
-            BTreeSet::new(),
+            provider::MissedHydration::default(),
         );
     }
 
-    let broot_vdb = match provider::broot::resolve_broot_vdb(&data.config) {
-        Ok(b) => b,
-        Err(err) => {
-            return (
-                ResolvePlan {
-                    schema_version: SCHEMA_VERSION,
-                    status: ResolveStatus::Unsat,
-                    actions: Vec::new(),
-                    nomerge_nodes: Vec::new(),
-                    blockers: Vec::new(),
-                    warnings: base_warnings,
-                    conflict: Some(ConflictReport {
-                        reason: mortis_plan::ConflictReason::Missing,
-                        summary: format!("cannot load host BROOT VDB: {err}"),
-                        explanation: String::new(),
-                        hints: vec![
-                            "Ensure the host BROOT /var/db/pkg is readable before cross-root resolution".to_owned(),
-                        ],
-                        config_fixes: Vec::new(),
-                        config_changes: Vec::new(),
-                        has_unfixable_conjunctive: true,
-                        withheld_license_conflict: false,
-                        license_alternatives: Vec::new(),
-                    }),
-                    stats,
-                    skipped_updates: Vec::new(),
-                    rebuild_causes: Vec::new(),
-                    use_expand,
-                    use_expand_hidden,
-                    autounmask_applied: false,
-                    applied_changes: Vec::new(),
-                },
-                None,
-                BTreeSet::new(),
-            );
-        }
-    };
-    let provider = provider::PortageProvider::new(data, request, filters, broot_vdb, set_cache);
+    let provider = provider::PortageProvider::new(universe, request, filters, set_cache);
     let (result, missed) = provider.solve_and_order(set_cache);
     match result {
         Ok((ordered, solve_ms, order_ms)) => {

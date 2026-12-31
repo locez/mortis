@@ -451,7 +451,7 @@ impl GraphEval<'_> {
         if atom.blocker.is_blocker() || self.provider.request.usepkgonly {
             return None;
         }
-        let data = self.provider.data();
+        let data = self.provider.universe();
         if self.provider.has_matching_vdb(atom, true) {
             return None;
         }

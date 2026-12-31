@@ -12,14 +12,15 @@ use mortis_plan::PlanError;
 use mortis_pms::Cpn;
 use mortis_store::cache::{EbuildHydrator, PortageHydrator};
 use mortis_store::config::{PortageConfig, PortageSetExpander, SetPluginExpander};
+use mortis_store::snapshot::collect_elf_linkage;
 use mortis_store::vdb::VdbIndex;
 use serde::Serialize;
 
 use crate::depclean::{DepcleanCtx, RevEdge, RevSource};
-use crate::depclean_dynamic::apply_dynamic_deps;
 use crate::model::{DepClass, GroundedAtom};
 use crate::sets::SetExpansionCache;
 use crate::target::{VdbTargetResult, format_did_you_mean, one_line_desc, resolve_vdb_target};
+use crate::universe::{PortageUniverse, load_vdb_repo_index};
 use crate::updates::ScopedUpdates;
 
 /// Maximum reverse-dependency hops traced from a target up toward a root.
@@ -150,11 +151,30 @@ pub(crate) fn why_with_expander(
         ));
     }
 
-    let (effective_vdb, live_repo_map) = apply_dynamic_deps(config, vdb, hydrator);
-    let vdb = effective_vdb.as_ref();
     let updates = ScopedUpdates::from_config(config);
+    let vdb_repos = load_vdb_repo_index(config, vdb, &updates, hydrator);
+    let elf_linkage = collect_elf_linkage(config, vdb);
+    let universe =
+        PortageUniverse::from_config_repos_vdb(config, &vdb_repos, vdb, Some(&elf_linkage), true);
+    why_on_universe(
+        &universe,
+        trimmed,
+        &mut SetExpansionCache::new(expander),
+        t0,
+    )
+}
 
-    let atom = match resolve_vdb_target(vdb, &updates, trimmed, "target") {
+pub(crate) fn why_on_universe(
+    universe: &PortageUniverse<'_>,
+    trimmed: &str,
+    set_cache: &mut SetExpansionCache<'_>,
+    t0: Instant,
+) -> Result<WhyReport, PlanError> {
+    let config = universe.config;
+    let vdb = universe.vdb;
+    let updates = &universe.updates;
+
+    let atom = match resolve_vdb_target(vdb, updates, trimmed, "target") {
         VdbTargetResult::Atom(atom) => updates.rewrite_root_atom(vdb, &atom),
         VdbTargetResult::NotInstalled { suggestion } => {
             let msg = match suggestion {
@@ -168,7 +188,7 @@ pub(crate) fn why_with_expander(
         }
     };
 
-    let mut ctx = DepcleanCtx::new(config, vdb, true, Some(&live_repo_map), hydrator);
+    let mut ctx = DepcleanCtx::new(universe, true);
     let empty_use = BTreeSet::new();
     let grounded = GroundedAtom::from_dep_atom(&atom, &empty_use);
     let mut hits = ctx.matching_vdb_indices(&grounded);
@@ -191,11 +211,10 @@ pub(crate) fn why_with_expander(
 
     let mut warnings = config.warnings.clone();
     warnings.extend(vdb.warnings.iter().cloned());
-    let mut set_cache = SetExpansionCache::new(expander);
-    ctx.seed_world_roots(config, false, &mut set_cache, &mut warnings, false)?;
+    ctx.seed_world_roots(config, false, set_cache, &mut warnings, false)?;
     ctx.run_fixed_point(false, false, &mut warnings)?;
 
-    // D-21: align ELF library retention chains (`needed-elf:<soname>`) with
+    // Align ELF library retention chains (`needed-elf:<soname>`) with
     // `depclean` so libraries kept by `depclean-lib-check` are explained.
     loop {
         let clean_set: HashSet<usize> = (0..vdb.packages.len())
@@ -203,6 +222,7 @@ pub(crate) fn why_with_expander(
             .collect();
         if !crate::depclean_libs::protect_elf_lib_consumers(
             config,
+            universe.elf_linkage,
             &mut ctx,
             &clean_set,
             &mut warnings,

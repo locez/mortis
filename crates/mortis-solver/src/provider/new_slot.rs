@@ -10,7 +10,8 @@ use mortis_pms::{Cpn, SlotDep, Version, parse_dep_expr};
 
 use super::subslot::BoundSubslotDep;
 use super::{CandidateMeta, PortageProvider};
-use crate::model::{GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi};
+use crate::model::{DepClass, GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi};
+use crate::policy::routing::{DepRouteCtx, SolvableKind, parse_eapi_num, route_dep_class};
 use crate::updates::rewrite_dep_expr;
 
 enum ReplacementParent {
@@ -151,68 +152,65 @@ impl PortageProvider<'_> {
         target_cpn: &Cpn,
     ) -> Vec<GroundedExpr> {
         let cross_root = self.is_cross_root();
-        let include_bdeps = self.include_vdb_bdeps();
+        let include_vdb_bdeps = self.include_vdb_bdeps();
         let needle = target_cpn.package.as_str();
-        let mut out = Vec::new();
-        match rep {
+        let (kind, eapi, pkg_updates, enabled, fields) = match rep {
             ReplacementParent::Ebuild(ri, meta) => {
-                let pkg = &self.data.repos.packages[*ri];
-                let pkg_updates = self.updates.for_repo(Some(pkg.repo.as_str()));
-                let dep_is_broot = self.depend_targets_broot(&pkg.eapi);
-                let mut raws = vec![pkg.rdepend.as_str(), pkg.pdepend.as_str()];
-                if !cross_root {
-                    raws.push(pkg.idepend.as_str());
-                }
-                if !dep_is_broot {
-                    raws.push(pkg.depend.as_str());
-                }
-                if !cross_root {
-                    raws.push(pkg.bdepend.as_str());
-                }
-                for raw in raws {
-                    if !raw.contains(needle) {
-                        continue;
-                    }
-                    if let Ok(mut expr) = parse_dep_expr(raw) {
-                        rewrite_dep_expr(pkg_updates, &mut expr);
-                        out.extend(ground_dep_expr_for_eapi(
-                            &expr,
-                            &meta.eff_use.enabled,
-                            &pkg.eapi,
-                        ));
-                    }
-                }
+                let pkg = &self.universe.repos.packages[*ri];
+                (
+                    SolvableKind::Ebuild,
+                    pkg.eapi.as_str(),
+                    self.universe.updates.for_repo(Some(pkg.repo.as_str())),
+                    &meta.eff_use.enabled,
+                    [
+                        (DepClass::Rdepend, pkg.rdepend.as_str()),
+                        (DepClass::Pdepend, pkg.pdepend.as_str()),
+                        (DepClass::Idepend, pkg.idepend.as_str()),
+                        (DepClass::Depend, pkg.depend.as_str()),
+                        (DepClass::Bdepend, pkg.bdepend.as_str()),
+                    ],
+                )
             }
             ReplacementParent::Binpkg(bi, meta) => {
-                let pkg = &self.data.binpkgs.packages[*bi];
+                let pkg = &self.universe.binpkgs.packages[*bi];
                 let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
-                let pkg_updates = self.updates.for_repo(pkg_repo);
-                let dep_is_broot = self.depend_targets_broot(&pkg.eapi);
-                let mut raws = vec![pkg.rdepend.as_str(), pkg.pdepend.as_str()];
-                if !cross_root {
-                    raws.push(pkg.idepend.as_str());
-                }
-                if include_bdeps {
-                    if !dep_is_broot {
-                        raws.push(pkg.depend.as_str());
-                    }
-                    if !cross_root {
-                        raws.push(pkg.bdepend.as_str());
-                    }
-                }
-                for raw in raws {
-                    if !raw.contains(needle) {
-                        continue;
-                    }
-                    if let Ok(mut expr) = parse_dep_expr(raw) {
-                        rewrite_dep_expr(pkg_updates, &mut expr);
-                        out.extend(ground_dep_expr_for_eapi(
-                            &expr,
-                            &meta.eff_use.enabled,
-                            &pkg.eapi,
-                        ));
-                    }
-                }
+                (
+                    SolvableKind::Binpkg,
+                    pkg.eapi.as_str(),
+                    self.universe.updates.for_repo(pkg_repo),
+                    &meta.eff_use.enabled,
+                    [
+                        (DepClass::Rdepend, pkg.rdepend.as_str()),
+                        (DepClass::Pdepend, pkg.pdepend.as_str()),
+                        (DepClass::Idepend, pkg.idepend.as_str()),
+                        (DepClass::Depend, pkg.depend.as_str()),
+                        (DepClass::Bdepend, pkg.bdepend.as_str()),
+                    ],
+                )
+            }
+        };
+        let eapi_num = parse_eapi_num(eapi);
+        let mut out = Vec::new();
+        for (class, raw) in fields {
+            if !raw.contains(needle) {
+                continue;
+            }
+            let routing = route_dep_class(DepRouteCtx {
+                kind,
+                class,
+                eapi_num,
+                cross_root,
+                include_vdb_bdeps,
+                deep_active: false,
+                in_complete_graph: false,
+                full_complete_graph: false,
+            });
+            if !routing.is_target_root() {
+                continue;
+            }
+            if let Ok(mut expr) = parse_dep_expr(raw) {
+                rewrite_dep_expr(pkg_updates, &mut expr);
+                out.extend(ground_dep_expr_for_eapi(&expr, enabled, eapi));
             }
         }
         out
@@ -240,7 +238,7 @@ impl PortageProvider<'_> {
         let needle = dep_cpn.package.as_str();
         let mut pinned = false;
 
-        for (other_idx, other) in self.data.vdb.packages.iter().enumerate() {
+        for (other_idx, other) in self.universe.vdb.packages.iter().enumerate() {
             if other_idx == child_vdb_idx {
                 continue;
             }
@@ -263,11 +261,25 @@ impl PortageProvider<'_> {
                     other.idepend.as_str(),
                 ),
             };
-            let fields: [&str; 3] = if cross_root {
-                [rdep, pdep, ""]
-            } else {
-                [rdep, pdep, idep]
-            };
+            let eapi_num = parse_eapi_num(&other.eapi);
+            let fields: [&str; 3] = [
+                (DepClass::Rdepend, rdep),
+                (DepClass::Pdepend, pdep),
+                (DepClass::Idepend, idep),
+            ]
+            .map(|(class, raw)| {
+                let routing = route_dep_class(DepRouteCtx {
+                    kind: SolvableKind::Vdb,
+                    class,
+                    eapi_num,
+                    cross_root,
+                    include_vdb_bdeps: false,
+                    deep_active: true,
+                    in_complete_graph: false,
+                    full_complete_graph: false,
+                });
+                if routing.is_target_root() { raw } else { "" }
+            });
             if !fields.iter().any(|raw| raw.contains(needle)) {
                 continue;
             }
@@ -283,7 +295,7 @@ impl PortageProvider<'_> {
             }
 
             let other_repo = (!other.repo.is_empty()).then_some(other.repo.as_str());
-            let other_updates = self.updates.for_repo(other_repo);
+            let other_updates = self.universe.updates.for_repo(other_repo);
             let mut pins_old = false;
             let mut had_relaxed_slot_op = false;
             for raw in fields {
@@ -349,7 +361,7 @@ impl PortageProvider<'_> {
                 let cur_meta = self.cached_vdb_meta(cur_idx);
                 let cur_cpn = cur_meta.cpv.cpn();
                 let needle = cur_cpn.package.as_str();
-                for (cand_idx, cand) in self.data.vdb.packages.iter().enumerate() {
+                for (cand_idx, cand) in self.universe.vdb.packages.iter().enumerate() {
                     if visited.contains(&cand_idx) {
                         continue;
                     }
@@ -366,17 +378,31 @@ impl PortageProvider<'_> {
                             cand.idepend.as_str(),
                         ),
                     };
-                    let fields: [&str; 3] = if cross_root {
-                        [rdep, pdep, ""]
-                    } else {
-                        [rdep, pdep, idep]
-                    };
+                    let eapi_num = parse_eapi_num(&cand.eapi);
+                    let fields: [&str; 3] = [
+                        (DepClass::Rdepend, rdep),
+                        (DepClass::Pdepend, pdep),
+                        (DepClass::Idepend, idep),
+                    ]
+                    .map(|(class, raw)| {
+                        let routing = route_dep_class(DepRouteCtx {
+                            kind: SolvableKind::Vdb,
+                            class,
+                            eapi_num,
+                            cross_root,
+                            include_vdb_bdeps: false,
+                            deep_active: true,
+                            in_complete_graph: false,
+                            full_complete_graph: false,
+                        });
+                        if routing.is_target_root() { raw } else { "" }
+                    });
                     if !fields.iter().any(|raw| raw.contains(needle)) {
                         continue;
                     }
                     let cand_meta = self.cached_vdb_meta(cand_idx);
                     let cand_repo = (!cand.repo.is_empty()).then_some(cand.repo.as_str());
-                    let cand_updates = self.updates.for_repo(cand_repo);
+                    let cand_updates = self.universe.updates.for_repo(cand_repo);
                     let mentions_cur = fields.iter().any(|raw| {
                         raw.contains(needle)
                             && parse_dep_expr(raw).is_ok_and(|mut expr| {
@@ -531,7 +557,7 @@ fn exprs_match_meta(exprs: &[GroundedExpr], target_cpn: &Cpn, target: &Candidate
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -543,10 +569,11 @@ mod tests {
     use mortis_store::vdb::load_vdb;
 
     use crate::SolverData;
+    use crate::policy::routing::parse_eapi_num;
     use crate::provider::PortageProvider;
     use crate::provider::exclude::ResolveFilters;
-    use crate::provider::subslot::built_vdb_use_sets;
     use crate::sets::SetExpansionCache;
+    use crate::universe::{PortageUniverse, UniverseOptions, compute_built_use_sets};
 
     struct TempDir(PathBuf);
 
@@ -676,8 +703,21 @@ mod tests {
         let (filters, _) = ResolveFilters::from_request(&req).unwrap();
         let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
 
+        let uni = PortageUniverse::from_parts(
+            &data.config,
+            &data.repos,
+            &data.vdb,
+            None,
+            &data.binpkgs,
+            None,
+            None,
+            UniverseOptions {
+                propagate_binpkg_header: false,
+                dynamic_deps: true,
+            },
+        );
         // Default `rebuild_if_new_slot == true`: rebuilds bar onto foo:2.
-        let p_on = PortageProvider::new(&data, &req, filters.clone(), None, &mut set_cache);
+        let p_on = PortageProvider::new(&uni, &req, filters.clone(), &mut set_cache);
         assert!(p_on.rebuild_if_new_slot);
         let (res_on, _) = p_on.solve_and_order(&mut set_cache);
         let cpvs_on: Vec<String> = res_on
@@ -690,7 +730,7 @@ mod tests {
         assert_eq!(cpvs_on, ["dev-libs/foo-2.0", "app-misc/bar-1.0"]);
 
         // Toggling `rebuild_if_new_slot = false` suppresses the rebuild cleanly.
-        let mut p_off = PortageProvider::new(&data, &req, filters, None, &mut set_cache);
+        let mut p_off = PortageProvider::new(&uni, &req, filters, &mut set_cache);
         p_off.rebuild_if_new_slot = false;
         let (res_off, _) = p_off.solve_and_order(&mut set_cache);
         assert!(
@@ -726,23 +766,43 @@ mod tests {
             "",
         );
         let vdb = load_vdb(&root).unwrap();
-        let profile_iuse = BTreeSet::from(["amd64".to_owned(), "new_implicit".to_owned()]);
+        let mut cfg = PortageConfig::default();
+        cfg.vars
+            .insert("IUSE_IMPLICIT".into(), "amd64 new_implicit".into());
+        let evaluator = mortis_store::use_eval::UseEvaluator::new(&cfg);
 
         let vdb8 = vdb.packages.iter().find(|p| p.cpv.package == "e8").unwrap();
-        let (eff8, en8) = built_vdb_use_sets(vdb8, &profile_iuse);
+        let b8 = compute_built_use_sets(
+            &cfg,
+            &evaluator,
+            parse_eapi_num(&vdb8.eapi),
+            &vdb8.iuse,
+            &vdb8.use_enabled,
+        );
         assert!(
-            !eff8.contains("stale_flag"),
+            !b8.iuse_effective.contains("stale_flag"),
             "must ignore stale IUSE_EFFECTIVE"
         );
-        assert!(eff8.contains("new_implicit") && eff8.contains("built_implicit"));
         assert!(
-            en8.contains("ssl") && en8.contains("new_implicit") && en8.contains("built_implicit")
+            b8.iuse_effective.contains("new_implicit")
+                && b8.iuse_effective.contains("built_implicit")
+        );
+        assert!(
+            b8.enabled.contains("ssl")
+                && b8.enabled.contains("new_implicit")
+                && b8.enabled.contains("built_implicit")
         );
 
         let vdb4 = vdb.packages.iter().find(|p| p.cpv.package == "e4").unwrap();
-        let (eff4, en4) = built_vdb_use_sets(vdb4, &profile_iuse);
-        assert!(!eff4.contains("undeclared_e4"));
-        assert!(!en4.contains("undeclared_e4"));
-        assert!(en4.contains("ssl"));
+        let b4 = compute_built_use_sets(
+            &cfg,
+            &evaluator,
+            parse_eapi_num(&vdb4.eapi),
+            &vdb4.iuse,
+            &vdb4.use_enabled,
+        );
+        assert!(!b4.iuse_effective.contains("undeclared_e4"));
+        assert!(!b4.enabled.contains("undeclared_e4"));
+        assert!(b4.enabled.contains("ssl"));
     }
 }

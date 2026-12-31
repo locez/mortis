@@ -874,3 +874,80 @@ fn sync_warms_md5_cache_snapshot_on_update_and_skips_up_to_date() {
         n4.per_repo
     );
 }
+
+#[test]
+fn sync_reloads_post_sync_repo_metadata_so_warmed_snapshot_hits_load_repos_cache() {
+    // Regression for MEDIUM #7 (CLI sync half): initial git clone delivers
+    // `profiles/repo_name` (aliasing the repos.conf section name) and
+    // `metadata/layout.conf`. `mortis sync` must reload post-sync repo
+    // configuration BEFORE calling `warm_repo_cache` so the resulting snapshot
+    // filename/fingerprint matches `load_repos_cached_summary` / `load_repos*`!
+    let fx = SyncFixture::new("sync-warm-key-match");
+    let (uri, _, work) = fx.init_bare_git_repo("aliased-origin");
+    let loc = fx.path("repos/aliased");
+
+    fx.commit_and_push(
+        &work,
+        "profiles/repo_name",
+        "real-repo-name\n",
+        "add repo_name",
+    );
+    fx.commit_and_push(
+        &work,
+        "metadata/layout.conf",
+        "masters =\ncache-formats = md5-dict\naliases = legacy-alias\n",
+        "add layout.conf",
+    );
+    fx.commit_and_push(
+        &work,
+        "metadata/md5-cache/app-misc/key-check-1.0",
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nDESCRIPTION=Cache key parity\n",
+        "add md5-cache entry",
+    );
+    fx.write_repos_conf(
+        "aliased.conf",
+        &format!(
+            "[DEFAULT]\nmain-repo = legacy-alias\n\n\
+             [legacy-alias]\nlocation = {}\nsync-type = git\nsync-uri = {uri}\n\
+             clone-depth = 1\nsync-depth = 1\n",
+            loc.display(),
+        ),
+    );
+
+    let mut opts = fx.sync_opts();
+    opts.verbosity = Verbosity::Verbose;
+    let SyncRunOutcome::Completed {
+        report,
+        verbose_notes,
+        ..
+    } = execute_sync(&opts, false, None).unwrap()
+    else {
+        panic!("expected Completed");
+    };
+    assert!(report.is_success(), "{report:?}");
+    assert_eq!(report.repos[0].status, RepoSyncStatus::Updated);
+    if !mortis_store::sys::safe_fs::is_effective_root() {
+        assert!(
+            verbose_notes.per_repo[0]
+                .iter()
+                .any(|n| n == "warmed md5-cache snapshot"),
+            "expected warm verbose note, got {:?}",
+            verbose_notes.per_repo
+        );
+        // Reload config exactly as `mortis resolve` / `search` / `show` do, and
+        // assert `load_repos_cached_summary` (cache-HIT ONLY, never scans disk!)
+        // hits the snapshot written by `mortis sync`!
+        let post_cfg =
+            mortis_store::config::PortageConfig::load(&mortis_store::config::LoadOptions {
+                config_root: fx.root.clone(),
+                root: fx.root.clone(),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(post_cfg.repos[0].name, "real-repo-name");
+        let cached = mortis_store::cache::load_repos_cached_summary(&post_cfg)
+            .expect("warmed snapshot from `mortis sync` must match `load_repos*` cache key");
+        let cpvs: Vec<String> = cached.packages.iter().map(|p| p.cpv.to_string()).collect();
+        assert_eq!(cpvs, ["app-misc/key-check-1.0"]);
+    }
+}

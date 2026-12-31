@@ -10,7 +10,7 @@ _mortis() {
             _files -/
             return
             ;;
-        --plan)
+        --plan|--dump-snapshot)
             _files
             return
             ;;
@@ -21,13 +21,13 @@ _mortis() {
             _files -/
             return
             ;;
-        --plan=*)
+        --plan=*|--dump-snapshot=*)
             compset -P '*='
             _files
             return
             ;;
     esac
-    if (( CURRENT >= 3 )) && [[ "${words[2]}" == "belongs" && "$cur" != -* && "$prev" != "--color" && "$prev" != "=" ]]; then
+    if (( CURRENT >= 3 )) && [[ ( "${words[2]}" == "belongs" || "${words[2]}" == "replay" ) && "$cur" != -* && "$prev" != "--color" && "$prev" != "=" ]]; then
         _files
         return
     fi

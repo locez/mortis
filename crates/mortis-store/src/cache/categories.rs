@@ -127,7 +127,7 @@ mod tests {
     use super::*;
     use crate::cache::{
         load_repo_pkgs_for_vdb, load_repos, load_repos_cached_summary, load_repos_for_cpns,
-        load_repos_for_query, load_repos_summary,
+        load_repos_for_query, load_repos_summary, warm_repo_cache,
     };
     use crate::config::RepoConfig;
     use crate::digest::HashAlgo;
@@ -285,8 +285,10 @@ mod tests {
             ],
         );
 
-        // Cold load (and warm snapshot write) hides unlisted categories in both main repo & overlay.
+        // Cold read-only load hides unlisted categories in both main repo & overlay;
+        // then explicitly warm the binary snapshot before mutating `/etc/portage/categories`.
         let idx = load_repos(&cfg).unwrap();
+        let _ = warm_repo_cache(&cfg).unwrap();
         assert!(
             idx.find(&"app-misc/ok-1.0".parse().unwrap(), Some("gentoo"))
                 .is_some()

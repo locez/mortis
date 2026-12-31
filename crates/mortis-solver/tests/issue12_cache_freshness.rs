@@ -19,7 +19,7 @@ use mortis_pms::Cpn;
 use mortis_solver::{Engine, SolverConfig};
 use mortis_store::StoreError;
 use mortis_store::cache::{
-    EbuildHydrator, HydrateOutput, RepoPkg, UncachedEbuild, parse_md5_cache_entry,
+    EbuildHydrator, HydrateOutput, RepoPkg, UncachedEbuild, parse_md5_cache_entry, warm_repo_cache,
 };
 use mortis_store::config::PortageConfig;
 use mortis_store::digest::HashAlgo;
@@ -236,10 +236,15 @@ fn issue12_world_upgrade_hydrates_locally_edited_ebuild_and_keeps_ffmpeg_9() {
     let fx = Issue12Fixture::new("i12-world");
     let opencv_cpn: Cpn = "media-libs/opencv".parse().unwrap();
 
-    // 1. Warm `repo-index-*.bin` before patching `.ebuild`, and prove the unpatched
-    //    stale `<media-video/ffmpeg-9:=` would indeed force a downgrade to `ffmpeg-8.1.4`.
+    // 1. Warm `repo-index-*.bin` explicitly (since `load_repos*` is strictly
+    //    read-only) before patching `.ebuild`, and prove the unpatched stale
+    //    `<media-video/ffmpeg-9:=` would indeed force a downgrade to `ffmpeg-8.1.4`.
     let base_engine = Engine::new(fx.solver_config()).with_host_env(false);
-    let (mut base_data, load_ms) = base_engine.load_data().unwrap();
+    let base_cfg = base_engine.load_config().unwrap();
+    if !is_effective_root() {
+        assert_eq!(warm_repo_cache(&base_cfg).unwrap(), 1);
+    }
+    let (mut base_data, load_ms) = Engine::load_data_with_config(base_cfg).unwrap();
     let base_plan = base_engine.resolve_with_hydration(&mut base_data, &fx.world_req(), load_ms);
     assert!(base_plan.is_resolved(), "{:?}", base_plan.conflict);
     assert!(
@@ -288,9 +293,13 @@ fn issue12_world_upgrade_hydrates_locally_edited_ebuild_and_keeps_ffmpeg_9() {
 fn issue12_fresh_edb_dep_older_than_timestamp_keeps_ffmpeg_9_with_zero_hydrator_calls() {
     let fx = Issue12Fixture::new("i12-edb");
 
-    // Warm snapshot first so we also prove snapshot bytes remain pure `metadata/md5-cache`.
+    // Warm snapshot explicitly first so we also prove snapshot bytes remain pure `metadata/md5-cache`.
     let warmup = Engine::new(fx.solver_config()).with_host_env(false);
-    let _ = warmup.load_data().unwrap();
+    let warmup_cfg = warmup.load_config().unwrap();
+    if !is_effective_root() {
+        assert_eq!(warm_repo_cache(&warmup_cfg).unwrap(), 1);
+    }
+    let _ = Engine::load_data_with_config(warmup_cfg).unwrap();
     let snap_before = (!is_effective_root()).then(|| fs::read(&fx.snapshot_files()[0]).unwrap());
 
     let patched_md5 = fx.patch_opencv_ebuild();

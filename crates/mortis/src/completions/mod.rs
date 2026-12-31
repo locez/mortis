@@ -24,8 +24,8 @@ use crate::args::{
 };
 use crate::flag_spec::{
     self, BELONGS, BOOL_YN_VALUES, COMPLETIONS, CONFIG, DEPS, DESELECT, DOCTOR, FETCH, FILES,
-    FLAGS, PRUNE, RESOLVE, SEARCH, SHELL_VALUES, SHOW, SUBCOMMANDS, SYNC, UPGRADE, USE, ValueKind,
-    WEAVE, WHY,
+    FLAGS, PRUNE, REPLAY, RESOLVE, SEARCH, SHELL_VALUES, SHOW, SUBCOMMANDS, SYNC, UPGRADE, USE,
+    ValueKind, WEAVE, WHY,
 };
 use crate::startup::normalize_root_opt;
 
@@ -111,6 +111,7 @@ enum Context {
     Config,
     Deselect,
     Resolve,
+    Replay,
     Fetch,
     Sync,
     Search,
@@ -133,6 +134,7 @@ impl Context {
             Self::Config => CONFIG,
             Self::Deselect => DESELECT,
             Self::Resolve => RESOLVE,
+            Self::Replay => REPLAY,
             Self::Fetch => FETCH,
             Self::Sync => SYNC,
             Self::Search => SEARCH,
@@ -255,6 +257,7 @@ pub(crate) fn complete_words(
         | Context::Config
         | Context::Deselect
         | Context::Resolve
+        | Context::Replay
         | Context::Fetch
         | Context::Sync
         | Context::Search
@@ -306,7 +309,7 @@ pub(crate) fn complete_words(
         }
         Context::Why => atoms::complete_vdb_atoms(&root, cur),
         Context::Use => spec::complete_use_flags(&config_root, &root, &repo_overrides, cur),
-        Context::Belongs | Context::Doctor => Vec::new(),
+        Context::Belongs | Context::Doctor | Context::Replay => Vec::new(),
         Context::Search if search_args_restrict_vdb(sub_args) => {
             atoms::complete_vdb_atoms(&root, cur)
         }
@@ -389,6 +392,7 @@ fn detect_context(prev: &[String]) -> (Context, &[String]) {
         "config" => (Context::Config, &prev[1..]),
         "prune" => (Context::Prune, &prev[1..]),
         "resolve" => (Context::Resolve, &prev[1..]),
+        "replay" => (Context::Replay, &prev[1..]),
         "fetch" => (Context::Fetch, &prev[1..]),
         "sync" => (Context::Sync, &prev[1..]),
         "search" => (Context::Search, &prev[1..]),

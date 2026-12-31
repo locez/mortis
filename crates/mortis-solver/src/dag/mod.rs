@@ -3,6 +3,7 @@
 //! topological merge-order emitter.
 
 mod blocker_safety;
+pub(crate) mod download;
 mod graph;
 mod nomerge;
 
@@ -160,7 +161,7 @@ pub(crate) fn order_plan(
     provider: &PortageProvider<'_>,
     solved: &SolveOutput,
 ) -> Result<OrderedPlan, Box<ConflictReport>> {
-    let data = provider.data();
+    let data = provider.universe();
     let mut warnings = solved.warnings.clone();
 
     let mut solved_by_slot: HashMap<(Cpn, String), (SolvableId, SolvableEntry, &CandidateMeta)> =
@@ -179,7 +180,6 @@ pub(crate) fn order_plan(
     let world = provider.world();
     let mut nodes: Vec<ActionNode> = Vec::new();
     let mut slot_to_node: HashMap<(Cpn, String), usize> = HashMap::new();
-    let mut manifest_sizes: HashMap<(String, Cpn), BTreeMap<String, u64>> = HashMap::new();
 
     let mut sorted_slots: Vec<(Cpn, String)> = solved_by_slot.keys().cloned().collect();
     sorted_slots.sort();
@@ -228,7 +228,7 @@ pub(crate) fn order_plan(
                 let pkg = &data.repos.packages[repo_idx];
                 (
                     pkg.defined_phases.clone(),
-                    data.repos.ebuild_path(&data.config, pkg),
+                    data.repos.ebuild_path(data.config, pkg),
                 )
             }
             SolvableEntry::Binpkg { binpkg_idx, .. } => (
@@ -246,8 +246,7 @@ pub(crate) fn order_plan(
             | SolvableEntry::Vdb { .. }
             | SolvableEntry::AnyOfBranch { .. } => (None, false),
         };
-        let download_size =
-            estimate_download_size(provider, entry, &meta.eff_use.enabled, &mut manifest_sizes);
+        let download_size = estimate_download_size(provider, entry);
 
         let action = PlannedAction {
             kind,
@@ -724,21 +723,15 @@ pub(crate) fn order_plan(
 }
 
 pub(super) fn vdb_effective_iuse(provider: &PortageProvider<'_>, vdb: &VdbPkg) -> BTreeSet<String> {
-    let mut eff = vdb.iuse_effective.clone().unwrap_or_else(|| {
-        let mut s: BTreeSet<String> = vdb.iuse.iter().map(|e| e.flag.clone()).collect();
-        s.extend(
-            provider
-                .evaluator()
-                .profile_iuse_effective()
-                .iter()
-                .cloned(),
-        );
-        s
-    });
-    for e in &vdb.iuse {
-        eff.insert(e.flag.clone());
-    }
-    eff
+    let universe = provider.universe();
+    crate::universe::compute_built_use_sets(
+        universe.config,
+        &universe.evaluator,
+        crate::policy::routing::parse_eapi_num(&vdb.eapi),
+        &vdb.iuse,
+        &vdb.use_enabled,
+    )
+    .iuse_effective
 }
 
 fn is_atom_vdb_satisfied(
@@ -747,7 +740,7 @@ fn is_atom_vdb_satisfied(
     require_target_slot: Option<&Slot>,
     uninstall_by_vdb: &HashMap<usize, usize>,
 ) -> bool {
-    let data = provider.data();
+    let data = provider.universe();
     let idxs = provider.vdb_indices_for_cpn(&atom.cpn);
     if idxs.is_empty() {
         return false;
@@ -874,52 +867,18 @@ fn compute_use_flag_states(meta: &CandidateMeta, old_vdb: Option<&VdbPkg>) -> Ve
     out
 }
 
-fn estimate_download_size(
-    provider: &PortageProvider<'_>,
-    entry: &SolvableEntry,
-    enabled: &BTreeSet<String>,
-    manifest_sizes: &mut HashMap<(String, Cpn), BTreeMap<String, u64>>,
-) -> u64 {
-    let data = provider.data();
+/// Pure Phase-1 download-size estimate: returns remote binpkg size from
+/// `snap.binpkgs` and leaves ebuild `download_size = 0` (post-Phase-1
+/// [`download::enrich_plan_download_sizes`] reads `Manifest` / `DISTDIR` only
+/// for final selected ebuilds).
+fn estimate_download_size(provider: &PortageProvider<'_>, entry: &SolvableEntry) -> u64 {
     match *entry {
         SolvableEntry::Binpkg { binpkg_idx, .. } => {
-            let p = &data.binpkgs.packages[binpkg_idx];
+            let p = &provider.universe().binpkgs.packages[binpkg_idx];
             if p.is_remote { p.size.unwrap_or(0) } else { 0 }
         }
-        SolvableEntry::Ebuild { repo_idx, .. } => {
-            let pkg = &data.repos.packages[repo_idx];
-            if pkg.src_uri.trim().is_empty() {
-                return 0;
-            }
-            let key = (pkg.repo.clone(), pkg.cpn.clone());
-            let sizes = manifest_sizes.entry(key).or_insert_with(|| {
-                let Some(repo_cfg) = data.config.repos.iter().find(|r| r.name == pkg.repo) else {
-                    return BTreeMap::new();
-                };
-                let path = repo_cfg
-                    .location
-                    .join(&pkg.cpn.category)
-                    .join(&pkg.cpn.package)
-                    .join("Manifest");
-                let Ok(text) = std::fs::read_to_string(&path) else {
-                    return BTreeMap::new();
-                };
-                mortis_store::manifest::parse_manifest(&text)
-                    .into_iter()
-                    .map(|d| (d.filename, d.size))
-                    .collect()
-            });
-            let Ok(expr) = pkg.parse_src_uri() else {
-                return 0;
-            };
-            let mut filenames = BTreeSet::new();
-            crate::fetch_bridge::collect_src_uri_filenames(&expr, enabled, &mut filenames);
-            filenames
-                .into_iter()
-                .filter(|name| !data.config.distdir.join(name).is_file())
-                .filter_map(|name| sizes.get(&name).copied())
-                .sum()
-        }
-        SolvableEntry::Vdb { .. } | SolvableEntry::AnyOfBranch { .. } => 0,
+        SolvableEntry::Ebuild { .. }
+        | SolvableEntry::Vdb { .. }
+        | SolvableEntry::AnyOfBranch { .. } => 0,
     }
 }

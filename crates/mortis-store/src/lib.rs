@@ -20,6 +20,7 @@ pub mod lock;
 pub mod manifest;
 pub mod packages;
 pub mod signature;
+pub mod snapshot;
 pub mod sys;
 pub mod use_desc;
 pub mod use_eval;

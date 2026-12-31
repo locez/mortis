@@ -2,15 +2,20 @@
 function __mortis_needs_path
     set -l tokens (commandline -opc)
     set -l cur (commandline -ct)
-    if string match -qr '^--(config-root|root|distdir|pkgdir|plan)=' -- "$cur"
+    if string match -qr '^--(config-root|root|distdir|pkgdir|plan|dump-snapshot)=' -- "$cur"
         return 0
     end
     if test (count $tokens) -ge 2
         switch $tokens[-1]
-            case --config-root --root --distdir --pkgdir --plan
+            case --config-root --root --distdir --pkgdir --plan --dump-snapshot
                 return 0
         end
         if test "$tokens[2]" = belongs; and not string match -qr '^-' -- "$cur"
+            if test "$tokens[-1]" != --color
+                return 0
+            end
+        end
+        if test "$tokens[2]" = replay; and not string match -qr '^-' -- "$cur"
             if test "$tokens[-1]" != --color
                 return 0
             end

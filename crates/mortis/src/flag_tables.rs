@@ -50,6 +50,12 @@ pub(crate) const SUBCOMMANDS: &[SubcommandSpec] = &[
         "Resolve dependencies natively (read-only plan)",
     ),
     sub(
+        "replay",
+        HelpTopic::Replay,
+        "replay [OPTIONS] <snapshot>",
+        "Replay a saved ResolveSnapshot bundle offline (zero host I/O)",
+    ),
+    sub(
         "fetch",
         HelpTopic::Fetch,
         "fetch [OPTIONS] <targets...>",

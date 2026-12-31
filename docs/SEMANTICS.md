@@ -20,7 +20,7 @@ line-number comments.
 `mortis` separates side-effectful preparation, pure planning, and imperative
 per-package execution across **strictly 9 workspace crates** (no 10th crate;
 OS/path/process safety primitives consolidate into `mortis_store::sys`
-`[planned]`):
+`[current]`):
 
 ```text
 Phase 0 (Side-Effectful Prep)          Phase 1 (Pure Snapshot -> Plan)                Phase 2 (Imperative Wave)
@@ -30,12 +30,12 @@ CLI + EMERGE_DEFAULT_OPTS              resolve(&ResolveSnapshot, &ResolveRequest
  -> `pre-resolve` hooks                 -> Layer 4: Post-select validation                (4-gate admission + FIFO)
  -> explicit cache/binhost refresh      -> Stage B: 5-class DAG + Tarjan SCC           -> Serialized MergeTransaction
  -> outer NeedsHydration /              -> ResolveOutcome::{Ready, NeedsHydration,        Stage -> Unlocked/Locked Windows
-    fixable-Conflict autounmask loop       Conflict} [planned]                            (Hooks unlocked; LockScope<'s, RANK>
+    fixable-Conflict autounmask loop       Conflict} [current]                            (Hooks unlocked; LockScope<'s, RANK>
     (<= 8 `--autounmask-write` rounds) depclean(&ResolveSnapshot, &DepcleanRequest)        confmem->plib->vdb + 2-Phase Commit)
-                                        -> DepcleanPlan [planned]                      -> MtimeDb -> finalize_wave + `post-*`
+                                        -> DepcleanPlan [current]                      -> MtimeDb -> finalize_wave + `post-*`
 ```
 
-- **`ResolveSnapshot` IR & `SolveIntent` `[planned]`:** Hard read-only boundary
+- **`ResolveSnapshot` IR & `SolveIntent` `[current]`:** Hard read-only boundary
   between Phase 0 and Phase 1 via closed pure entrypoints
   `resolve(&ResolveSnapshot, &ResolveRequest) -> ResolveOutcome` and
   `depclean(&ResolveSnapshot, &DepcleanRequest) -> DepcleanPlan` — zero hidden
@@ -70,19 +70,17 @@ with `env.d` intentionally no-op per `COMPATIBILITY.md` §5):
 
 | RuleId | Contract | Status & Owner |
 | --- | --- | --- |
-| `PROJ-01` | Chronological per-repo `profiles/updates` (`move`/`slotmove`) rewritten in-memory across VDB, binpkgs, user/profile `package.*`, targets, blockers, and `mortis-merge` replacing CPVs (preserving `physical_cpv` for disk lookups). | `[current]` `mortis-store/src/config/updates.rs`, `mortis-store/src/use_eval/updates.rs`, `mortis-solver/src/updates.rs`; `[planned]` unified at gate projection |
-| `PROJ-02` | `--dynamic-deps=y` (default): overlay live repo `*DEPEND`, `EAPI`, and `KEYWORDS` onto installed VDB packages while rewriting bound `:slot/subslot=` atoms **in-place** (never flattening `\|\| ( a:0/1= b )` disjunctions). | `[current]` `mortis-solver/src/depclean_dynamic.rs` |
-| `PROJ-03` | Recompute VDB/binpkg `iuse_effective = profile_iuse_effective ∪ explicit_IUSE ∪ (EAPI>=5 ? built_USE : ∅)`, ignoring stale on-disk `IUSE_EFFECTIVE`; pre-EAPI-5 implicit flags gated uniformly. | `[current]` `mortis-solver/src/provider/candidates.rs`, `mortis-solver/src/depclean_dynamic.rs`; `[planned]` single `PortageUniverse` helper |
+| `PROJ-01` | Chronological per-repo `profiles/updates` (`move`/`slotmove`) rewritten in-memory across VDB, binpkgs, user/profile `package.*`, targets, blockers, and `mortis-merge` replacing CPVs (preserving `physical_cpv` for disk lookups). | `[current]` unified at `PortageUniverse` (`mortis-solver/src/universe/mod.rs`), `mortis-store/src/{config,use_eval}/updates.rs`, `mortis-solver/src/updates.rs` |
+| `PROJ-02` | `--dynamic-deps=y` (default): overlay live repo `*DEPEND`, `EAPI`, and `KEYWORDS` onto installed VDB packages while rewriting bound `:slot/subslot=` atoms **in-place** (never flattening `\|\| ( a:0/1= b )` disjunctions). | `[current]` `mortis-solver/src/universe/dynamic.rs` |
+| `PROJ-03` | Recompute VDB/binpkg `iuse_effective = profile_iuse_effective ∪ explicit_IUSE ∪ (EAPI>=5 ? built_USE : ∅)`, ignoring stale on-disk `IUSE_EFFECTIVE`; pre-EAPI-5 implicit flags gated uniformly. | `[current]` single `PortageUniverse` helper (`mortis-solver/src/universe/mod.rs`) |
 | `PROJ-04` | Cross-root (`ROOT != /`): load host `BROOT` VDB read-only per solve (zero process-global cache); honor `EPREFIX` / `PORTAGE_OVERRIDE_EPREFIX` `eroot()` consistently across store, solver, merge, and queries. | `[current]` `mortis-solver/src/provider/broot.rs`, `mortis-store/src/config/paths.rs` |
-| `PROJ-05` | Single canonical `PortageUniverse` projection shared by SAT, `depclean`, `why`, `deps_tree`, and `doctor` (eliminating VDB-meta and visibility drift between SAT and `depclean`). | `[planned]` `mortis-solver/src/policy/` + `mortis-solver/src/universe.rs` |
+| `PROJ-05` | Single canonical `PortageUniverse` projection shared by SAT, `depclean`, `why`, `deps_tree`, and `doctor` (eliminating VDB-meta and visibility drift between SAT and `depclean`). | `[current]` `mortis-solver/src/policy/` + `mortis-solver/src/universe/` |
 
 ## 3. Candidate Visibility & Eligibility Table (`VIS-*`)
 
-Evaluated lazily per touched candidate. `[current]` split across
-`mortis-solver/src/provider/{candidates,binpkg_meta,binpkg_validate,exclude}.rs`
-and `mortis-solver/src/depclean_dynamic.rs`; `[planned]` single pure
-`policy::eval_visibility()` (with fast PMS validators moved back into
-`mortis-pms/src/validate.rs`).
+Evaluated lazily per touched candidate. `[current]` single pure
+`policy::eval_visibility()` (`mortis-solver/src/policy/visibility.rs`), with
+fast zero-alloc PMS validators consolidated in `mortis-pms/src/validate.rs`.
 
 | RuleId | Applies To | Stage | Semantic Rule |
 | --- | --- | --- | --- |
@@ -99,13 +97,11 @@ and `mortis-solver/src/depclean_dynamic.rs`; `[planned]` single pure
 
 ## 4. VDB Disposition & Ranking Contract (`TRG-*`, `RANK-*`)
 
-`[current]` spread across 6 preference fields on `CandidateMeta` (5 `bool`s +
-`repo_change_preferred: Option<SolvableId>`) and 3 call sites
-(`mortis-solver/src/provider/candidates.rs::{preferred_visible_subslot, build_pkg_slot_candidates}`
-and `mortis-solver/src/provider/resolvo_impl.rs::sort_candidates`); `[planned]`
-single pure `policy::eval_vdb_disposition() -> VdbDisposition` + `#[derive(Ord)]`
-`CandidateRankKey` / `AnyOfBranchKey` (with `binpkg_no_equiv_ebuild` kept on
-binpkg candidates, never conflated with VDB disposition).
+`[current]` single pure `policy::eval_vdb_disposition() -> VdbDisposition`
+(`mortis-solver/src/policy/disposition.rs`) + `#[derive(Ord)]`
+`CandidateRankKey` / `AnyOfBranchKey` (`mortis-solver/src/policy/rank.rs`),
+with `binpkg_no_equiv_ebuild` kept on binpkg candidates (never conflated with
+VDB disposition).
 
 **`VdbDisposition` Precedence (`Keep` [hard shield] > `ForceExclude` > `Keep` [fallback / scope cutoff] > `PreferReplacement`):**
 1. **`Keep` (hard shield):** CLI `--exclude` VDB exemption or partial `--emptytree`
@@ -148,10 +144,9 @@ binpkg candidates, never conflated with VDB disposition).
 
 ## 5. Dependency-Class Routing & Blocker Semantics (`DEP-*`, `BLK-*`)
 
-Single pure truth table `route_dep_class` (`[current]` distributed across
-`mortis-solver/src/provider/{resolvo_impl,broot,new_slot}.rs` and
-`mortis-solver/src/depclean.rs`; `[planned]` one function in
-`mortis-solver/src/policy/`):
+Single pure truth table `policy::route_dep_class` (`[current]`
+`mortis-solver/src/policy/routing.rs`, shared across `resolvo_impl.rs`,
+`broot.rs`, `depclean.rs`, `new_slot.rs`, and `rdep_guard.rs`):
 
 | RuleId | `SolvableKind` | `DepClass` | Condition | Routing |
 | --- | --- | --- | --- | --- |
@@ -214,8 +209,8 @@ verifiers keep `PortageUniverse` 100% warm and reset only `SolverSession`
 | Portage Symbol | `RuleId` | Mortis Owner | Parity & Test Suites |
 | --- | --- | --- | --- |
 | `create_depgraph_params`, `_frozen_depgraph_config` | `VIS-02` | `mortis-plan/src/request.rs`, `mortis-solver/src/provider/exclude.rs` | `scripts/parity_matrix.py` (`M*`) |
-| `FakeVartree._apply_dynamic_deps`, `update_dbentry` | `PROJ-01..03` | `mortis-solver/src/updates.rs`, `mortis-solver/src/depclean_dynamic.rs` (`[planned]` `PortageUniverse`) | `scripts/parity_matrix.py`, `scripts/parity_overlays_config.py` (`C15`) |
-| `Package._eval_visibility`, `depgraph._pkg_visibility_check`, `_equiv_ebuild_visible`, `_want_update_pkg`, `_reinstall_for_flags`, `_changed_deps` | `VIS-01..10`, `TRG-01..09`, `RANK-01` | `mortis-store/src/use_eval/`, `mortis-solver/src/provider/{candidates,binpkg_meta,binpkg_validate}.rs` (`[planned]` `mortis-solver/src/policy/`) | `scripts/parity_matrix.py` (`M100*`, `M101*`), `scripts/parity_eapi.py`, `scripts/parity_tree.py` |
+| `FakeVartree._apply_dynamic_deps`, `update_dbentry` | `PROJ-01..03`, `PROJ-05` | `mortis-solver/src/universe/{mod,dynamic}.rs`, `mortis-solver/src/updates.rs` | `scripts/parity_matrix.py`, `scripts/parity_overlays_config.py` (`C15`) |
+| `Package._eval_visibility`, `depgraph._pkg_visibility_check`, `_equiv_ebuild_visible`, `_want_update_pkg`, `_reinstall_for_flags`, `_changed_deps` | `VIS-01..10`, `TRG-01..09`, `RANK-01` | `mortis-store/src/use_eval/`, `mortis-pms/src/validate.rs`, `mortis-solver/src/policy/{visibility,disposition,rank}.rs` | `scripts/parity_matrix.py` (`M100*`, `M101*`), `scripts/parity_eapi.py`, `scripts/parity_tree.py` |
 | `dep_zapdeps`, `_greedy_slots` | `RANK-02`, `SOLVE-01..02` | `mortis-solver/src/provider/{encode,graph_bfs,solve}.rs` | `scripts/parity_matrix.py`, `mortis-solver/tests/blockers_anyof.rs` |
 | `_slot_operator_update_probe`, `_eliminate_rebuilds` | `TRG-09`, `SOLVE-03` | `mortis-solver/src/provider/{subslot,new_slot,solve}.rs` | `scripts/parity_matrix.py` (`M100b`), `mortis-solver/tests/sat_audit_parity.rs` |
 | `_complete_graph` | `DEP-06`, `SOLVE-05` | `mortis-solver/src/provider/rdep_guard.rs` | `scripts/parity_matrix.py`, `mortis-solver/tests/solver_hardening.rs` |

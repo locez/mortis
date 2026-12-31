@@ -331,8 +331,13 @@ fn load_repos_for_cpns_matches_full_load_on_warm_snapshot_cold_fallback_and_over
         vec!["compile", "configure", "install"]
     );
 
-    // 2. Warm snapshot via load_repos, then verify load_repos_for_cpns exact parity.
+    // 2. Warm snapshot explicitly, then verify load_repos_for_cpns exact parity.
     let full = load_repos(&cfg).unwrap();
+    assert!(
+        fx.snapshot_files().is_empty(),
+        "load_repos must be read-only"
+    );
+    assert!(warm_repo_snapshot(&cfg.config_root, &fx.primary).unwrap());
     assert_eq!(fx.snapshot_files().len(), 1);
     let warm = load_repos_for_cpns(&cfg, &targets).unwrap();
     assert_eq!(warm.packages, cold.packages);

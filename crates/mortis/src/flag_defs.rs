@@ -3,8 +3,8 @@
 
 use super::{
     ALL_OUTPUT, AUTOUNMASK_CONTINUE_VALUES, COLOR_VALUES, COMMON, CONFIG, DEPS, DESELECT, DOCTOR,
-    EXEC, FETCH, FETCH_OWNED, FlagSpec, FlagTier, MERGE_VALUES, PRUNE, QUERY, RESOLVE, SEARCH,
-    SOLVER, SOLVER_VALUES, SYNC, UPGRADE, USE, ValueKind, WHY,
+    EXEC, FETCH, FETCH_OWNED, FlagSpec, FlagTier, MERGE_VALUES, PRUNE, QUERY, REPLAY, RESOLVE,
+    SEARCH, SOLVER, SOLVER_VALUES, SYNC, UPGRADE, USE, ValueKind, WHY,
 };
 
 const fn flag(
@@ -248,7 +248,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
     opt_yn(
         Some('t'),
         "tree",
-        RESOLVE | EXEC,
+        RESOLVE | EXEC | REPLAY,
         Com,
         "Display dependency plan as an indented tree",
     ),
@@ -431,14 +431,14 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
     opt_yn(
         Some('v'),
         "verbose",
-        ALL_OUTPUT | CONFIG,
+        ALL_OUTPUT | CONFIG | REPLAY,
         Com,
         "Verbose output (full USE flags, detailed chains)",
     ),
     opt_yn(
         Some('q'),
         "quiet",
-        ALL_OUTPUT | CONFIG,
+        ALL_OUTPUT | CONFIG | REPLAY,
         Com,
         "Quiet/compact output",
     ),
@@ -447,14 +447,14 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         "color",
         Some("=y|n|auto"),
         ValueKind::Choices(COLOR_VALUES),
-        ALL_OUTPUT | CONFIG,
+        ALL_OUTPUT | CONFIG | REPLAY,
         Com,
         "Color output (auto, y/always, n/never) [inherits EMERGE_DEFAULT_OPTS]",
     ),
     bare(
         None,
         "json",
-        ALL_OUTPUT,
+        ALL_OUTPUT | REPLAY,
         Com,
         "Print structured JSON output on stdout",
     ),
@@ -599,9 +599,25 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
     bare(
         None,
         "verbose-conflicts",
-        SOLVER,
+        SOLVER | REPLAY,
         Adv,
         "Show full expanded conflict and skipped-update details",
+    ),
+    flag(
+        None,
+        "dump-snapshot",
+        Some(" <FILE>"),
+        ValueKind::File,
+        RESOLVE | PRUNE,
+        Adv,
+        "Write a sanitized offline ResolveSnapshot bundle (.json.zst) before Phase 1",
+    ),
+    bare(
+        None,
+        "raw-paths",
+        RESOLVE | PRUNE,
+        Adv,
+        "Retain host filesystem paths inside --dump-snapshot bundles",
     ),
     flag(
         None,

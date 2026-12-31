@@ -14,7 +14,8 @@ use std::process::Command;
 use common::TempRoot;
 use mortis_pms::{Cpn, Cpv};
 use mortis_store::cache::{
-    RepoIndex, load_repos, load_repos_for_query, load_repos_summary, warm_repo_snapshot,
+    RepoIndex, load_repos, load_repos_for_cpns, load_repos_for_query, load_repos_summary,
+    warm_repo_cache, warm_repo_snapshot,
 };
 use mortis_store::config::{PortageConfig, RepoConfig};
 use mortis_store::fuzzy::suggest_cpns;
@@ -211,7 +212,55 @@ fn set_mtime_secs(path: &Path, secs: i64) {
 }
 
 #[test]
-fn cold_scan_writes_snapshot_and_warm_hit_is_exact_match() {
+fn load_repos_variants_are_strictly_readonly_on_empty_and_ro_cache() {
+    if is_effective_root() {
+        return;
+    }
+    let fx = SnapshotFixture::new("strictly-readonly");
+    let cfg = fx.config();
+    let ssl_cpn: Cpn = "dev-libs/openssl".parse().unwrap();
+    let cpns: std::collections::HashSet<Cpn> = [ssl_cpn.clone()].into_iter().collect();
+
+    assert!(!fx.cache_dir().exists());
+
+    // None of the read-only load_repos* entrypoints may create var/cache/mortis
+    // or any repo-index-*.bin snapshot file.
+    assert_eq!(load_repos(&cfg).unwrap().len(), 2);
+    assert_eq!(load_repos_summary(&cfg).unwrap().len(), 2);
+    assert_eq!(
+        load_repos_for_query(&cfg, Some(&ssl_cpn), None)
+            .unwrap()
+            .index
+            .len(),
+        1
+    );
+    assert_eq!(load_repos_for_cpns(&cfg, &cpns).unwrap().len(), 1);
+    assert!(
+        !fx.cache_dir().exists(),
+        "load_repos* must never create <config_root>/var/cache/mortis on cold reads"
+    );
+    assert!(fx.snapshot_files().is_empty());
+
+    // Even when var/cache/mortis exists and is read-only (0555), all loaders
+    // succeed with zero writes.
+    fs::create_dir_all(fx.cache_dir()).unwrap();
+    fs::set_permissions(fx.cache_dir(), fs::Permissions::from_mode(0o555)).unwrap();
+    assert_eq!(load_repos(&cfg).unwrap().len(), 2);
+    assert_eq!(load_repos_summary(&cfg).unwrap().len(), 2);
+    assert_eq!(
+        load_repos_for_query(&cfg, Some(&ssl_cpn), None)
+            .unwrap()
+            .index
+            .len(),
+        1
+    );
+    assert_eq!(load_repos_for_cpns(&cfg, &cpns).unwrap().len(), 1);
+    assert!(fx.snapshot_files().is_empty());
+    fs::set_permissions(fx.cache_dir(), fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn warm_repo_cache_writes_snapshot_and_warm_hit_is_exact_match() {
     if is_effective_root() {
         return;
     }
@@ -235,9 +284,13 @@ fn cold_scan_writes_snapshot_and_warm_hit_is_exact_match() {
     fresh_cfg.config_root = PathBuf::new();
     let fresh = load_repos(&fresh_cfg).unwrap();
 
-    // Cold scan creates exactly one snapshot (only for `primary`, never `local-ov`).
+    // Cold scan is strictly read-only and creates zero snapshot files.
     let cold = load_repos(&cfg).unwrap();
     assert_eq!(cold, fresh);
+    assert!(fx.snapshot_files().is_empty());
+
+    // Explicit Phase-0 warm creates exactly one snapshot (only for `primary`, never `local-ov`).
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
     let _snap = fx.single_snapshot();
 
     // Warm scan hits snapshot and produces a 100% identical RepoIndex
@@ -271,11 +324,11 @@ fn invalidates_on_timestamp_chk_and_layout_conf_changes() {
     let fx = SnapshotFixture::new("ts-layout");
     let cfg = fx.config();
 
-    let _ = load_repos(&cfg).unwrap();
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
     let snap = fx.single_snapshot();
     let ino0 = file_ino(&snap);
 
-    // 1. Edit metadata/timestamp.chk -> must invalidate and rewrite snapshot.
+    // 1. Edit metadata/timestamp.chk -> must invalidate snapshot on read (without mutating it).
     let hit0 = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
     assert_eq!(
         SnapshotFixture::openssl_desc(&hit0),
@@ -287,18 +340,34 @@ fn invalidates_on_timestamp_chk_and_layout_conf_changes() {
         "repos/primary/metadata/timestamp.chk",
         "Sat, 26 Dec 2026 13:00:00 +0000\n",
     );
-    let _ = load_repos(&cfg).unwrap();
+    let miss1 = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
+    assert!(
+        !miss1.warnings.is_empty(),
+        "timestamp.chk update must invalidate snapshot and fall back to live md5-cache"
+    );
+    assert_eq!(
+        file_ino(&snap),
+        ino0,
+        "load_repos must not mutate stale snapshot on read"
+    );
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
     let ino1 = file_ino(&snap);
-    assert_ne!(ino1, ino0, "timestamp.chk update must invalidate snapshot");
+    assert_ne!(ino1, ino0);
 
     // 2. Edit metadata/layout.conf (same byte length, even within same tick) -> must invalidate.
     fx.tmp.write(
         "repos/primary/metadata/layout.conf",
         "masters =\nthin-manifests = false\n",
     );
-    let _ = load_repos(&cfg).unwrap();
+    let miss2 = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
+    assert!(
+        !miss2.warnings.is_empty(),
+        "layout.conf change must invalidate snapshot"
+    );
+    assert_eq!(file_ino(&snap), ino1);
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
     let ino2 = file_ino(&snap);
-    assert_ne!(ino2, ino1, "layout.conf change must invalidate snapshot");
+    assert_ne!(ino2, ino1);
 }
 
 #[test]
@@ -315,7 +384,7 @@ fn invalidates_on_git_loose_ref_packed_refs_and_detached_head() {
     );
     let cfg = fx.config();
 
-    let _ = load_repos(&cfg).unwrap();
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
     let snap = fx.single_snapshot();
     let ino0 = file_ino(&snap);
     let hit0 = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
@@ -330,9 +399,15 @@ fn invalidates_on_git_loose_ref_packed_refs_and_detached_head() {
         "repos/primary/.git/refs/heads/main",
         "2222222222222222222222222222222222222222\n",
     );
-    let _ = load_repos(&cfg).unwrap();
+    assert!(
+        !fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap())
+            .warnings
+            .is_empty(),
+        "loose ref advance must invalidate snapshot"
+    );
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
     let ino1 = file_ino(&snap);
-    assert_ne!(ino1, ino0, "loose ref advance must invalidate snapshot");
+    assert_ne!(ino1, ino0);
 
     // 2. Switch to packed ref (remove loose ref, add `.git/packed-refs`).
     fs::remove_file(fx.repo_dir.join(".git/refs/heads/main")).unwrap();
@@ -341,9 +416,15 @@ fn invalidates_on_git_loose_ref_packed_refs_and_detached_head() {
         "# pack-refs with: peeled fully-peeled sorted\n\
          2222222222222222222222222222222222222222 refs/heads/main\n",
     );
-    let _ = load_repos(&cfg).unwrap();
+    assert!(
+        !fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap())
+            .warnings
+            .is_empty(),
+        "packing refs must invalidate snapshot"
+    );
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
     let ino2 = file_ino(&snap);
-    assert_ne!(ino2, ino1, "packing refs must invalidate snapshot");
+    assert_ne!(ino2, ino1);
 
     // Confirm packed-refs state hits snapshot when unchanged.
     let hit_packed = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
@@ -356,18 +437,30 @@ fn invalidates_on_git_loose_ref_packed_refs_and_detached_head() {
         "# pack-refs with: peeled fully-peeled sorted\n\
          3333333333333333333333333333333333333333 refs/heads/main\n",
     );
-    let _ = load_repos(&cfg).unwrap();
+    assert!(
+        !fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap())
+            .warnings
+            .is_empty(),
+        "packed-refs advance must invalidate snapshot"
+    );
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
     let ino3 = file_ino(&snap);
-    assert_ne!(ino3, ino2, "packed-refs advance must invalidate snapshot");
+    assert_ne!(ino3, ino2);
 
     // 4. Detached HEAD commit advance.
     fx.tmp.write(
         "repos/primary/.git/HEAD",
         "4444444444444444444444444444444444444444\n",
     );
-    let _ = load_repos(&cfg).unwrap();
+    assert!(
+        !fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap())
+            .warnings
+            .is_empty(),
+        "detached HEAD advance must invalidate snapshot"
+    );
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
     let ino4 = file_ino(&snap);
-    assert_ne!(ino4, ino3, "detached HEAD advance must invalidate snapshot");
+    assert_ne!(ino4, ino3);
 }
 
 #[test]
@@ -378,6 +471,7 @@ fn invalidates_on_category_dir_add_delete_and_repo_root_change() {
     let fx = SnapshotFixture::new("cat-mtime");
     let cfg = fx.config();
 
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
     let initial = load_repos(&cfg).unwrap();
     assert_eq!(initial.len(), 2);
     let snap = fx.single_snapshot();
@@ -406,15 +500,17 @@ fn invalidates_on_category_dir_add_delete_and_repo_root_change() {
     );
 
     // 3. New directory added directly under repo root catches repo_root_dir mtime.
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
     let ino_before = file_ino(&snap);
     fs::create_dir_all(fx.repo_dir.join("net-misc")).unwrap();
     set_mtime_secs(&fx.repo_dir, 1_800_000_000);
-    let _ = load_repos(&cfg).unwrap();
-    assert_ne!(
-        file_ino(&snap),
-        ino_before,
+    assert!(
+        !fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap())
+            .warnings
+            .is_empty(),
         "repo root dir change must invalidate snapshot"
     );
+    assert_eq!(file_ino(&snap), ino_before);
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> u32 {
@@ -511,27 +607,30 @@ fn build_multi_chunk_fixture(tag: &str) -> SnapshotFixture {
 }
 
 #[test]
-fn corrupt_truncated_unsupported_version_and_per_section_bitflips_fallback_and_heal() {
+fn corrupt_truncated_unsupported_version_and_per_section_bitflips_fallback_readonly() {
     if is_effective_root() {
         return;
     }
-    let fx = SnapshotFixture::new("corrupt-heal");
+    let fx = SnapshotFixture::new("corrupt-fallback");
     let cfg = fx.config();
 
-    let _ = load_repos(&cfg).unwrap();
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
     let snap = fx.single_snapshot();
     let valid_bytes = fs::read(&snap).unwrap();
     let layout = parse_snapshot_layout(&valid_bytes);
     assert_eq!(layout.version, 2);
 
-    // Case 1: Truncated snapshot silently falls back to full scan and heals.
+    // Case 1: Truncated snapshot silently falls back to full scan without mutating file;
+    // explicit warm heals it.
     fs::write(&snap, &valid_bytes[..valid_bytes.len() / 2]).unwrap();
     let ino_trunc = file_ino(&snap);
-    let healed1 = load_repos(&cfg).unwrap();
+    let fallback1 = load_repos(&cfg).unwrap();
     assert_eq!(
-        SnapshotFixture::openssl_desc(&healed1),
+        SnapshotFixture::openssl_desc(&fallback1),
         "Original cached description"
     );
+    assert_eq!(file_ino(&snap), ino_trunc);
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
     assert_ne!(file_ino(&snap), ino_trunc);
     // Subsequent load hits the healed snapshot without touching disk.
     let hit1 = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
@@ -541,20 +640,26 @@ fn corrupt_truncated_unsupported_version_and_per_section_bitflips_fallback_and_h
     );
 
     // Case 2: Unsupported snapshot version (`version = 99`) and legacy `version = 1`
-    // are rejected cleanly and healed to `2`.
+    // fall back cleanly on read without mutating the file, and warm heals to `2`.
     for bad_ver in [99u32, 1u32] {
         let mut unsupported_blob = b"MRTS".to_vec();
         unsupported_blob.extend_from_slice(&bad_ver.to_le_bytes());
         unsupported_blob.extend_from_slice(&[0u8; 160]);
         fs::write(&snap, &unsupported_blob).unwrap();
         let ino_ver = file_ino(&snap);
-        let _ = load_repos(&cfg).unwrap();
-        assert_ne!(file_ino(&snap), ino_ver, "version={bad_ver} must heal");
+        let fallback = load_repos(&cfg).unwrap();
+        assert_eq!(
+            SnapshotFixture::openssl_desc(&fallback),
+            "Original cached description"
+        );
+        assert_eq!(file_ino(&snap), ino_ver);
+        assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
         assert_eq!(parse_snapshot_layout(&fs::read(&snap).unwrap()).version, 2);
     }
 
     // Case 3: Single bit-flip in EACH distinct snapshot section (header, meta, hot TOC,
-    // cold TOC, hot chunk, cold chunk) is caught by 64-bit checksum and heals.
+    // cold TOC, hot chunk, cold chunk) is caught by 64-bit checksum and falls back
+    // to live scan without mutating the snapshot file.
     let cases = [
         ("header", 12usize),
         ("meta", 0),
@@ -564,7 +669,7 @@ fn corrupt_truncated_unsupported_version_and_per_section_bitflips_fallback_and_h
         ("cold_chunk", 0),
     ];
     for (label, fixed_off) in cases {
-        let mut bytes = fs::read(&snap).unwrap();
+        let mut bytes = valid_bytes.clone();
         let cur = parse_snapshot_layout(&bytes);
         let flip_pos = match label {
             "header" => fixed_off,
@@ -578,27 +683,32 @@ fn corrupt_truncated_unsupported_version_and_per_section_bitflips_fallback_and_h
         bytes[flip_pos] ^= 0x01;
         fs::write(&snap, &bytes).unwrap();
         let ino_bad = file_ino(&snap);
-        let healed = load_repos(&cfg).unwrap();
+        let miss = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
+        assert!(
+            !miss.warnings.is_empty(),
+            "bit-flip in {label} (offset {flip_pos}) must reject corrupt snapshot"
+        );
+        let fallback = load_repos(&cfg).unwrap();
         assert_eq!(
-            SnapshotFixture::openssl_desc(&healed),
+            SnapshotFixture::openssl_desc(&fallback),
             "Original cached description"
         );
-        assert_ne!(
+        assert_eq!(
             file_ino(&snap),
             ino_bad,
-            "bit-flip in {label} (offset {flip_pos}) must fallback and heal"
+            "load_repos must remain strictly read-only on corrupt {label}"
         );
     }
 
-    // Case 4: Bad magic bytes fall back and heal.
+    // Case 4: Bad magic bytes fall back cleanly on read.
     fs::write(&snap, b"NOPE\x01\x00\x00\x00garbage").unwrap();
     let ino_magic = file_ino(&snap);
-    let healed4 = load_repos(&cfg).unwrap();
+    let fallback4 = load_repos(&cfg).unwrap();
     assert_eq!(
-        SnapshotFixture::openssl_desc(&healed4),
+        SnapshotFixture::openssl_desc(&fallback4),
         "Original cached description"
     );
-    assert_ne!(file_ino(&snap), ino_magic);
+    assert_eq!(file_ino(&snap), ino_magic);
 }
 
 #[test]
@@ -626,9 +736,11 @@ fn multi_chunk_snapshot_full_summary_and_query_match_fresh_and_skip_cold_chunks(
     let fresh = load_repos(&fresh_cfg).unwrap();
     assert!(fresh.len() >= 56, "expected >50 pkgs, got {}", fresh.len());
 
-    // Cold scan writes columnar snapshot spanning all 16 chunks.
+    // Cold scan is strictly read-only; explicit warm writes columnar snapshot spanning 16 chunks.
     let cold = load_repos(&cfg).unwrap();
     assert_eq!(cold, fresh);
+    assert!(fx.snapshot_files().is_empty());
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
     let snap = fx.single_snapshot();
     let layout = parse_snapshot_layout(&fs::read(&snap).unwrap());
     assert_eq!(layout.version, 2);
@@ -730,9 +842,15 @@ fn multi_chunk_snapshot_full_summary_and_query_match_fresh_and_skip_cold_chunks(
     assert_eq!(file_ino(&snap), ino_corrupt);
 
     let hello_cpn: Cpn = "app-misc/hello".parse().unwrap();
-    let healed_q = load_repos_for_query(&cfg, Some(&hello_cpn), None).unwrap();
-    assert_eq!(healed_q.index.len(), 1);
-    assert_ne!(file_ino(&snap), ino_corrupt, "cold chunk 0 must self-heal");
+    let fallback_q = load_repos_for_query(&cfg, Some(&hello_cpn), None).unwrap();
+    assert_eq!(fallback_q.index.len(), 1);
+    assert_eq!(
+        file_ino(&snap),
+        ino_corrupt,
+        "load_repos_for_query must fall back without mutating snapshot"
+    );
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
+    assert_ne!(file_ino(&snap), ino_corrupt, "explicit warm heals snapshot");
     assert_eq!(
         fs::read(&snap).unwrap()[layout.first_cold_chunk_off],
         orig_byte
@@ -740,35 +858,50 @@ fn multi_chunk_snapshot_full_summary_and_query_match_fresh_and_skip_cold_chunks(
 }
 
 #[test]
-fn summary_and_query_cold_misses_populate_snapshot() {
+fn warm_repo_cache_enables_warm_hits_across_all_load_variants() {
     if is_effective_root() {
         return;
     }
-    // 1. Cold `load_repos_summary` populates the snapshot for subsequent hits.
-    let fx1 = SnapshotFixture::new("cold-summary");
-    let cfg1 = fx1.config();
-    assert!(fx1.snapshot_files().is_empty());
-    let cold_sum = load_repos_summary(&cfg1).unwrap();
+    let fx = SnapshotFixture::new("warm-all-variants");
+    let cfg = fx.config();
+    let ssl_cpn: Cpn = "dev-libs/openssl".parse().unwrap();
+    let cpns: std::collections::HashSet<Cpn> = [ssl_cpn.clone()].into_iter().collect();
+
+    // Cold loads remain read-only and create no snapshot files.
+    let cold_sum = load_repos_summary(&cfg).unwrap();
+    let cold_q = load_repos_for_query(&cfg, Some(&ssl_cpn), None).unwrap();
     assert_eq!(cold_sum.len(), 2);
-    let _ = fx1.single_snapshot();
-    let warm_sum = fx1.with_unreadable_openssl(|| load_repos_summary(&cfg1).unwrap());
+    assert_eq!(cold_q.index.len(), 1);
+    assert!(fx.snapshot_files().is_empty());
+
+    // Explicit warm populates the snapshot once; all load variants hit it.
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
+    let _ = fx.single_snapshot();
+    let (warm_full, warm_sum, warm_q, warm_cpns) = fx.with_unreadable_openssl(|| {
+        (
+            load_repos(&cfg).unwrap(),
+            load_repos_summary(&cfg).unwrap(),
+            load_repos_for_query(&cfg, Some(&ssl_cpn), None).unwrap(),
+            load_repos_for_cpns(&cfg, &cpns).unwrap(),
+        )
+    });
+    assert!(warm_full.warnings.is_empty());
     assert!(warm_sum.warnings.is_empty());
+    assert!(warm_q.index.warnings.is_empty());
+    assert!(warm_cpns.warnings.is_empty());
+    assert_eq!(
+        SnapshotFixture::openssl_desc(&warm_full),
+        "Original cached description"
+    );
     assert_eq!(
         SnapshotFixture::openssl_desc(&warm_sum),
         "Original cached description"
     );
-
-    // 2. Cold `load_repos_for_query` populates the snapshot and matches warm hit.
-    let fx2 = SnapshotFixture::new("cold-query");
-    let cfg2 = fx2.config();
-    let ssl_cpn: Cpn = "dev-libs/openssl".parse().unwrap();
-    let cold_q = load_repos_for_query(&cfg2, Some(&ssl_cpn), None).unwrap();
-    let _ = fx2.single_snapshot();
-    let warm_q =
-        fx2.with_unreadable_openssl(|| load_repos_for_query(&cfg2, Some(&ssl_cpn), None).unwrap());
     assert_eq!(warm_q, cold_q);
-    assert_eq!(warm_q.index.len(), 1);
-    assert_eq!(warm_q.all_cpns.len(), 2);
+    assert_eq!(
+        SnapshotFixture::openssl_desc(&warm_cpns),
+        "Original cached description"
+    );
 }
 
 #[test]
@@ -825,7 +958,7 @@ fn symlinked_snapshot_file_is_ignored() {
     let cfg = fx.config();
 
     // Build a genuine valid snapshot first, then relocate it and symlink the cache path to it.
-    let _ = load_repos(&cfg).unwrap();
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
     let snap = fx.single_snapshot();
     let external = fx.tmp.0.join("external-snapshot.bin");
     fs::rename(&snap, &external).unwrap();
@@ -840,12 +973,20 @@ fn symlinked_snapshot_file_is_ignored() {
         "symlinked snapshot file must be ignored"
     );
 
-    // Next live load replaces the symlink atomically without modifying `external`.
+    // Live load reads cleanly without touching the symlink; explicit warm replaces
+    // the symlink atomically without modifying `external`.
     let loaded = load_repos(&cfg).unwrap();
     assert_eq!(
         SnapshotFixture::openssl_desc(&loaded),
         "Original cached description"
     );
+    assert!(
+        fs::symlink_metadata(&snap)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
     assert!(
         !fs::symlink_metadata(&snap)
             .unwrap()
@@ -983,4 +1124,35 @@ fn warm_repo_snapshot_populates_cached_repo_and_skips_uncached_overlay() {
 
     // Empty config_root returns Ok(false) without touching CWD.
     assert!(!warm_repo_snapshot(Path::new(""), &fx.repo).unwrap());
+}
+
+#[test]
+fn warm_repo_cache_honors_configured_categories_with_stray_non_category_ebuild_dir() {
+    if is_effective_root() {
+        return;
+    }
+    let fx = SnapshotFixture::new("warm-stray-cat");
+    // Restrict valid categories to `app-misc` and `dev-libs`, then drop a stray
+    // non-category directory containing an `.ebuild` (e.g. `docs/` or `stray-dir/`).
+    fx.tmp
+        .write("repos/primary/profiles/categories", "app-misc\ndev-libs\n");
+    fx.tmp.write(
+        "repos/primary/stray-dir/sample/sample-1.0.ebuild",
+        "EAPI=8\nSLOT=0\n",
+    );
+
+    let cfg = fx.config();
+    // `warm_repo_cache` MUST pass `load_configured_categories(config)` to
+    // `inspect_repo_fast_path` (matching `load_repos*`) so the stray dir does
+    // not falsely disqualify the repo from snapshot warming.
+    assert_eq!(warm_repo_cache(&cfg).unwrap(), 1);
+    let _snap = fx.single_snapshot();
+
+    // Prove subsequent `load_repos` actually hits the warmed snapshot.
+    let hit = fx.with_unreadable_openssl(|| load_repos(&cfg).unwrap());
+    assert!(hit.warnings.is_empty(), "{:?}", hit.warnings);
+    assert_eq!(
+        SnapshotFixture::openssl_desc(&hit),
+        "Original cached description"
+    );
 }

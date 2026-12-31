@@ -6,23 +6,21 @@
 
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
 
 use mortis_plan::PlanError;
 use mortis_pms::{Cpn, Cpv, DepAtom, DepExpr, Slot, VerOp, parse_dep_expr};
 use mortis_store::cache::{RepoIndex, RepoPkg};
 use mortis_store::config::PortageConfig;
-use mortis_store::use_eval::{PkgMeta, UseEvaluator};
+use mortis_store::use_eval::PkgMeta;
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 use serde::Serialize;
 
 use crate::model::DepClass;
 use crate::target::{TargetError, format_did_you_mean, one_line_desc, parse_bare_template};
-use crate::updates::{
-    IndexedUpdates, ScopedUpdates, build_effective_vdb_index, rewrite_dep_expr,
-    vdb_indices_for_effective_cpn,
-};
+use crate::universe::PortageUniverse;
+use crate::updates::{IndexedUpdates, ScopedUpdates, rewrite_dep_expr};
 
 /// Minimum number of repository ebuilds before spawning worker threads.
 const PARALLEL_THRESHOLD: usize = 64;
@@ -94,51 +92,35 @@ pub fn why_all(
         ));
     }
 
-    let updates = ScopedUpdates::from_config(config);
-    let vdb_eff = build_effective_vdb_index(&updates, vdb);
-    let target_atom = resolve_why_all_target(repos, vdb, &updates, vdb_eff.as_ref(), trimmed)?;
+    let universe = PortageUniverse::from_config_repos_vdb(config, repos, vdb, None, true);
+    let target_atom = resolve_why_all_target(&universe, trimmed)?;
     let target_cpn = target_atom.cpn.clone();
-    let matcher = TargetMatcher::new(&target_atom, repos, vdb, &updates, vdb_eff.as_ref());
+    let matcher = TargetMatcher::new(&target_atom, &universe);
 
-    let mut installed_cpvs: Vec<Cpv> =
-        vdb_indices_for_effective_cpn(vdb, vdb_eff.as_ref(), &target_cpn)
-            .iter()
-            .filter_map(|&vi| {
-                let p = &vdb.packages[vi];
-                let (eff_cpv, eff_slot) = updates.effective_vdb_cpv_slot(p);
-                let repo_opt = (!p.repo.is_empty()).then_some(p.repo.as_str());
-                (target_atom.matches_cpv(&eff_cpv)
-                    && target_atom.matches_slot(&eff_slot)
-                    && target_atom.matches_repo(repo_opt))
-                .then_some(eff_cpv)
-            })
-            .collect();
+    let mut installed_cpvs: Vec<Cpv> = universe
+        .vdb_indices_for_cpn(&target_cpn)
+        .iter()
+        .filter_map(|&vi| {
+            let p = &vdb.packages[vi];
+            let (eff_cpv, eff_slot) = universe.effective_vdb_cpv_slot(vi);
+            let repo_opt = (!p.repo.is_empty()).then_some(p.repo.as_str());
+            (target_atom.matches_cpv(&eff_cpv)
+                && target_atom.matches_slot(&eff_slot)
+                && target_atom.matches_repo(repo_opt))
+            .then_some(eff_cpv)
+        })
+        .collect();
     installed_cpvs.sort();
     let installed_versions: Vec<String> =
         installed_cpvs.into_iter().map(|c| c.to_string()).collect();
 
-    let repo_hits = scan_repo_packages(repos, &updates, &matcher);
-    let vdb_hits = scan_vdb_only_packages(repos, vdb, &updates, &matcher);
+    let repo_hits = scan_repo_packages(repos, &universe.updates, &matcher);
+    let vdb_hits = scan_vdb_only_packages(&universe, &matcher);
 
     let dependents = if repo_hits.is_empty() && vdb_hits.is_empty() {
         Vec::new()
     } else {
-        let evaluator = UseEvaluator::new(config);
-        let repo_priorities: HashMap<&str, i32> = config
-            .repos
-            .iter()
-            .map(|r| (r.name.as_str(), r.priority))
-            .collect();
-        group_matches(
-            repos,
-            vdb,
-            &updates,
-            vdb_eff.as_ref(),
-            &evaluator,
-            &repo_priorities,
-            repo_hits,
-            vdb_hits,
-        )
+        group_matches(&universe, repo_hits, vdb_hits)
     };
 
     Ok(WhyAllReport {
@@ -175,13 +157,10 @@ struct TargetMatcher<'a> {
 }
 
 impl<'a> TargetMatcher<'a> {
-    fn new(
-        target_atom: &'a DepAtom,
-        repos: &'a RepoIndex,
-        vdb: &'a VdbIndex,
-        updates: &ScopedUpdates,
-        vdb_eff: Option<&HashMap<Cpn, Vec<usize>>>,
-    ) -> Self {
+    fn new(target_atom: &'a DepAtom, universe: &'a PortageUniverse<'a>) -> Self {
+        let updates = &universe.updates;
+        let repos = universe.repos;
+        let vdb = universe.vdb;
         let needles: Vec<String> = updates
             .reverse_move_aliases(&target_atom.cpn)
             .into_iter()
@@ -204,12 +183,12 @@ impl<'a> TargetMatcher<'a> {
                     });
                 }
             }
-            for &vi in vdb_indices_for_effective_cpn(vdb, vdb_eff, &target_atom.cpn) {
+            for &vi in universe.vdb_indices_for_cpn(&target_atom.cpn) {
                 let p = &vdb.packages[vi];
                 let (eff_cpv, eff_slot) = if updates.is_empty() {
                     (Cow::Borrowed(&p.cpv), Cow::Borrowed(&p.slot))
                 } else {
-                    let (c, s) = updates.effective_vdb_cpv_slot(p);
+                    let (c, s) = universe.effective_vdb_cpv_slot(vi);
                     (Cow::Owned(c), Cow::Owned(s))
                 };
                 let repo_opt = (!p.repo.is_empty()).then_some(p.repo.as_str());
@@ -370,22 +349,20 @@ fn scan_repo_slice(
 }
 
 fn scan_vdb_only_packages(
-    repos: &RepoIndex,
-    vdb: &VdbIndex,
-    updates: &ScopedUpdates,
+    universe: &PortageUniverse<'_>,
     matcher: &TargetMatcher<'_>,
 ) -> Vec<RawMatch> {
     let mut conds = Vec::new();
     let mut out = Vec::new();
-    for (idx, pkg) in vdb.packages.iter().enumerate() {
+    for (idx, pkg) in universe.vdb.packages.iter().enumerate() {
         // Avoid duplicating evaluated VDB edges when the exact effective CPV is
         // already present in `repos` with full un-evaluated USE-conditional metadata.
-        let eff_cpv = if updates.is_empty() {
+        let eff_cpv = if universe.updates.is_empty() {
             Cow::Borrowed(&pkg.cpv)
         } else {
-            Cow::Owned(updates.effective_vdb_cpv_slot(pkg).0)
+            Cow::Owned(universe.effective_vdb_cpv_slot(idx).0)
         };
-        if repos.find(eff_cpv.as_ref(), None).is_some() {
+        if universe.repos.find(eff_cpv.as_ref(), None).is_some() {
             continue;
         }
         let deps = [
@@ -395,7 +372,9 @@ fn scan_vdb_only_packages(
             (DepClass::Bdepend, pkg.bdepend.as_str()),
             (DepClass::Pdepend, pkg.pdepend.as_str()),
         ];
-        let pkg_updates = updates.for_repo((!pkg.repo.is_empty()).then_some(pkg.repo.as_str()));
+        let pkg_updates = universe
+            .updates
+            .for_repo((!pkg.repo.is_empty()).then_some(pkg.repo.as_str()));
         let edges = collect_pkg_edges(deps, pkg_updates, matcher, &mut conds);
         if !edges.is_empty() {
             out.push(RawMatch {
@@ -477,14 +456,8 @@ struct GroupAcc<'a> {
     edges: BTreeSet<(u8, WhyAllEdge)>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn group_matches<'a>(
-    repos: &'a RepoIndex,
-    vdb: &'a VdbIndex,
-    updates: &ScopedUpdates,
-    vdb_eff: Option<&HashMap<Cpn, Vec<usize>>>,
-    evaluator: &UseEvaluator,
-    repo_priorities: &HashMap<&str, i32>,
+    universe: &'a PortageUniverse<'a>,
     repo_hits: Vec<RawMatch>,
     vdb_hits: Vec<RawMatch>,
 ) -> Vec<WhyAllDependent> {
@@ -493,14 +466,20 @@ fn group_matches<'a>(
     for hit in repo_hits.into_iter().chain(vdb_hits) {
         let (cpn, cpv, repo, visible) = match hit.source {
             MatchSource::Repo(idx) => {
-                let p = &repos.packages[idx];
+                let p = &universe.repos.packages[idx];
                 let meta = PkgMeta::from(p);
-                let vis = evaluator.check_mask(&meta).is_none()
-                    && evaluator.check_keywords(&meta).is_ok()
+                let vis = universe.evaluator.check_mask(&meta).is_none()
+                    && universe.evaluator.check_keywords(&meta).is_ok()
                     && {
-                        let eff_use = evaluator.eval_use(&meta);
-                        evaluator.check_properties(&meta, &eff_use.enabled).is_ok()
-                            && evaluator.check_restrict(&meta, &eff_use.enabled).is_ok()
+                        let eff_use = universe.evaluator.eval_use(&meta);
+                        universe
+                            .evaluator
+                            .check_properties(&meta, &eff_use.enabled)
+                            .is_ok()
+                            && universe
+                                .evaluator
+                                .check_restrict(&meta, &eff_use.enabled)
+                                .is_ok()
                     };
                 (
                     Cow::Borrowed(&p.cpn),
@@ -510,17 +489,17 @@ fn group_matches<'a>(
                 )
             }
             MatchSource::Vdb(idx) => {
-                let p: &VdbPkg = &vdb.packages[idx];
-                let (cpn, cpv) = if updates.is_empty() {
+                let p: &VdbPkg = &universe.vdb.packages[idx];
+                let (cpn, cpv) = if universe.updates.is_empty() {
                     (Cow::Borrowed(&p.cpn), Cow::Borrowed(&p.cpv))
                 } else {
-                    let (eff_cpv, _) = updates.effective_vdb_cpv_slot(p);
+                    let (eff_cpv, _) = universe.effective_vdb_cpv_slot(idx);
                     (Cow::Owned(eff_cpv.cpn()), Cow::Owned(eff_cpv))
                 };
                 (cpn, cpv, p.repo.as_str(), true)
             }
         };
-        let prio = repo_priorities.get(repo).copied().unwrap_or(0);
+        let prio = universe.repo_priorities.get(repo).copied().unwrap_or(0);
         let rank = (visible, cpv.clone(), prio, Reverse(repo));
 
         let entry = by_cpn.entry(cpn).or_insert_with(|| GroupAcc {
@@ -541,7 +520,7 @@ fn group_matches<'a>(
     by_cpn
         .into_iter()
         .map(|(cpn, acc)| {
-            let installed = !vdb_indices_for_effective_cpn(vdb, vdb_eff, cpn.as_ref()).is_empty();
+            let installed = !universe.vdb_indices_for_cpn(cpn.as_ref()).is_empty();
             WhyAllDependent {
                 cpn: cpn.to_string(),
                 cpv: acc.best_rank.1.to_string(),
@@ -566,19 +545,19 @@ fn dep_class_str_rank(class: &str) -> u8 {
 }
 
 fn resolve_why_all_target(
-    repos: &RepoIndex,
-    vdb: &VdbIndex,
-    updates: &ScopedUpdates,
-    vdb_eff: Option<&HashMap<Cpn, Vec<usize>>>,
+    universe: &PortageUniverse<'_>,
     trimmed: &str,
 ) -> Result<DepAtom, PlanError> {
+    let repos = universe.repos;
+    let vdb = universe.vdb;
+    let updates = &universe.updates;
     let mut all_cpns: Vec<&Cpn> = vdb
         .by_cpn
         .keys()
         .chain(repos.by_cpn.keys())
         .chain(repos.uncached_by_cpn.keys())
         .collect();
-    if let Some(eff_map) = vdb_eff {
+    if let Some(eff_map) = universe.vdb_effective_by_cpn.as_ref() {
         all_cpns.extend(eff_map.keys());
     }
 
@@ -591,7 +570,7 @@ fn resolve_why_all_target(
         let atom = updates.rewrite_root_atom(vdb, &atom);
         let exists = repos.by_cpn.contains_key(&atom.cpn)
             || repos.uncached_by_cpn.contains_key(&atom.cpn)
-            || !vdb_indices_for_effective_cpn(vdb, vdb_eff, &atom.cpn).is_empty();
+            || !universe.vdb_indices_for_cpn(&atom.cpn).is_empty();
         if !exists {
             let msg = match format_did_you_mean(all_cpns, trimmed) {
                 Some(dym) => format!("no package matching target '{trimmed}' ({dym})"),
@@ -634,8 +613,7 @@ fn resolve_why_all_target(
                 Err(PlanError::Source(msg))
             }
             _ => Err(PlanError::Source(
-                format_ambiguous(trimmed, &matches, &template, repos, vdb, updates, vdb_eff)
-                    .format_flat(),
+                format_ambiguous(trimmed, &matches, &template, universe).format_flat(),
             )),
         };
     }
@@ -701,15 +679,12 @@ fn format_ambiguous(
     raw: &str,
     matches: &BTreeSet<Cpn>,
     template: &DepAtom,
-    repos: &RepoIndex,
-    vdb: &VdbIndex,
-    updates: &ScopedUpdates,
-    vdb_eff: Option<&HashMap<Cpn, Vec<usize>>>,
+    universe: &PortageUniverse<'_>,
 ) -> TargetError {
     let mut lines = Vec::with_capacity(matches.len());
     for cpn in matches {
-        let installed = !vdb_indices_for_effective_cpn(vdb, vdb_eff, cpn).is_empty();
-        let desc = best_description(repos, vdb, updates, cpn);
+        let installed = !universe.vdb_indices_for_cpn(cpn).is_empty();
+        let desc = best_description(universe.repos, universe.vdb, &universe.updates, cpn);
         let line = match (installed, desc.as_deref().filter(|d| !d.is_empty())) {
             (true, Some(d)) => format!("{cpn} [installed] - {d}"),
             (true, None) => format!("{cpn} [installed]"),

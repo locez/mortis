@@ -59,17 +59,7 @@ pub(crate) fn credentials_from_uri(uri: &Uri) -> Option<Credentials> {
 
 /// Strips any `userinfo@` segment from `url` so credentials are never logged
 /// or included in error messages.
-pub(crate) fn redact_url(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_owned();
-    };
-    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..auth_end];
-    let Some((_, hostport)) = authority.rsplit_once('@') else {
-        return url.to_owned();
-    };
-    format!("{scheme}://{hostport}{}", &rest[auth_end..])
-}
+pub(crate) use mortis_store::sys::redact::redact_url_credentials as redact_url;
 
 /// Resolves the default `.netrc` path (`$NETRC` if non-empty, else
 /// `$HOME/.netrc`).

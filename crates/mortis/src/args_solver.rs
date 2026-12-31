@@ -37,6 +37,8 @@ pub(crate) struct ParsedSolver {
     pub(crate) fetch_distdir: Option<PathBuf>,
     pub(crate) fetch_pkgdir: Option<PathBuf>,
     pub(crate) fetch_emit_plan: bool,
+    pub(crate) dump_snapshot: Option<PathBuf>,
+    pub(crate) raw_paths: bool,
 }
 
 pub(crate) enum SolverParse {
@@ -70,6 +72,8 @@ pub(crate) fn parse_solver_tokens(
     let mut fetch_distdir = None;
     let mut fetch_pkgdir = None;
     let mut fetch_emit_plan = false;
+    let mut dump_snapshot = None;
+    let mut raw_paths = false;
     if started_as_upgrade {
         req.update = true;
         req.deep = true;
@@ -209,6 +213,12 @@ pub(crate) fn parse_solver_tokens(
             Long("verbose-conflicts") => {
                 req.verbose_conflicts = true;
                 explicit.verbose_conflicts = true;
+            }
+            Long("dump-snapshot") if mode == SolverMode::Resolve => {
+                dump_snapshot = Some(PathBuf::from(parser.value()?));
+            }
+            Long("raw-paths") if mode == SolverMode::Resolve => {
+                raw_paths = true;
             }
             Long("backtrack") => {
                 backtrack = Some(extra::parse_nonneg_usize(&mut parser, "backtrack")?);
@@ -511,6 +521,8 @@ pub(crate) fn parse_solver_tokens(
         fetch_distdir,
         fetch_pkgdir,
         fetch_emit_plan,
+        dump_snapshot,
+        raw_paths,
     })))
 }
 

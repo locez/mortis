@@ -73,7 +73,7 @@ pub(super) fn autounmask_base_atom(
     let cpn = cpv.cpn();
     let mut is_latest = true;
     let mut is_latest_in_slot = true;
-    let data = provider.data();
+    let data = provider.universe();
 
     let mut check_other =
         |other_ver: &mortis_pms::Version, other_slot: &str, visible: bool| -> bool {
@@ -387,7 +387,7 @@ pub(super) fn verify_merged_use_changes(
         }
     }
 
-    let data = provider.data();
+    let data = provider.universe();
     let evaluator = provider.evaluator();
     let mut checked_repo_idxs: BTreeSet<usize> = BTreeSet::new();
     for cpv in &affected_cpvs {
@@ -629,7 +629,7 @@ fn all_candidates_for_cpn(
     provider: &PortageProvider<'_>,
     cpn: &Cpn,
 ) -> Vec<(Cpv, Slot, Option<String>)> {
-    let data = provider.data();
+    let data = provider.universe();
     let mut out = Vec::new();
     for &vi in provider.vdb_indices_for_cpn(cpn) {
         let m = provider.cached_vdb_meta(vi);

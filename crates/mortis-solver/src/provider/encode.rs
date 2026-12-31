@@ -1,6 +1,7 @@
 //! Slot resolution and encoding of grounded PMS expressions into `resolvo`
 //! requirements, unions, blockers, and `AnyOf` groups.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use mortis_pms::{Blocker, Cpn, DepAtom, SlotDep};
@@ -9,21 +10,38 @@ use resolvo::{ConditionalRequirement, DenseIndex, NameId, Requirement, SolvableI
 use super::{CandidateMeta, PortageProvider};
 use crate::intern::{BranchItem, InternArena, NameKey, SolvableEntry, VersionSetKey};
 use crate::model::{DepClass, GroundedAtom, GroundedExpr};
+use crate::policy::rank::SlotRankKey;
 use crate::target::{TargetError, resolve_solver_target};
 
 impl PortageProvider<'_> {
     pub(crate) fn parse_target_atom(&self, raw: &str) -> Result<DepAtom, TargetError> {
         let st = self.state.borrow();
-        let atom = resolve_solver_target(self.data, st.known_slots.keys(), raw)?;
-        Ok(self.updates.rewrite_root_atom(&self.data.vdb, &atom))
+        let atom = resolve_solver_target(
+            self.universe.repos,
+            self.universe.vdb,
+            self.universe.binpkgs,
+            &self.universe.updates,
+            st.known_slots.keys(),
+            raw,
+        )?;
+        Ok(self
+            .universe
+            .updates
+            .rewrite_root_atom(self.universe.vdb, &atom))
     }
 
     pub(super) fn is_provided(&self, atom: &DepAtom) -> bool {
-        self.provided_cpvs.iter().any(|cpv| atom.matches_cpv(cpv))
+        self.universe
+            .provided_cpvs
+            .iter()
+            .any(|cpv| atom.matches_cpv(cpv))
     }
 
     pub(crate) fn is_grounded_provided(&self, atom: &GroundedAtom) -> bool {
-        self.provided_cpvs.iter().any(|cpv| atom.matches_cpv(cpv))
+        self.universe
+            .provided_cpvs
+            .iter()
+            .any(|cpv| atom.matches_cpv(cpv))
     }
 
     /// Returns slots for `atom` filtered to slots with at least one candidate
@@ -44,11 +62,11 @@ impl PortageProvider<'_> {
         let filtered: Vec<String> = all
             .iter()
             .filter(|s| {
-                self.data.repos.get(&atom.cpn).any(|p| {
+                self.universe.repos.get(&atom.cpn).any(|p| {
                     p.slot.slot == **s && atom.matches_pkg(&p.cpv, Some(&p.slot), Some(&p.repo))
                 }) || self.binpkg_indices_for_cpn(&atom.cpn).iter().any(|&bi| {
-                    let p = &self.data.binpkgs.packages[bi];
-                    let (eff_cpv, eff_slot) = self.updates.effective_binpkg_cpv_slot(p);
+                    let p = &self.universe.binpkgs.packages[bi];
+                    let (eff_cpv, eff_slot) = self.universe.updates.effective_binpkg_cpv_slot(p);
                     eff_slot.slot == **s
                         && atom.matches_pkg(
                             &eff_cpv,
@@ -66,16 +84,25 @@ impl PortageProvider<'_> {
     }
 
     pub(super) fn record_missed_uncached(&self, cpn: &Cpn) {
-        if self.data.repos.has_uncached(cpn) || self.data.repos.has_unvalidated_md5(cpn) {
-            self.state
-                .borrow_mut()
-                .missed_uncached_cpns
-                .insert(cpn.clone());
+        let uncached = self.universe.repos.has_uncached(cpn);
+        let unvalidated = self.universe.repos.has_unvalidated_md5(cpn);
+        if uncached || unvalidated {
+            let mut st = self.state.borrow_mut();
+            if uncached {
+                st.missed_uncached_cpns.insert(cpn.clone());
+            }
+            if unvalidated {
+                st.missed_unvalidated_md5_cpns.insert(cpn.clone());
+            }
         }
     }
 
-    pub(super) fn take_missed_uncached(&self) -> BTreeSet<Cpn> {
-        std::mem::take(&mut self.state.borrow_mut().missed_uncached_cpns)
+    pub(super) fn take_missed_uncached(&self) -> (BTreeSet<Cpn>, BTreeSet<Cpn>) {
+        let mut st = self.state.borrow_mut();
+        (
+            std::mem::take(&mut st.missed_uncached_cpns),
+            std::mem::take(&mut st.missed_unvalidated_md5_cpns),
+        )
     }
 
     /// Whether unslotted/`*` slot ranking prefers already-installed slots over
@@ -138,18 +165,7 @@ impl PortageProvider<'_> {
             }
         }
 
-        struct SlotRank {
-            is_superseded: bool,
-            is_changed_target: bool,
-            has_verified_viable: bool,
-            has_viable: bool,
-            has_vdb: bool,
-            max_viable_ver: Option<mortis_pms::Version>,
-            max_any_ver: Option<mortis_pms::Version>,
-            slot: String,
-        }
-
-        let mut ranked: Vec<SlotRank> = slots
+        let mut ranked: Vec<SlotRankKey> = slots
             .into_iter()
             .map(|slot| {
                 let vdb_info = self
@@ -190,50 +206,33 @@ impl PortageProvider<'_> {
                     non_vdb_max
                 };
                 let max_any_ver = self
-                    .data
+                    .universe
                     .repos
                     .get(cpn)
                     .filter(|p| p.slot.slot == slot)
                     .map(|p| p.cpv.version.clone())
                     .chain(self.binpkg_indices_for_cpn(cpn).iter().filter_map(|&bi| {
-                        let p = &self.data.binpkgs.packages[bi];
-                        let (eff_cpv, eff_slot) = self.updates.effective_binpkg_cpv_slot(p);
+                        let p = &self.universe.binpkgs.packages[bi];
+                        let (eff_cpv, eff_slot) =
+                            self.universe.updates.effective_binpkg_cpv_slot(p);
                         (eff_slot.slot == slot).then_some(eff_cpv.version)
                     }))
                     .chain(vdb_ver)
                     .max();
-                let is_superseded = superseded_slots.contains(&slot);
-                let is_changed_target = changed_slot_targets.contains(&slot);
-                SlotRank {
-                    is_superseded,
-                    is_changed_target,
-                    has_verified_viable,
-                    has_viable,
-                    has_vdb,
-                    max_viable_ver,
-                    max_any_ver,
-                    slot,
+                SlotRankKey {
+                    is_superseded: superseded_slots.contains(&slot),
+                    is_changed_target: Reverse(changed_slot_targets.contains(&slot)),
+                    has_verified_viable: Reverse(has_verified_viable),
+                    has_viable: Reverse(has_viable),
+                    prefer_installed_vdb: Reverse(prefer_installed_slot && has_vdb),
+                    max_viable_ver: Reverse(max_viable_ver),
+                    max_any_ver: Reverse(max_any_ver),
+                    slot: Reverse(slot),
                 }
             })
             .collect();
-        ranked.sort_by(|a, b| {
-            a.is_superseded
-                .cmp(&b.is_superseded)
-                .then_with(|| b.is_changed_target.cmp(&a.is_changed_target))
-                .then_with(|| b.has_verified_viable.cmp(&a.has_verified_viable))
-                .then_with(|| b.has_viable.cmp(&a.has_viable))
-                .then_with(|| {
-                    if prefer_installed_slot {
-                        b.has_vdb.cmp(&a.has_vdb)
-                    } else {
-                        std::cmp::Ordering::Equal
-                    }
-                })
-                .then_with(|| b.max_viable_ver.cmp(&a.max_viable_ver))
-                .then_with(|| b.max_any_ver.cmp(&a.max_any_ver))
-                .then_with(|| b.slot.cmp(&a.slot))
-        });
-        let ordered: Vec<String> = ranked.into_iter().map(|r| r.slot).collect();
+        ranked.sort();
+        let ordered: Vec<String> = ranked.into_iter().map(|r| r.slot.0).collect();
         self.state
             .borrow_mut()
             .ranked_slots_cache

@@ -3,6 +3,7 @@
 //! `Arc<dyn Resolver>`) through `mortis_kernel::weave` in deterministic order.
 //! Optional fetch fibers that cannot provide simply skip (clean degradation).
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::Arc;
 
@@ -36,44 +37,56 @@ pub(crate) fn load_portage_config(cfg: &SolverConfig) -> Result<PortageConfig, S
         .map_err(output::format_plan_error)
 }
 
-/// Loads repositories, VDB, and binpkgs in parallel using an already-loaded
-/// [`PortageConfig`], refreshing remote binhost `Packages` indexes first when
-/// `request.getbinpkg` (`-g`/`-G`) or `FEATURES="getbinpkg"` (unless
-/// `--getbinpkg=n`) is active (`PAR-3`, H5).
-pub(crate) fn load_solver_data_for_request(
-    config: PortageConfig,
+/// Phase-0 explicit remote binhost `Packages` index refresh (`PAR-3`, H5).
+///
+/// Runs HTTP refresh strictly when `request.getbinpkg` (`-g`/`-G`) or
+/// `FEATURES="getbinpkg"` (unless `--getbinpkg=n`) is active and returns any
+/// in-memory `Packages` index overrides (used when `<eroot>/var/cache/edb/binhost`
+/// is read-only) for subsequent read-only [`load_solver_data_readonly`].
+pub(crate) fn refresh_binhosts_phase0(
+    config: &PortageConfig,
     request: &ResolveRequest,
     verbosity: Verbosity,
     color: ColorChoice,
-) -> Result<(SolverData, u64), String> {
-    let mut in_memory = std::collections::BTreeMap::new();
-    if request.remote_binpkgs_enabled(config.features.contains("getbinpkg"))
-        && !config.binrepos.is_empty()
+) -> BTreeMap<String, Vec<u8>> {
+    if !request.remote_binpkgs_enabled(config.features.contains("getbinpkg"))
+        || config.binrepos.is_empty()
     {
-        let transport = HttpTransport::from_make_conf(&config.make_conf);
-        let report = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt.block_on(refresh_binhost_indexes(
-                &transport,
-                &config,
-                &BinhostRefreshOptions::default(),
-            )),
-            Err(err) => mortis_fetch::BinhostRefreshReport {
-                warnings: vec![format!("binhost refresh runtime failed: {err}")],
-                ..Default::default()
-            },
-        };
-        if verbosity != Verbosity::Quiet {
-            let warn = Style::for_stderr(color).paint("33;1", "warning:");
-            for msg in &report.warnings {
-                eprintln!("mortis: {warn} {msg}");
-            }
-        }
-        in_memory = report.in_memory_indexes;
+        return BTreeMap::new();
     }
-    SolverEngine::load_data_with_binhost_overrides(config, &in_memory)
+    let transport = HttpTransport::from_make_conf(&config.make_conf);
+    let report = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt.block_on(refresh_binhost_indexes(
+            &transport,
+            config,
+            &BinhostRefreshOptions::default(),
+        )),
+        Err(err) => mortis_fetch::BinhostRefreshReport {
+            warnings: vec![format!("binhost refresh runtime failed: {err}")],
+            ..Default::default()
+        },
+    };
+    if verbosity != Verbosity::Quiet {
+        let warn = Style::for_stderr(color).paint("33;1", "warning:");
+        for msg in &report.warnings {
+            eprintln!("mortis: {warn} {msg}");
+        }
+    }
+    report.in_memory_indexes
+}
+
+/// Strictly read-only repository, VDB, and binary-package index loader using an
+/// already-loaded [`PortageConfig`] and any Phase-0 refreshed binhost index
+/// bytes from [`refresh_binhosts_phase0`]. Never performs network I/O or writes
+/// `repo-index-*.bin`.
+pub(crate) fn load_solver_data_readonly(
+    config: PortageConfig,
+    binhost_overrides: &BTreeMap<String, Vec<u8>>,
+) -> Result<(SolverData, u64), String> {
+    SolverEngine::load_data_with_binhost_overrides(config, binhost_overrides)
         .map_err(output::format_plan_error)
 }
 
@@ -701,26 +714,20 @@ mod tests {
             cfg
         };
 
+        let load = |cfg: PortageConfig, req: &ResolveRequest| {
+            let overrides =
+                refresh_binhosts_phase0(&cfg, req, Verbosity::Quiet, ColorChoice::Never);
+            load_solver_data_readonly(cfg, &overrides).unwrap()
+        };
+
         // 1. Without `-g`/`-G` and without `FEATURES="getbinpkg"`: must NOT hit network.
         let req_local = ResolveRequest::default();
-        let (data_no_g, _) = load_solver_data_for_request(
-            mk_cfg("no-g", false),
-            &req_local,
-            Verbosity::Quiet,
-            ColorChoice::Never,
-        )
-        .unwrap();
+        let (data_no_g, _) = load(mk_cfg("no-g", false), &req_local);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
         assert!(data_no_g.binpkgs.is_empty());
 
         // 2. With `FEATURES="getbinpkg"` and `request.getbinpkg == false`: MUST refresh and load!
-        let (data_feat, _) = load_solver_data_for_request(
-            mk_cfg("feat-g", true),
-            &req_local,
-            Verbosity::Quiet,
-            ColorChoice::Never,
-        )
-        .unwrap();
+        let (data_feat, _) = load(mk_cfg("feat-g", true), &req_local);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert_eq!(data_feat.binpkgs.len(), 1);
         assert_eq!(
@@ -733,13 +740,7 @@ mod tests {
             no_getbinpkg: true,
             ..ResolveRequest::default()
         };
-        let (data_feat_no_g, _) = load_solver_data_for_request(
-            mk_cfg("feat-no-g", true),
-            &req_no_g,
-            Verbosity::Quiet,
-            ColorChoice::Never,
-        )
-        .unwrap();
+        let (data_feat_no_g, _) = load(mk_cfg("feat-no-g", true), &req_no_g);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(data_feat_no_g.binpkgs.is_empty());
 
@@ -748,13 +749,7 @@ mod tests {
             getbinpkg: true,
             ..ResolveRequest::default()
         };
-        let (data_g, _) = load_solver_data_for_request(
-            mk_cfg("cli-g", false),
-            &req_g,
-            Verbosity::Quiet,
-            ColorChoice::Never,
-        )
-        .unwrap();
+        let (data_g, _) = load(mk_cfg("cli-g", false), &req_g);
         srv.join().unwrap();
         assert_eq!(hits.load(Ordering::SeqCst), 2);
         assert_eq!(data_g.binpkgs.len(), 1);

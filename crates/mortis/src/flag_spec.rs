@@ -38,13 +38,14 @@ pub(crate) const USE: u32 = 1 << 14;
 pub(crate) const DOCTOR: u32 = 1 << 15;
 pub(crate) const DEPS: u32 = 1 << 16;
 pub(crate) const CONFIG: u32 = 1 << 17;
+pub(crate) const REPLAY: u32 = 1 << 18;
 
 pub(crate) const QUERY: u32 = SEARCH | WHY | SHOW | DEPS;
 pub(crate) const SOLVER: u32 = RESOLVE | WEAVE | UPGRADE | FETCH;
 pub(crate) const EXEC: u32 = WEAVE | UPGRADE;
 pub(crate) const ALL_OUTPUT: u32 =
     SOLVER | FETCH_OWNED | PRUNE | DESELECT | QUERY | SYNC | FILES | BELONGS | USE | DOCTOR;
-pub(crate) const COMMON: u32 = ALL_OUTPUT | CONFIG | COMPLETIONS;
+pub(crate) const COMMON: u32 = ALL_OUTPUT | CONFIG | COMPLETIONS | REPLAY;
 
 /// Help output topic (`None` = top-level `mortis --help`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -61,6 +62,8 @@ pub(crate) enum HelpTopic {
     Deselect,
     /// `mortis resolve --help`
     Resolve,
+    /// `mortis replay --help`
+    Replay,
     /// `mortis fetch --help`
     Fetch,
     /// `mortis sync --help`
@@ -95,6 +98,7 @@ impl HelpTopic {
             Self::Config => CONFIG,
             Self::Deselect => DESELECT,
             Self::Resolve => RESOLVE,
+            Self::Replay => REPLAY,
             Self::Fetch => FETCH,
             Self::Sync => SYNC,
             Self::Search => SEARCH,

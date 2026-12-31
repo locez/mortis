@@ -6,15 +6,16 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use mortis_pms::{Cpn, Cpv};
-use mortis_store::packages::UserPatchCache;
 use mortis_store::use_eval::{EffectiveUse, PkgMeta};
 
-#[path = "binpkg_validate.rs"]
-mod validate;
-
-use super::exclude::chost_matches_pattern;
 use super::{CandidateMeta, PortageProvider};
 use crate::model::{ExclusionTag, deps_changed_vs_ebuild, eval_token_expr, reinstall_for_flags};
+use crate::policy::disposition::VdbDisposition;
+use crate::policy::routing::parse_eapi_num;
+use crate::policy::visibility::{
+    BinpkgVisibilityInput, VdbVisibilityInput, VisibilityMode, VisibilityTarget, eval_visibility,
+};
+use crate::universe::compute_built_use_sets;
 
 impl PortageProvider<'_> {
     /// Returns `true` when remote binary package `binpkg_idx` is shadowed by a
@@ -22,89 +23,80 @@ impl PortageProvider<'_> {
     /// `(cpv, build_id, file_size, build_time, mtime)` (`bintree.py:1833-1836`,
     /// `virtual.py:55-58, 102-107`).
     pub(super) fn is_shadowed_by_local_binpkg(&self, binpkg_idx: usize) -> bool {
-        let pkg = &self.data.binpkgs.packages[binpkg_idx];
+        let pkg = &self.universe.binpkgs.packages[binpkg_idx];
         if !pkg.is_remote {
             return false;
         }
-        let (eff_cpv, _) = self.updates.effective_binpkg_cpv_slot(pkg);
+        let (eff_cpv, _) = self.universe.updates.effective_binpkg_cpv_slot(pkg);
         let eff_cpn = eff_cpv.cpn();
         self.binpkg_indices_for_cpn(&eff_cpn).iter().any(|&other| {
-            let op = &self.data.binpkgs.packages[other];
+            let op = &self.universe.binpkgs.packages[other];
             !op.is_remote
                 && op.build_id == pkg.build_id
                 && op.build_time == pkg.build_time
                 && op.size == pkg.size
                 && op.mtime == pkg.mtime
-                && self.updates.effective_binpkg_cpv_slot(op).0 == eff_cpv
+                && self.universe.updates.effective_binpkg_cpv_slot(op).0 == eff_cpv
         })
     }
 
-    /// Returns `true` when `chost` is empty or accepted by `self.accept_chosts`
-    /// (`portage/package/ebuild/config.py:_accept_chost`).
-    fn chost_is_accepted(&self, chost: &str) -> bool {
-        let chost = chost.trim();
-        self.accept_chosts.is_empty()
-            || chost.is_empty()
-            || self
-                .accept_chosts
-                .iter()
-                .any(|pat| chost_matches_pattern(chost, pat))
-    }
-
-    /// Evaluates Portage installed-package visibility (`_emerge/Package.py:450-451, 498-518`,
-    /// `_emerge/depgraph.py:8035-8076`) and returns `true` when installed
-    /// `vdb_idx` should be replaced by a visible candidate (including a
-    /// downgrade `[UD]`):
-    /// - Always when `_pkg_visibility_check` fails (`package.mask`, unaccepted
-    ///   `LICENSE` honoring dynamic-deps overlaid `EAPI`, or unsupported EAPI).
-    /// - Under `want_update` (`-u`): when `--usepkgonly` sees any VDB mask
-    ///   (`CHOST`, `KEYWORDS` honoring dynamic-deps overlay, `PROPERTIES`, or
-    ///   `RESTRICT`), or otherwise when no visible equivalent repo ebuild exists
-    ///   (unless an identical visible binpkg is present under `-k`/`-g`).
+    /// Evaluates Portage installed-package visibility (`VIS-01`, `VIS-03..06`,
+    /// `TRG-01`, `Package._eval_visibility` & `depgraph._pkg_visibility_check`)
+    /// and returns `true` when installed `vdb_idx` should be replaced by a
+    /// visible candidate (including a downgrade `[UD]`):
+    /// - Always when tier-1 `VisibilityMode::Sat` fails (`VIS-01` EAPI,
+    ///   `VIS-03` `package.mask`, `VIS-05` `LICENSE` with `PROJ-02` dynamic EAPI).
+    /// - Under `want_update` (`-u`): when `--usepkgonly` fails tier-2
+    ///   `VisibilityMode::VdbNoMasks` (`VIS-06` `CHOST`, `VIS-04` `KEYWORDS`,
+    ///   `VIS-05` `PROPERTIES`/`RESTRICT`), or otherwise when no visible
+    ///   equivalent repo ebuild exists (unless an identical visible binpkg is
+    ///   present under `-k`/`-g`).
     pub(super) fn vdb_needs_visible_replacement(
         &self,
         vdb_idx: usize,
         vdb_meta: &CandidateMeta,
         want_update: bool,
     ) -> bool {
-        let vdb = &self.data.vdb.packages[vdb_idx];
-        if !crate::depclean_dynamic::eapi_is_supported(&vdb.eapi) {
-            return true;
-        }
+        let vdb = &self.universe.vdb.packages[vdb_idx];
         let mut live_sub = vdb
             .license
             .contains("||")
             .then(|| self.dynamic_vdb_deps(vdb_idx))
             .flatten();
         let enabled = &vdb_meta.eff_use.enabled;
-        let hard_visible = {
-            let pm = PkgMeta {
-                cpv: &vdb_meta.cpv,
-                slot: &vdb_meta.slot,
-                repo: vdb_meta.repo_opt(),
-                eapi: live_sub
-                    .as_deref()
-                    .map_or(vdb.eapi.as_str(), |s| s.eapi.as_str()),
-                keywords: &vdb.keywords,
-                iuse: &vdb.iuse,
-                restrict: &vdb.restrict,
-                properties: &vdb.properties,
-                license: &vdb.license,
-                build_id: vdb.build_id,
-            };
-            self.evaluator.check_mask(&pm).is_none()
-                && self.evaluator.check_license(&pm, enabled).is_ok()
+        let vis_ctx = self.visibility_ctx();
+        let tier1_pm = PkgMeta {
+            cpv: &vdb_meta.cpv,
+            slot: &vdb_meta.slot,
+            repo: vdb_meta.repo_opt(),
+            eapi: live_sub
+                .as_deref()
+                .map_or(vdb.eapi.as_str(), |s| s.eapi.as_str()),
+            keywords: &vdb.keywords,
+            iuse: &vdb.iuse,
+            restrict: &vdb.restrict,
+            properties: &vdb.properties,
+            license: &vdb.license,
+            build_id: vdb.build_id,
         };
-        if !hard_visible {
+        if !eval_visibility(
+            &vis_ctx,
+            VisibilityTarget::Vdb(VdbVisibilityInput {
+                pkg_meta: tier1_pm,
+                raw_eapi: &vdb.eapi,
+                chost: &vdb.chost,
+                enabled,
+            }),
+            VisibilityMode::Sat,
+        )
+        .is_visible()
+        {
             return true;
         }
         if !want_update {
             return false;
         }
         if self.request.usepkgonly {
-            if !self.chost_is_accepted(&vdb.chost) {
-                return true;
-            }
             if live_sub.is_none() {
                 live_sub = self.dynamic_vdb_deps(vdb_idx);
             }
@@ -124,9 +116,17 @@ impl PortageProvider<'_> {
                 license: &vdb.license,
                 build_id: vdb.build_id,
             };
-            return self.evaluator.check_keywords(&dyn_pm).is_err()
-                || self.evaluator.check_properties(&dyn_pm, enabled).is_err()
-                || self.evaluator.check_restrict(&dyn_pm, enabled).is_err();
+            return !eval_visibility(
+                &vis_ctx,
+                VisibilityTarget::Vdb(VdbVisibilityInput {
+                    pkg_meta: dyn_pm,
+                    raw_eapi: &vdb.eapi,
+                    chost: &vdb.chost,
+                    enabled,
+                }),
+                VisibilityMode::VdbNoMasks,
+            )
+            .is_visible();
         }
         if self.binpkgs_enabled() && vdb_meta.build_time != 0 {
             let cpn = vdb_meta.cpv.cpn();
@@ -150,7 +150,7 @@ impl PortageProvider<'_> {
         pkg_repo: Option<&str>,
     ) -> Option<usize> {
         self.record_missed_uncached(eff_cpn);
-        let repo_idxs = self.data.repos.by_cpn.get(eff_cpn)?;
+        let repo_idxs = self.universe.repos.by_cpn.get(eff_cpn)?;
         let is_vis = |ri: usize| {
             !matches!(
                 self.cached_repo_meta(ri).excluded,
@@ -167,7 +167,7 @@ impl PortageProvider<'_> {
         };
         if let Some(repo) = pkg_repo
             && let Some(&ri) = repo_idxs.iter().find(|&&ri| {
-                let p = &self.data.repos.packages[ri];
+                let p = &self.universe.repos.packages[ri];
                 p.cpv == *eff_cpv && p.repo == repo
             })
         {
@@ -176,7 +176,7 @@ impl PortageProvider<'_> {
         repo_idxs
             .iter()
             .copied()
-            .find(|&ri| self.data.repos.packages[ri].cpv == *eff_cpv && is_vis(ri))
+            .find(|&ri| self.universe.repos.packages[ri].cpv == *eff_cpv && is_vis(ri))
     }
 
     /// Portage `_equiv_ebuild_visible` parity (`_emerge/depgraph.py:7427-7445`):
@@ -205,7 +205,7 @@ impl PortageProvider<'_> {
     pub(super) fn vdb_needs_proactive_buildpkg(&self, vdb_meta: &CandidateMeta) -> bool {
         if !self.request.update
             || self.request.usepkgonly
-            || !self.data.config.features.contains("buildpkg-proactive")
+            || !self.universe.config.features.contains("buildpkg-proactive")
         {
             return false;
         }
@@ -214,7 +214,7 @@ impl PortageProvider<'_> {
         else {
             return false;
         };
-        let eb = &self.data.repos.packages[eb_idx];
+        let eb = &self.universe.repos.packages[eb_idx];
         let eb_meta = self.cached_repo_meta(eb_idx);
         if !self.ebuild_wants_binpkg(eb, &eb_meta) {
             return false;
@@ -232,7 +232,7 @@ impl PortageProvider<'_> {
             .any(|bi| self.binpkg_satisfies_proactive(bi, eb, &eb_meta))
     }
 
-    /// Matches Portage `_emerge/Package.py:626-653` (`binpkg_wanted` / `syspkg_wanted`).
+    /// Matches Portage `Package.binpkg_wanted` / `syspkg_wanted` (`TRG-06`).
     fn ebuild_wants_binpkg(
         &self,
         eb: &mortis_store::cache::RepoPkg,
@@ -240,7 +240,7 @@ impl PortageProvider<'_> {
     ) -> bool {
         let repo = Some(eb.repo.as_str());
         let feats = self
-            .data
+            .universe
             .config
             .pkg_features_for(&eb.cpv, Some(&eb.slot), repo);
         let wants = feats.contains("buildpkg")
@@ -253,15 +253,14 @@ impl PortageProvider<'_> {
     }
 
     /// Checks whether `binpkg_idx` already provides an up-to-date unmasked binary
-    /// package for `eb` under `FEATURES="buildpkg-proactive"`
-    /// (`_emerge/depgraph.py:8089-8116`).
+    /// package for `eb` under `FEATURES="buildpkg-proactive"` (`TRG-06`).
     fn binpkg_satisfies_proactive(
         &self,
         binpkg_idx: usize,
         eb: &mortis_store::cache::RepoPkg,
         eb_meta: &CandidateMeta,
     ) -> bool {
-        let pkg = &self.data.binpkgs.packages[binpkg_idx];
+        let pkg = &self.universe.binpkgs.packages[binpkg_idx];
         if pkg.is_remote && !self.remote_binpkgs_enabled() {
             return false;
         }
@@ -287,29 +286,38 @@ impl PortageProvider<'_> {
         }
         // Consumer-only filters (`--usepkg-exclude`, `--binpkg-respect-user-patches`)
         // short-circuit `cached_binpkg_meta` before mask/USE/changed_deps checks;
-        // verify those directly so consumer filters neither hide masks nor cause
-        // infinite proactive rebuilds.
+        // re-evaluate via `VisibilityMode::BinpkgProactive` (`VIS-01..08`) so
+        // consumer filters neither hide masks nor cause infinite proactive rebuilds.
         if bm.excluded.is_some() {
-            if self.should_check_binpkg_use() && bm.binpkg_use_mismatch > 0 {
-                return false;
-            }
-            if self.binpkg_changed_deps_enabled()
-                && self.binpkg_deps_differ(pkg, eb, &bm.eff_use.enabled)
-            {
-                return false;
-            }
-            if !self.chost_is_accepted(pkg.chost.as_deref().unwrap_or("")) {
-                return false;
-            }
             let mut meta = PkgMeta::from(pkg);
             meta.cpv = &bm.cpv;
             meta.slot = &bm.slot;
-            let enabled = &bm.eff_use.enabled;
-            if self.evaluator.check_mask(&meta).is_some()
-                || self.evaluator.check_keywords(&meta).is_err()
-                || self.evaluator.check_license(&meta, enabled).is_err()
-                || self.evaluator.check_properties(&meta, enabled).is_err()
-                || self.evaluator.check_restrict(&meta, enabled).is_err()
+            let use_diff = if bm.binpkg_use_mismatch > 0 {
+                vec!["use-mismatch".to_owned()]
+            } else {
+                Vec::new()
+            };
+            let deps_differ = self.binpkg_changed_deps_enabled()
+                && self.binpkg_deps_differ(pkg, eb, &bm.eff_use.enabled);
+            let vis_ctx = self.visibility_ctx();
+            if !eval_visibility(
+                &vis_ctx,
+                VisibilityTarget::Binpkg(BinpkgVisibilityInput {
+                    pkg,
+                    eff_cpv: &bm.cpv,
+                    eff_slot: &bm.slot,
+                    pkg_meta: meta,
+                    iuse_effective: &bm.eff_use.iuse_effective,
+                    enabled: &bm.eff_use.enabled,
+                    is_live: false,
+                    user_patches_exclusion: None,
+                    live_ebuild_slot: Some(&eb.slot),
+                    use_diff,
+                    deps_differ,
+                }),
+                VisibilityMode::BinpkgProactive,
+            )
+            .is_visible()
             {
                 return false;
             }
@@ -339,50 +347,34 @@ impl PortageProvider<'_> {
         true
     }
 
-    /// Checks `--binpkg-respect-user-patches` (Portage
-    /// `_emerge/depgraph.py:7862-7864, 7956-7965`): excludes `binpkg_idx` when
-    /// `respect_user_patches` is `true` and the binpkg's recorded `USER_PATCHES`
-    /// digest differs from `cache.digest(eff_cpv, eff_slot)`.
-    ///
-    /// Never borrows `self.state`, so callers in `cached_binpkg_meta` can pass
-    /// `&mut self.state.borrow_mut().user_patches` directly. When
-    /// `/etc/portage/patches` is absent/empty and the binpkg has no
-    /// `USER_PATCHES`, performs 0 syscalls and 0 heap allocations.
+    /// Checks `--binpkg-respect-user-patches` (`VIS-08`, zero disk I/O):
+    /// compares the binpkg's recorded `USER_PATCHES` digest strictly against
+    /// `snap.user_patch_digests` via [`PortageUniverse::user_patch_digest`].
     pub(crate) fn check_binpkg_user_patches(
         &self,
         binpkg_idx: usize,
         eff_cpv: &Cpv,
         eff_slot: &str,
-        cache: &mut UserPatchCache,
         respect_user_patches: bool,
     ) -> Option<ExclusionTag> {
         if !respect_user_patches {
             return None;
         }
-        let expected = cache.digest(eff_cpv, eff_slot);
-        let recorded = self.data.binpkgs.user_patches(binpkg_idx).trim();
+        let expected = self
+            .universe
+            .user_patch_digest(binpkg_idx, eff_cpv, eff_slot);
+        let recorded = self.universe.binpkgs.user_patches(binpkg_idx).trim();
         if recorded.eq_ignore_ascii_case(expected) {
             return None;
         }
-        let no_local_patches = expected.is_empty();
-        let reason = if no_local_patches {
+        let reason = if expected.is_empty() {
             "binpkg excluded by --binpkg-respect-user-patches (binpkg built with user patches, none active locally)".to_owned()
+        } else if recorded.is_empty() {
+            "binpkg excluded by --binpkg-respect-user-patches (active user patches present locally)"
+                .to_owned()
         } else {
-            let files = cache.patch_files(eff_cpv, eff_slot);
-            if files.is_empty() {
-                "binpkg excluded by --binpkg-respect-user-patches (USER_PATCHES digest mismatch)"
-                    .to_owned()
-            } else if recorded.is_empty() {
-                format!(
-                    "binpkg excluded by --binpkg-respect-user-patches (active user patches: {})",
-                    files.join(", ")
-                )
-            } else {
-                format!(
-                    "binpkg excluded by --binpkg-respect-user-patches (USER_PATCHES digest differs from active patches: {})",
-                    files.join(", ")
-                )
-            }
+            "binpkg excluded by --binpkg-respect-user-patches (USER_PATCHES digest mismatch)"
+                .to_owned()
         };
         Some(ExclusionTag::BinpkgExcluded { reason })
     }
@@ -391,28 +383,16 @@ impl PortageProvider<'_> {
         if let Some(m) = self.state.borrow().binpkg_meta_cache.get(&binpkg_idx) {
             return Rc::clone(m);
         }
-        let pkg = &self.data.binpkgs.packages[binpkg_idx];
-        let (eff_cpv, eff_slot) = self.updates.effective_binpkg_cpv_slot(pkg);
+        let pkg = &self.universe.binpkgs.packages[binpkg_idx];
+        let (eff_cpv, eff_slot) = self.universe.updates.effective_binpkg_cpv_slot(pkg);
         let eff_cpn = eff_cpv.cpn();
-        let explicit: BTreeSet<String> = pkg.iuse.iter().map(|e| e.flag.clone()).collect();
-        let eapi_num = pkg.eapi.parse::<u32>().unwrap_or(0);
-        // Portage `portage/dbapi/__init__.py:240-279`: never read stale
-        // `IUSE_EFFECTIVE`; built EAPI >= 5 includes `USE` in implicit IUSE
-        // (bug #640318), while EAPI < 5 filters `USE` against implicit IUSE.
-        let mut raw_eff = self.evaluator.profile_iuse_effective().clone();
-        raw_eff.extend(explicit.iter().cloned());
-        if eapi_num >= 5 {
-            raw_eff.extend(pkg.use_enabled.iter().cloned());
-        }
-        let enabled: BTreeSet<String> = if eapi_num >= 5 {
-            pkg.use_enabled.clone()
-        } else {
-            pkg.use_enabled
-                .iter()
-                .filter(|f| raw_eff.contains(*f) || self.eapi_pre5_implicit_flag(f))
-                .cloned()
-                .collect()
-        };
+        let built = compute_built_use_sets(
+            self.universe.config,
+            &self.universe.evaluator,
+            parse_eapi_num(&pkg.eapi),
+            &pkg.iuse,
+            &pkg.use_enabled,
+        );
 
         let mut meta = PkgMeta::from(pkg);
         meta.cpv = &eff_cpv;
@@ -422,24 +402,23 @@ impl PortageProvider<'_> {
         let live_ebuild =
             (!self.request.usepkgonly || check_changed_deps || self.request.changed_slot)
                 .then(|| {
-                    self.data
+                    self.universe
                         .repos
                         .find(&eff_cpv, binpkg_repo)
-                        .or_else(|| self.data.repos.find(&eff_cpv, None))
+                        .or_else(|| self.universe.repos.find(&eff_cpv, None))
                 })
                 .flatten();
-        // Portage `depgraph.py:8305-8318`: compare strictly explicit `IUSE`
-        // (`pkg.iuse.all` vs `myeb.iuse.all`), and under `--usepkgonly` do not
-        // consult `porttree` for `cur_iuse`.
+        // Compare strictly explicit `IUSE`, and under `--usepkgonly` do not
+        // consult `porttree` for `cur_iuse` (`VIS-08`).
         let desired = if self.request.usepkgonly {
-            self.evaluator.eval_use(&meta)
+            self.universe.evaluator.eval_use(&meta)
         } else {
             live_ebuild
-                .map(|eb| self.evaluator.eval_use(&PkgMeta::from(eb)))
-                .unwrap_or_else(|| self.evaluator.eval_use(&meta))
+                .map(|eb| self.universe.evaluator.eval_use(&PkgMeta::from(eb)))
+                .unwrap_or_else(|| self.universe.evaluator.eval_use(&meta))
         };
         let desired_iuse = if self.request.usepkgonly {
-            &explicit
+            &built.iuse
         } else {
             &desired.iuse
         };
@@ -451,128 +430,41 @@ impl PortageProvider<'_> {
         let use_diff = reinstall_for_flags(
             newuse_mode,
             &forced_or_masked,
-            &enabled,
-            &explicit,
+            &built.enabled,
+            &built.iuse,
             &desired.enabled,
             desired_iuse,
         );
         let binpkg_use_mismatch = use_diff.len();
 
-        let is_live = eval_token_expr(&pkg.properties, &enabled).contains("live");
-        // Per Portage `_emerge/Package.py:459`: evaluate the binpkg's own
-        // `KEYWORDS` without falling back to the live ebuild's `KEYWORDS`.
-        let kw_check = self.evaluator.check_keywords(&meta);
-        let excluded = if let Some(tag) = self.check_eapi_exclusion(&pkg.eapi) {
-            Some(tag)
-        } else if let Some(tag) = Self::check_iuse_defaults_eapi(&pkg.eapi, &pkg.iuse) {
-            Some(tag)
-        } else if let Some(tag) = self
-            .filters
-            .check_binpkg_exclusion(
-                &eff_cpv,
-                &eff_slot,
-                binpkg_repo,
-                pkg.binhost.as_deref(),
-                pkg.is_remote,
+        let is_live = eval_token_expr(&pkg.properties, &built.enabled).contains("live");
+        let user_patches_exclusion = self.check_binpkg_user_patches(
+            binpkg_idx,
+            &eff_cpv,
+            &eff_slot.slot,
+            self.request.binpkg_respect_user_patches.unwrap_or(true),
+        );
+        let deps_differ = check_changed_deps
+            && live_ebuild.is_some_and(|eb| self.binpkg_deps_differ(pkg, eb, &built.enabled));
+        let vis_ctx = self.visibility_ctx();
+        let (excluded, _) = eval_visibility(
+            &vis_ctx,
+            VisibilityTarget::Binpkg(BinpkgVisibilityInput {
+                pkg,
+                eff_cpv: &eff_cpv,
+                eff_slot: &eff_slot,
+                pkg_meta: meta,
+                iuse_effective: &built.iuse_effective,
+                enabled: &built.enabled,
                 is_live,
-            )
-            .or_else(|| {
-                self.filters.check_binpkg_exclusion(
-                    &pkg.cpv,
-                    &pkg.slot,
-                    binpkg_repo,
-                    pkg.binhost.as_deref(),
-                    pkg.is_remote,
-                    is_live,
-                )
-            })
-        {
-            Some(tag)
-        } else if let Some(tag) = self
-            .state
-            .borrow_mut()
-            .user_patches
-            .as_mut()
-            .and_then(|cache| {
-                self.check_binpkg_user_patches(
-                    binpkg_idx,
-                    &eff_cpv,
-                    &eff_slot.slot,
-                    cache,
-                    self.request.binpkg_respect_user_patches.unwrap_or(true),
-                )
-            })
-        {
-            Some(tag)
-        } else if let Some(chost) = pkg
-            .chost
-            .as_deref()
-            .map(str::trim)
-            .filter(|c| !self.chost_is_accepted(c))
-        {
-            Some(ExclusionTag::ChostMismatch {
-                chost: chost.to_owned(),
-                accepted: self.accept_chosts.join(" "),
-            })
-        } else if self.request.changed_slot
-            && let Some(eb) = live_ebuild
-            && !eb.slot.same_effective(&eff_slot)
-        {
-            Some(ExclusionTag::BinpkgExcluded {
-                reason: format!(
-                    "binpkg slot {} differs from ebuild slot {} under --changed-slot",
-                    eff_slot, eb.slot
-                ),
-            })
-        } else if let Some(mask) = self.evaluator.check_mask(&meta) {
-            Some(ExclusionTag::Masked { atom: mask.atom })
-        } else if let Err(kw) = kw_check {
-            Some(ExclusionTag::Keyword {
-                missing: kw.missing_keywords,
-            })
-        } else if let Some(tag) = self.validate_misc_exprs(
-            eapi_num,
-            &raw_eff,
-            &pkg.license,
-            &pkg.properties,
-            &pkg.restrict,
-        ) {
-            Some(tag)
-        } else if let Err(lic) = self.evaluator.check_license(&meta, &enabled) {
-            Some(ExclusionTag::License {
-                missing: lic.missing_licenses,
-            })
-        } else if let Err(prop) = self.evaluator.check_properties(&meta, &enabled) {
-            Some(ExclusionTag::Properties {
-                missing: prop.missing_properties,
-            })
-        } else if let Err(rest) = self.evaluator.check_restrict(&meta, &enabled) {
-            Some(ExclusionTag::Restrict {
-                missing: rest.missing_restrict,
-            })
-        } else if let Some(tag) = self.validate_dep_fields(
-            &pkg.eapi,
-            eapi_num,
-            true,
-            &raw_eff,
-            [
-                ("BDEPEND", pkg.bdepend.as_str()),
-                ("DEPEND", pkg.depend.as_str()),
-                ("IDEPEND", pkg.idepend.as_str()),
-                ("PDEPEND", pkg.pdepend.as_str()),
-                ("RDEPEND", pkg.rdepend.as_str()),
-            ],
-        ) {
-            Some(tag)
-        } else if self.should_check_binpkg_use() && !use_diff.is_empty() {
-            Some(ExclusionTag::BinpkgUseMismatch { flags: use_diff })
-        } else if check_changed_deps
-            && live_ebuild.is_some_and(|eb| self.binpkg_deps_differ(pkg, eb, &enabled))
-        {
-            Some(ExclusionTag::BinpkgChangedDeps)
-        } else {
-            None
-        };
+                user_patches_exclusion,
+                live_ebuild_slot: live_ebuild.map(|eb| &eb.slot),
+                use_diff,
+                deps_differ,
+            }),
+            VisibilityMode::Sat,
+        )
+        .into_parts();
 
         let binpkg_no_equiv_ebuild = !self.request.usepkgonly
             && !self.has_visible_equiv_ebuild(&eff_cpv, &eff_cpn, binpkg_repo);
@@ -580,7 +472,7 @@ impl PortageProvider<'_> {
         let prio = pkg
             .binhost
             .as_deref()
-            .and_then(|b| self.binrepo_priorities.get(b).copied())
+            .and_then(|b| self.universe.binrepo_priorities.get(b).copied())
             .unwrap_or(0);
 
         let cm = Rc::new(CandidateMeta {
@@ -588,9 +480,9 @@ impl PortageProvider<'_> {
             slot: eff_slot,
             repo: pkg.repo.clone(),
             eff_use: EffectiveUse {
-                enabled,
-                iuse: explicit,
-                iuse_effective: raw_eff,
+                enabled: built.enabled,
+                iuse: built.iuse,
+                iuse_effective: built.iuse_effective,
                 forced: desired.forced,
                 masked: desired.masked,
             },
@@ -599,12 +491,7 @@ impl PortageProvider<'_> {
             is_vdb: false,
             is_binpkg: true,
             binpkg_no_equiv_ebuild,
-            speculative_subslot_rebuild: false,
-            repo_change_preferred: None,
-            same_ver_rebuild_preferred: false,
-            rebuilt_binpkg_preferred: false,
-            upgrade_ver_preferred: false,
-            masked_downgrade_preferred: false,
+            vdb_disposition: VdbDisposition::Keep,
             repo_priority: prio,
             build_time: pkg.build_time,
             build_id: pkg.build_id,
@@ -627,7 +514,7 @@ impl PortageProvider<'_> {
         enabled: &BTreeSet<String>,
         check_bdeps: bool,
     ) -> bool {
-        let updates = self.updates.for_repo(built_repo);
+        let updates = self.universe.updates.for_repo(built_repo);
         if check_bdeps {
             deps_changed_vs_ebuild(
                 &[

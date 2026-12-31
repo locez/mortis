@@ -31,7 +31,7 @@ pub(super) fn validate_blocker_uninstall(
     solved_by_slot: &HashMap<(Cpn, String), (SolvableId, SolvableEntry, &CandidateMeta)>,
     uninstall_by_vdb: &HashMap<usize, usize>,
 ) -> Result<(), Box<ConflictReport>> {
-    let data = provider.data();
+    let data = provider.universe();
     let vdb = &data.vdb.packages[vdb_idx];
     let (eff_cpv, eff_slot) = provider.updates().effective_vdb_cpv_slot(vdb);
     let eff_cpn = eff_cpv.cpn();
@@ -127,7 +127,7 @@ pub(super) fn verify_no_kept_vdb_broken(
     uninstall_by_vdb: &HashMap<usize, usize>,
     uninstall_causes: &HashMap<usize, (String, GroundedAtom)>,
 ) -> Result<(), Box<ConflictReport>> {
-    let data = provider.data();
+    let data = provider.universe();
     let uninstalled_pkg_names: Vec<String> = {
         let mut names = BTreeSet::new();
         for &vi in uninstall_by_vdb.keys() {
@@ -270,7 +270,7 @@ fn expr_satisfied_post_plan(
             }) {
                 return true;
             }
-            let data = provider.data();
+            let data = provider.universe();
             let idxs = provider.vdb_indices_for_cpn(&atom.cpn);
             idxs.iter().any(|&vi| {
                 if excluded_vdb.is_some_and(|ex| ex.contains_key(&vi)) {
@@ -310,7 +310,7 @@ fn find_uninstalled_vdb_in_expr(
             if atom.blocker.is_blocker() {
                 return None;
             }
-            let data = provider.data();
+            let data = provider.universe();
             provider
                 .vdb_indices_for_cpn(&atom.cpn)
                 .iter()

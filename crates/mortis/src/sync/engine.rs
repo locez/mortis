@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mortis_plan::{RepoSyncResult, RepoSyncStatus, SCHEMA_VERSION, SyncReport};
-use mortis_store::cache::warm_repo_snapshot;
+use mortis_store::cache::warm_repo_cache;
 use mortis_store::config::{LoadOptions, PortageConfig, RepoConfig, load_sync_repos};
 use mortis_store::fuzzy::suggest;
 use mortis_store::lock::{LockGuard, is_path_writable};
@@ -382,7 +382,8 @@ pub(crate) fn execute_sync(
     };
     #[cfg(not(test))]
     let load_opts = base_opts.with_host_env();
-    let (_, configured, mut warnings) = load_sync_repos(&load_opts).map_err(|e| e.to_string())?;
+    let (main_repo, configured, mut warnings) =
+        load_sync_repos(&load_opts).map_err(|e| e.to_string())?;
     let selected = select_repos(&configured, &opts.repos)?;
 
     let empty_map = BTreeMap::new();
@@ -486,10 +487,27 @@ pub(crate) fn execute_sync(
     dash.close();
 
     match run_res {
-        ParallelOutcome::Done(repos, per_repo_notes, global_postsync) => {
+        ParallelOutcome::Done(repos, mut per_repo_notes, global_postsync) => {
             let global_postsync_failures = global_postsync.failures;
             warnings.extend(global_postsync_failures.iter().cloned());
-            let any_updated = repos.iter().any(|r| r.status == RepoSyncStatus::Updated);
+            let updated_indices: Vec<usize> = repos
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| r.status == RepoSyncStatus::Updated)
+                .map(|(i, _)| i)
+                .collect();
+            let any_updated = !updated_indices.is_empty();
+            if any_updated {
+                warm_updated_repo_caches(
+                    &load_opts,
+                    &eprefix,
+                    &main_repo,
+                    &configured,
+                    &repos,
+                    &updated_indices,
+                    &mut per_repo_notes,
+                );
+            }
             let any_warmed = per_repo_notes
                 .iter()
                 .flatten()
@@ -521,6 +539,69 @@ pub(crate) fn execute_sync(
         }
         ParallelOutcome::Signal { signal_name, code } => {
             Ok(SyncRunOutcome::Interrupted { signal_name, code })
+        }
+    }
+}
+
+/// Reloads post-sync repository configuration (picking up initial clones,
+/// updated `metadata/layout.conf`, `profiles/repo_name`, `volatile`, and
+/// sibling `masters`) and explicitly warms `repo-index-*.bin` snapshots ONLY
+/// for repositories that reached [`RepoSyncStatus::Updated`].
+fn warm_updated_repo_caches(
+    load_opts: &LoadOptions,
+    eprefix: &str,
+    fallback_main_repo: &str,
+    fallback_repos: &[RepoConfig],
+    results: &[RepoSyncResult],
+    updated_indices: &[usize],
+    per_repo_notes: &mut [Vec<String>],
+) {
+    let post_cfg = PortageConfig::load(load_opts).unwrap_or_else(|_| {
+        let (post_main, post_repos, _) = load_sync_repos(load_opts).unwrap_or_else(|_| {
+            (
+                fallback_main_repo.to_owned(),
+                fallback_repos.to_vec(),
+                Vec::new(),
+            )
+        });
+        PortageConfig {
+            config_root: load_opts.config_root.clone(),
+            root: crate::startup::effective_root_or_slash(&load_opts.root).to_path_buf(),
+            eprefix: eprefix.to_owned(),
+            main_repo: post_main,
+            repos: post_repos,
+            ..PortageConfig::default()
+        }
+    });
+
+    for &idx in updated_indices {
+        let synced = &results[idx];
+        let target_pos = post_cfg
+            .repos
+            .iter()
+            .position(|r| r.location == synced.location)
+            .or_else(|| post_cfg.repos.iter().position(|r| r.name == synced.repo));
+        let Some(target_pos) = target_pos else {
+            continue;
+        };
+        if !post_cfg.repos[target_pos]
+            .location
+            .join("metadata/md5-cache")
+            .is_dir()
+        {
+            continue;
+        }
+        // Keep all sibling repos in `warm_cfg.repos` so `masters` eclass
+        // lookups and configured categories match `load_repos*`, while
+        // skipping cache writes for non-updated sibling repos.
+        let mut warm_cfg = post_cfg.clone();
+        for (i, repo) in warm_cfg.repos.iter_mut().enumerate() {
+            if i != target_pos {
+                repo.cache_formats = vec!["__skip__".to_owned()];
+            }
+        }
+        if matches!(warm_repo_cache(&warm_cfg), Ok(warmed) if warmed > 0) {
+            per_repo_notes[idx].push(WARMED_SNAPSHOT_NOTE.to_owned());
         }
     }
 }
@@ -860,24 +941,6 @@ async fn sync_one_repo(
                     None => summary,
                 });
             }
-        }
-    }
-
-    // Warm the repository md5-cache snapshot AFTER `repo.postsync.d/*` hooks
-    // complete so cache-generating hooks (such as `egencache --update`) are
-    // reflected in the freshly warmed snapshot rather than immediately staling it.
-    if status == RepoSyncStatus::Updated
-        && !ctx.procs.is_cancelled()
-        && repo.location.join("metadata/md5-cache").is_dir()
-    {
-        stage.set("indexing cache");
-        let config_root = ctx.config_root.clone();
-        let repo_for_warm = repo.clone();
-        if let Ok(Ok(true)) =
-            tokio::task::spawn_blocking(move || warm_repo_snapshot(&config_root, &repo_for_warm))
-                .await
-        {
-            notes.push(WARMED_SNAPSHOT_NOTE.to_owned());
         }
     }
 
