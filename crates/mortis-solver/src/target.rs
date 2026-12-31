@@ -126,7 +126,21 @@ pub(crate) fn resolve_solver_target<'a>(
         let mut matches: BTreeSet<Cpn> = BTreeSet::new();
         for cpn in &all_cpns {
             if cpn.package == pkg_name {
-                matches.insert((*cpn).clone());
+                matches.insert(normalize_cpn(vdb, binpkgs, updates, cpn));
+            }
+        }
+        if !updates.is_empty() {
+            for pkg in &vdb.packages {
+                let eff = updates.effective_vdb_cpv_slot(pkg).0.cpn();
+                if pkg.cpn.package == pkg_name || eff.package == pkg_name {
+                    matches.insert(eff);
+                }
+            }
+            for pkg in &binpkgs.packages {
+                let eff = updates.effective_binpkg_cpv_slot(pkg).0.cpn();
+                if pkg.cpn.package == pkg_name || eff.package == pkg_name {
+                    matches.insert(eff);
+                }
             }
         }
 
@@ -204,18 +218,24 @@ pub(crate) fn resolve_vdb_target(
     } else {
         vdb.packages
             .iter()
-            .flat_map(|p| {
-                let (eff_cpv, _) = updates.effective_vdb_cpv_slot(p);
-                [p.cpn.clone(), eff_cpv.cpn()]
-            })
+            .map(|p| updates.effective_vdb_cpv_slot(p).0.cpn())
             .collect()
     };
 
     if let Some((pkg_name, mut template)) = parse_bare_template(trimmed) {
         let mut matches: BTreeSet<Cpn> = BTreeSet::new();
-        for cpn in &eff_cpns {
-            if cpn.package == pkg_name {
-                matches.insert(cpn.clone());
+        if updates.is_empty() {
+            for cpn in &eff_cpns {
+                if cpn.package == pkg_name {
+                    matches.insert(cpn.clone());
+                }
+            }
+        } else {
+            for p in &vdb.packages {
+                let eff = updates.effective_vdb_cpv_slot(p).0.cpn();
+                if p.cpn.package == pkg_name || eff.package == pkg_name {
+                    matches.insert(eff);
+                }
             }
         }
 
@@ -276,21 +296,27 @@ pub fn canonicalize_target(data: &SolverData, raw: &str) -> Result<String, PlanE
         return Ok(trimmed.to_owned());
     }
     let updates = ScopedUpdates::from_config(&data.config);
-    let cpns = data
-        .vdb
-        .by_cpn
-        .keys()
-        .chain(data.repos.by_cpn.keys())
-        .chain(data.binpkgs.by_cpn.keys());
+    let mut known: BTreeSet<Cpn> = data.repos.by_cpn.keys().cloned().collect();
+    if updates.is_empty() {
+        known.extend(data.vdb.by_cpn.keys().cloned());
+        known.extend(data.binpkgs.by_cpn.keys().cloned());
+    } else {
+        for pkg in &data.vdb.packages {
+            known.insert(updates.effective_vdb_cpv_slot(pkg).0.cpn());
+        }
+        for pkg in &data.binpkgs.packages {
+            known.insert(updates.effective_binpkg_cpv_slot(pkg).0.cpn());
+        }
+    }
     resolve_solver_target(
         &data.repos,
         &data.vdb,
         &data.binpkgs,
         &updates,
-        cpns,
+        known.iter(),
         trimmed,
     )
-    .map(|atom| atom.to_string())
+    .map(|atom| updates.rewrite_root_atom(&data.vdb, &atom).to_string())
     .map_err(|err| PlanError::Source(err.format_flat()))
 }
 
@@ -311,15 +337,53 @@ pub(crate) fn format_did_you_mean<'a>(
 pub(crate) fn format_set_did_you_mean_with_disk(
     config: &PortageConfig,
     query: &str,
+    configured_categories: Option<&BTreeSet<String>>,
     allow_disk: bool,
 ) -> Option<String> {
-    let known = crate::sets::known_set_names_with_disk(config, allow_disk);
+    let known = crate::sets::known_set_names_with_disk(config, configured_categories, allow_disk);
     let hits = suggest(query, known.iter().map(String::as_str), MAX_SUGGESTIONS);
     if hits.is_empty() {
         return None;
     }
     let list: Vec<String> = hits.into_iter().map(|s| format!("@{s}")).collect();
     Some(format!("did you mean: {}?", list.join(", ")))
+}
+
+fn normalize_cpn(vdb: &VdbIndex, binpkgs: &BinpkgIndex, updates: &ScopedUpdates, cpn: &Cpn) -> Cpn {
+    if updates.is_empty() {
+        return cpn.clone();
+    }
+    let probe = DepAtom {
+        blocker: mortis_pms::Blocker::None,
+        op: None,
+        cpn: cpn.clone(),
+        version: None,
+        build_id: None,
+        slot: None,
+        repo: None,
+        use_deps: Vec::new(),
+    };
+    let rewritten = updates.rewrite_root_atom(vdb, &probe);
+    if rewritten.cpn != *cpn {
+        return rewritten.cpn;
+    }
+    if let Some(pkg) = binpkgs.get(cpn).next() {
+        let eff = updates.effective_binpkg_cpv_slot(pkg).0.cpn();
+        if eff != *cpn {
+            return eff;
+        }
+    }
+    updates.for_repo(None).rewrite_cpn(cpn)
+}
+
+fn vdb_has_effective_cpn(vdb: &VdbIndex, updates: &ScopedUpdates, cpn: &Cpn) -> bool {
+    if updates.is_empty() {
+        return vdb.by_cpn.contains_key(cpn);
+    }
+    updates.reverse_move_aliases(cpn).into_iter().any(|alias| {
+        vdb.get(&alias)
+            .any(|p| updates.effective_vdb_cpv_slot(p).0.cpn() == *cpn)
+    })
 }
 
 fn solver_cpn_matches_qualifiers(
@@ -394,7 +458,7 @@ fn format_ambiguous_solver(
 ) -> TargetError {
     let mut lines = Vec::with_capacity(matches.len());
     for cpn in matches {
-        let installed = vdb.by_cpn.contains_key(cpn);
+        let installed = vdb_has_effective_cpn(vdb, updates, cpn);
         let desc = best_solver_description(repos, vdb, updates, cpn);
         lines.push(format_candidate_line(cpn, installed, desc.as_deref()));
     }

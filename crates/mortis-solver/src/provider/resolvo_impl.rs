@@ -381,6 +381,7 @@ impl DependencyProvider for PortageProvider<'_> {
                             deep_active,
                             in_complete_graph,
                             full_complete_graph,
+                            removal_action: false,
                         });
                         match routing {
                             DepRouting::Drop | DepRouting::CheckHostBroot => continue,
@@ -515,6 +516,7 @@ impl DependencyProvider for PortageProvider<'_> {
                         deep_active: false,
                         in_complete_graph: false,
                         full_complete_graph: false,
+                        removal_action: false,
                     });
                     if routing == DepRouting::Drop {
                         continue;
@@ -537,19 +539,26 @@ impl DependencyProvider for PortageProvider<'_> {
                                     );
                                 }
                                 DepRouting::CheckHostBroot => {
-                                    if let Some(broot) = self.universe.broot()
-                                        && let Some(missing) = broot.first_unsatisfied(
+                                    let missing = match self.universe.broot() {
+                                        Some(broot) => broot.first_unsatisfied(
                                             &grounded,
-                                            self.universe.config,
                                             &self.universe.updates,
                                             &self.universe.evaluator,
-                                        )
-                                    {
+                                        ),
+                                        None => {
+                                            grounded.first().map(crate::model::format_grounded_expr)
+                                        }
+                                    };
+                                    if let Some(missing) = missing {
+                                        let broot_path = self.universe.broot().map_or_else(
+                                            || self.universe.config.broot_eroot(),
+                                            |b| b.broot_path().to_path_buf(),
+                                        );
                                         let sid = self.state.borrow_mut().arena.intern_exclusion(
                                             ExclusionTag::BrootUnsatisfied {
                                                 dep_class: class.as_str(),
                                                 expr: missing,
-                                                broot: broot.broot_path().display().to_string(),
+                                                broot: broot_path.display().to_string(),
                                             },
                                         );
                                         return Dependencies::Unknown(sid);
@@ -625,25 +634,33 @@ impl DependencyProvider for PortageProvider<'_> {
                         deep_active: false,
                         in_complete_graph: false,
                         full_complete_graph: false,
+                        removal_action: false,
                     });
                     match parse_dep_expr(raw) {
                         Ok(mut expr) => {
                             rewrite_dep_expr(pkg_updates, &mut expr);
                             let grounded = ground_dep_expr_for_eapi(&expr, &enabled, &pkg.eapi);
-                            if routing == DepRouting::CheckHostBroot
-                                && let Some(broot) = self.universe.broot()
-                            {
-                                if let Some(missing) = broot.first_unsatisfied(
-                                    &grounded,
-                                    self.universe.config,
-                                    &self.universe.updates,
-                                    &self.universe.evaluator,
-                                ) {
+                            if routing == DepRouting::CheckHostBroot {
+                                let missing = match self.universe.broot() {
+                                    Some(broot) => broot.first_unsatisfied(
+                                        &grounded,
+                                        &self.universe.updates,
+                                        &self.universe.evaluator,
+                                    ),
+                                    None => {
+                                        grounded.first().map(crate::model::format_grounded_expr)
+                                    }
+                                };
+                                if let Some(missing) = missing {
+                                    let broot_path = self.universe.broot().map_or_else(
+                                        || self.universe.config.broot_eroot(),
+                                        |b| b.broot_path().to_path_buf(),
+                                    );
                                     let sid = self.state.borrow_mut().arena.intern_exclusion(
                                         ExclusionTag::BrootUnsatisfied {
                                             dep_class: class.as_str(),
                                             expr: missing,
-                                            broot: broot.broot_path().display().to_string(),
+                                            broot: broot_path.display().to_string(),
                                         },
                                     );
                                     return Dependencies::Unknown(sid);

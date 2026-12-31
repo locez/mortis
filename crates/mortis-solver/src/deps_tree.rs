@@ -122,13 +122,17 @@ pub fn deps_tree(
         },
     );
 
-    let known_cpns = universe
-        .vdb
-        .by_cpn
-        .keys()
-        .chain(universe.vdb_effective_by_cpn.iter().flat_map(|m| m.keys()))
+    let vdb_cpns = match universe.vdb_effective_by_cpn.as_ref() {
+        Some(eff) => eff.keys(),
+        None => universe.vdb.by_cpn.keys(),
+    };
+    let binpkg_cpns = match universe.binpkg_effective_by_cpn.as_ref() {
+        Some(eff) => eff.keys(),
+        None => universe.binpkgs.by_cpn.keys(),
+    };
+    let known_cpns = vdb_cpns
         .chain(universe.repos.by_cpn.keys())
-        .chain(universe.binpkgs.by_cpn.keys());
+        .chain(binpkg_cpns);
     let target_atom = resolve_solver_target(
         universe.repos,
         universe.vdb,
@@ -152,14 +156,18 @@ pub fn deps_tree(
 
     let mut ctx = TreeCtx::new(&universe, opts);
     let Some(root_pkg) = ctx.select_candidate(&root_grounded) else {
-        let all_cpns = universe
-            .vdb
-            .by_cpn
-            .keys()
-            .chain(universe.vdb_effective_by_cpn.iter().flat_map(|m| m.keys()))
+        let vdb_cpns = match universe.vdb_effective_by_cpn.as_ref() {
+            Some(eff) => eff.keys(),
+            None => universe.vdb.by_cpn.keys(),
+        };
+        let binpkg_cpns = match universe.binpkg_effective_by_cpn.as_ref() {
+            Some(eff) => eff.keys(),
+            None => universe.binpkgs.by_cpn.keys(),
+        };
+        let all_cpns = vdb_cpns
             .chain(universe.repos.by_cpn.keys())
             .chain(universe.repos.uncached_by_cpn.keys())
-            .chain(universe.binpkgs.by_cpn.keys());
+            .chain(binpkg_cpns);
         let msg = match format_did_you_mean(all_cpns, trimmed) {
             Some(dym) => format!("no package matching target '{trimmed}' ({dym})"),
             None => format!("no package matching target '{trimmed}'"),

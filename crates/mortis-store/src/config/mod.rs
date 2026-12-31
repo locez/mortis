@@ -29,12 +29,14 @@ use paths::{
     load_arch_list, load_env_file_sources, load_make_conf, load_make_globals, load_token_map,
     normalize_root_path, resolve_eprefix, resolve_gpg_dir,
 };
-pub(crate) use pkg_env::eval_env_file_sequence;
 pub use pkg_env::{
     DEFAULT_FETCH_RESUME_MIN_SIZE, GLOBAL_ONLY_VARS, apply_incremental_paths, is_global_only_var,
     parse_fetch_resume_min_size,
 };
-use pkg_env::{promote_global_package_env, promote_global_package_rules};
+pub(crate) use pkg_env::{eval_env_file_sequence, is_subsequence};
+use pkg_env::{
+    precompute_env_file_chains, promote_global_package_env, promote_global_package_rules,
+};
 pub use profile::pattern_allowed_in_profile_eapi;
 use profile::{
     collect_package_provided, collect_profile_only_vars, grab_mask_atoms, load_profiles,
@@ -279,6 +281,9 @@ pub struct ProfileNode {
     pub allow_repo_deps: bool,
     /// Whether `=cat/pkg-ver-BUILD_ID` atoms are permitted in this node's rules.
     pub allow_build_id: bool,
+    /// `true` when this node was loaded from `/etc/portage/profile` (even when
+    /// it specifies an explicit `eapi` file that sets `user_config = false`).
+    pub is_user_profile: bool,
     /// `true` strictly for user configuration (`/etc/portage/profile` without
     /// an explicit `eapi` file), enabling `USE_EXPAND:` colon syntax.
     pub user_config: bool,
@@ -426,15 +431,15 @@ pub struct PortageConfig {
     pub user_package_accept_restrict: Vec<(String, Vec<String>)>,
     /// `/etc/portage/package.env` (`(atom, env_file_names)`).
     pub user_package_env: Vec<(String, Vec<String>)>,
-    /// Parsed `/etc/portage/env/<relpath>` files.
+    /// Parsed `/etc/portage/env/<relpath>` files (evaluated in Phase 0 with
+    /// `source`/`.` resolution).
     pub env_files: BTreeMap<String, BTreeMap<String, String>>,
-    /// Base `expand_map` snapshot (post-`make.conf` & `*/*` `package.env`) used
-    /// for sequential per-package `package.env` evaluation (`config.py:2294`).
-    pub env_expand_map: BTreeMap<String, String>,
-    /// Raw `/etc/portage/env/<relpath>` file paths and contents for cross-file
-    /// `${VAR}` expansion across matched env files (`config.py:2287-2324`).
-    pub env_file_sources: BTreeMap<String, (PathBuf, String)>,
-    /// Effective `PROFILE_ONLY_VARIABLES` set for filtering re-evaluated env files.
+    /// Pre-evaluated multi-file `/etc/portage/env/*` chains (`files -> maps`)
+    /// whose cross-file `${VAR}` expansion differs from standalone `env_files`.
+    /// Populated once in Phase 0 so Phase 1 and offline `mortis replay`
+    /// evaluate identically with zero disk I/O.
+    pub env_file_chains: BTreeMap<Vec<String>, Vec<BTreeMap<String, String>>>,
+    /// Effective `PROFILE_ONLY_VARIABLES` set.
     pub profile_only_vars: BTreeSet<String>,
     /// Cascaded `package.provided` CPV strings from all profiles.
     pub package_provided: Vec<String>,
@@ -716,6 +721,14 @@ impl PortageConfig {
         let updates = RepoUpdates {
             entries: update_entries,
         };
+        let env_file_chains = precompute_env_file_chains(
+            &user_package_env,
+            &env_files,
+            &env_file_sources,
+            &expand_map,
+            &profile_only_vars,
+            &updates,
+        );
 
         let mut custom_mirrors = BTreeMap::new();
         load_token_map(&etc_portage.join("mirrors"), &mut custom_mirrors)?;
@@ -804,8 +817,7 @@ impl PortageConfig {
             user_package_accept_restrict,
             user_package_env,
             env_files,
-            env_expand_map: expand_map,
-            env_file_sources,
+            env_file_chains,
             profile_only_vars,
             package_provided,
             license_groups,

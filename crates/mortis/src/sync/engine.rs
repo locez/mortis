@@ -4,19 +4,17 @@
 //! sync recording, deterministic selection-ordered results, and
 //! `SIGINT`/`SIGTERM` child process-group shutdown.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use mortis_plan::{RepoSyncResult, RepoSyncStatus, SCHEMA_VERSION, SyncReport};
-use mortis_store::cache::warm_repo_cache;
 use mortis_store::config::{LoadOptions, PortageConfig, RepoConfig, load_sync_repos};
-use mortis_store::fuzzy::suggest;
-use mortis_store::lock::{LockGuard, is_path_writable};
+use mortis_store::lock::LockGuard;
 use mortis_store::sys::safe_fs::is_effective_root;
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
@@ -25,9 +23,11 @@ use super::dash::{SyncDashboard, SyncVerboseNotes, write_sync_human, write_sync_
 use super::diff::{WARMED_SNAPSHOT_NOTE, capture_pre_sync_baseline, compute_post_sync_diff};
 use super::emerge_log::{SyncEmergeLogger, now_unix_secs};
 use super::git::sync_git;
+use super::plan::{build_dry_run_report, first_unwritable_repo_path, select_repos};
 use super::postsync::{PostSyncOutcome, run_global_postsync_hooks, run_postsync_hooks};
 use super::proc::{ActiveProcessRegistry, SyncCtx, collect_make_conf_proxy_envs};
 use super::rsync::{RsyncStrategy, select_rsync_strategy, sync_emaint, sync_rsync};
+use super::warm::warm_updated_repo_caches;
 use crate::args::Verbosity;
 use crate::output::Style;
 use crate::prompt::preflight_writable_with_flag;
@@ -103,159 +103,6 @@ impl StageReporter {
     pub(crate) fn set(&self, stage: &str) {
         self.dash.on_stage(self.index, stage);
     }
-}
-
-/// Selects repositories to synchronize from `configured` according to
-/// `requested`:
-/// - Empty `requested`: all configured repos with `auto_sync == true` AND
-///   `sync_type.is_some()` (preserving deterministic `configured` order).
-/// - Non-empty `requested`: explicitly named repos in requested order
-///   (deduplicated), including repos with `auto_sync == false`; fails clearly
-///   on unknown repository names or repositories without `sync-type`.
-pub(crate) fn select_repos(
-    configured: &[RepoConfig],
-    requested: &[String],
-) -> Result<Vec<RepoConfig>, String> {
-    if requested.is_empty() {
-        return Ok(configured
-            .iter()
-            .filter(|r| r.auto_sync && r.sync_type.is_some())
-            .cloned()
-            .collect());
-    }
-
-    let mut selected = Vec::with_capacity(requested.len());
-    let mut seen = BTreeSet::new();
-    for raw in requested {
-        let name = raw.trim();
-        if !seen.insert(name.to_owned()) {
-            continue;
-        }
-        let Some(repo) = configured.iter().find(|r| r.name == name) else {
-            let names = configured.iter().map(|r| r.name.as_str());
-            let mut msg = format!("unknown repository '{name}'");
-            if let Some(best) = suggest(name, names, 1).into_iter().next() {
-                msg.push_str(&format!("\nhint: did you mean '{best}'?"));
-            }
-            return Err(msg);
-        };
-        if repo.sync_type.is_none() {
-            return Err(format!(
-                "repository '{name}' has no sync-type configured in repos.conf"
-            ));
-        }
-        selected.push(repo.clone());
-    }
-    Ok(selected)
-}
-
-/// Describes the planned backend operation for `--dry-run` output without
-/// executing any external tools or mutating disk.
-pub(crate) fn describe_planned_backend(repo: &RepoConfig, emaint_available: bool) -> String {
-    let sync_type = repo.sync_type.as_deref().unwrap_or("unknown");
-    let lower = sync_type.to_ascii_lowercase();
-    match lower.as_str() {
-        "git" => {
-            let action = if repo.location.join(".git").exists() {
-                "would update via git"
-            } else {
-                "would clone via git"
-            };
-            match repo.sync_uri.as_deref() {
-                Some(uri) => format!("{action} ({uri})"),
-                None => format!("{action} (missing sync-uri)"),
-            }
-        }
-        "rsync" => match select_rsync_strategy(repo, emaint_available) {
-            RsyncStrategy::Emaint => "would sync via emaint (rsync + MetaManifest)".to_owned(),
-            RsyncStrategy::DirectRsync {
-                verify_metamanifest: true,
-            } => match repo.sync_uri.as_deref() {
-                Some(uri) => format!("would sync via rsync + gemato ({uri})"),
-                None => "would sync via rsync + gemato (missing sync-uri)".to_owned(),
-            },
-            RsyncStrategy::DirectRsync {
-                verify_metamanifest: false,
-            } => match repo.sync_uri.as_deref() {
-                Some(uri) => format!("would sync via rsync ({uri})"),
-                None => "would sync via rsync (missing sync-uri)".to_owned(),
-            },
-        },
-        _ => format!("would sync via emaint ({sync_type})"),
-    }
-}
-
-/// Constructs a `--dry-run` [`SyncReport`] without touching disk or spawning
-/// any subprocesses.
-pub(crate) fn build_dry_run_report(
-    selected: &[RepoConfig],
-    warnings: Vec<String>,
-    elapsed_ms: u64,
-    emaint_available: bool,
-) -> SyncReport {
-    let repos = selected
-        .iter()
-        .map(|repo| RepoSyncResult {
-            repo: repo.name.clone(),
-            location: repo.location.clone(),
-            sync_type: repo.sync_type.clone(),
-            sync_uri: repo.sync_uri.clone(),
-            status: RepoSyncStatus::DryRun,
-            elapsed_ms: 0,
-            message: Some(describe_planned_backend(repo, emaint_available)),
-            warnings: Vec::new(),
-        })
-        .collect();
-    SyncReport {
-        schema_version: SCHEMA_VERSION,
-        dry_run: true,
-        repos,
-        elapsed_ms,
-        warnings,
-        diff: None,
-    }
-}
-
-/// Checks the target write path(s) for a single repository location:
-/// - If `<location>/.git` exists: checks `<location>/.git` and `<location>`.
-/// - Else if `<location>` exists: checks `<location>`.
-/// - Else: checks the nearest existing ancestor directory of `<location>`.
-///
-/// Returns `Some(path)` for the first unwritable target, or `None` if writable.
-pub(crate) fn check_repo_writable_path(location: &Path) -> Option<PathBuf> {
-    let git_dir = location.join(".git");
-    if git_dir.exists() {
-        if !is_path_writable(&git_dir) {
-            return Some(git_dir);
-        }
-        if !is_path_writable(location) {
-            return Some(location.to_path_buf());
-        }
-        return None;
-    }
-    if location.exists() {
-        return (!is_path_writable(location)).then(|| location.to_path_buf());
-    }
-    let ancestor = location
-        .ancestors()
-        .map(|p| {
-            if p.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                p
-            }
-        })
-        .find(|p| p.exists())
-        .unwrap_or(location);
-    (!is_path_writable(ancestor)).then(|| ancestor.to_path_buf())
-}
-
-/// Finds the first selected repository whose target directory (or nearest
-/// existing ancestor) is not writable by the current effective user.
-pub(crate) fn first_unwritable_repo_path(selected: &[RepoConfig]) -> Option<PathBuf> {
-    selected
-        .iter()
-        .find_map(|repo| check_repo_writable_path(&repo.location))
 }
 
 /// Executes `mortis sync` end-to-end and writes JSON (to stdout) or human
@@ -539,69 +386,6 @@ pub(crate) fn execute_sync(
         }
         ParallelOutcome::Signal { signal_name, code } => {
             Ok(SyncRunOutcome::Interrupted { signal_name, code })
-        }
-    }
-}
-
-/// Reloads post-sync repository configuration (picking up initial clones,
-/// updated `metadata/layout.conf`, `profiles/repo_name`, `volatile`, and
-/// sibling `masters`) and explicitly warms `repo-index-*.bin` snapshots ONLY
-/// for repositories that reached [`RepoSyncStatus::Updated`].
-fn warm_updated_repo_caches(
-    load_opts: &LoadOptions,
-    eprefix: &str,
-    fallback_main_repo: &str,
-    fallback_repos: &[RepoConfig],
-    results: &[RepoSyncResult],
-    updated_indices: &[usize],
-    per_repo_notes: &mut [Vec<String>],
-) {
-    let post_cfg = PortageConfig::load(load_opts).unwrap_or_else(|_| {
-        let (post_main, post_repos, _) = load_sync_repos(load_opts).unwrap_or_else(|_| {
-            (
-                fallback_main_repo.to_owned(),
-                fallback_repos.to_vec(),
-                Vec::new(),
-            )
-        });
-        PortageConfig {
-            config_root: load_opts.config_root.clone(),
-            root: crate::startup::effective_root_or_slash(&load_opts.root).to_path_buf(),
-            eprefix: eprefix.to_owned(),
-            main_repo: post_main,
-            repos: post_repos,
-            ..PortageConfig::default()
-        }
-    });
-
-    for &idx in updated_indices {
-        let synced = &results[idx];
-        let target_pos = post_cfg
-            .repos
-            .iter()
-            .position(|r| r.location == synced.location)
-            .or_else(|| post_cfg.repos.iter().position(|r| r.name == synced.repo));
-        let Some(target_pos) = target_pos else {
-            continue;
-        };
-        if !post_cfg.repos[target_pos]
-            .location
-            .join("metadata/md5-cache")
-            .is_dir()
-        {
-            continue;
-        }
-        // Keep all sibling repos in `warm_cfg.repos` so `masters` eclass
-        // lookups and configured categories match `load_repos*`, while
-        // skipping cache writes for non-updated sibling repos.
-        let mut warm_cfg = post_cfg.clone();
-        for (i, repo) in warm_cfg.repos.iter_mut().enumerate() {
-            if i != target_pos {
-                repo.cache_formats = vec!["__skip__".to_owned()];
-            }
-        }
-        if matches!(warm_repo_cache(&warm_cfg), Ok(warmed) if warmed > 0) {
-            per_repo_notes[idx].push(WARMED_SNAPSHOT_NOTE.to_owned());
         }
     }
 }

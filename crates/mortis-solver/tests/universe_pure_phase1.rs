@@ -8,7 +8,10 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use common::{EcoBuilder, TempFsRoot, req, setup_minimal_portage_root, write_file, write_vdb_pkg};
+use common::{
+    EcoBuilder, TempFsRoot, configured_set, req, setup_minimal_portage_root, write_file,
+    write_vdb_pkg,
+};
 use mortis_plan::{ActionKind, DepcleanRequest};
 use mortis_pms::{Cpn, Cpv, parse_keywords};
 use mortis_solver::{
@@ -95,15 +98,45 @@ fn eapi_pre5_implicit_use_parity_between_sat_and_depclean() {
         let mut eco = EcoBuilder::new();
         eco.config
             .vars
+            .insert("PORTAGE_ARCHLIST".into(), "amd64 arm64".into());
+        eco.config
+            .vars
             .insert("USE_EXPAND".into(), "KERNEL ELIBC FOO".into());
-        // Installed VDB package with stale on-disk `IUSE_EFFECTIVE` listing
-        // `stale_noise`, explicit `IUSE="ssl"`, and built `USE` containing
-        // `ssl`, pre-EAPI-5 `USE_EXPAND` flag `foo_bar`, and `stale_noise`.
+        eco.config
+            .vars
+            .insert("USE_EXPAND_HIDDEN".into(), "KERNEL ELIBC".into());
+        eco.config
+            .vars
+            .insert("USE_EXPAND_IMPLICIT".into(), "ABI_X86".into());
+        eco.config
+            .vars
+            .insert("USE_EXPAND_VALUES_ABI_X86".into(), "32 64".into());
+        eco.config
+            .vars
+            .insert("IUSE_IMPLICIT".into(), "abi_x86_64 eapi5_only".into());
+        eco.config.profiles[0].use_force.push("prof_forced".into());
+        eco.config.profiles[0].use_mask.push("prof_masked".into());
+        // Installed VDB package with stale on-disk `IUSE_EFFECTIVE`, explicit
+        // `IUSE="ssl"`, and built `USE` containing EAPI < 5 implicit flags
+        // (`kernel_linux`, `arm64`, `prof_forced`, `prof_masked`) PLUS non-pre5
+        // flags (`foo_bar` from non-hidden USE_EXPAND, `eapi5_only` from
+        // profile_iuse_effective, `test`, and `stale_noise`).
         eco.vdb("dev-libs/legacy-1.0")
             .eapi(eapi)
             .iuse("ssl")
-            .use_flags(&["amd64", "ssl", "foo_bar", "stale_noise"])
-            .iuse_effective(&["ssl", "stale_noise"]);
+            .use_flags(&[
+                "amd64",
+                "arm64",
+                "ssl",
+                "kernel_linux",
+                "prof_forced",
+                "prof_masked",
+                "foo_bar",
+                "eapi5_only",
+                "test",
+                "stale_noise",
+            ])
+            .iuse_effective(&["ssl", "stale_noise", "foo_bar", "eapi5_only", "test"]);
         eco.vdb("dev-libs/fallback-1.0");
         let any_of = format!("|| ( {dep_atom} dev-libs/fallback )");
         eco.vdb("app-misc/app-1.0").rdepend(&any_of);
@@ -113,64 +146,74 @@ fn eapi_pre5_implicit_use_parity_between_sat_and_depclean() {
         snapshot_from_eco(eco)
     };
 
-    // Case A (EAPI 4): `foo_bar` (pre-EAPI-5 USE_EXPAND implicit) is enabled
-    // and satisfies `[foo_bar]` in BOTH SAT and `depclean`.
-    let snap_e4_ok = build_snap("4", "dev-libs/legacy[foo_bar]");
-    let dc_e4_ok = depclean(&snap_e4_ok, &DepcleanRequest::default()).unwrap();
-    let rem_e4_ok: Vec<&str> = dc_e4_ok.remove.iter().map(|e| e.cpv.as_str()).collect();
-    assert_eq!(
-        rem_e4_ok,
-        ["dev-libs/fallback-1.0"],
-        "EAPI 4 depclean must keep legacy-1.0 via pre-EAPI-5 USE_EXPAND flag foo_bar"
-    );
-    match resolve(&snap_e4_ok, &req(&["app-misc/sat-probe"])) {
-        ResolveOutcome::Ready(plan) => assert_eq!(
-            plan.actions
-                .iter()
-                .map(|a| a.cpv.as_str())
-                .collect::<Vec<_>>(),
-            ["app-misc/sat-probe-1.0"],
-            "EAPI 4 SAT must accept installed legacy-1.0[foo_bar]"
-        ),
-        other => panic!("expected Ready for EAPI 4 [foo_bar], got {other:?}"),
+    // Case A (EAPI 4): `USE_EXPAND_HIDDEN` (`kernel_linux`), `PORTAGE_ARCHLIST`
+    // (`arm64`), profile `use.force` (`prof_forced`), and profile `use.mask`
+    // (`prof_masked`) ARE implicit in EAPI < 5 across BOTH SAT and `depclean`.
+    for flag in ["kernel_linux", "arm64", "prof_forced", "prof_masked"] {
+        let snap = build_snap("4", &format!("dev-libs/legacy[{flag}]"));
+        let dc = depclean(&snap, &DepcleanRequest::default()).unwrap();
+        let rem: Vec<&str> = dc.remove.iter().map(|e| e.cpv.as_str()).collect();
+        assert_eq!(
+            rem,
+            ["dev-libs/fallback-1.0"],
+            "EAPI 4 depclean must keep legacy-1.0 via pre-EAPI-5 implicit flag {flag}"
+        );
+        match resolve(&snap, &req(&["app-misc/sat-probe"])) {
+            ResolveOutcome::Ready(plan) => assert_eq!(
+                plan.actions
+                    .iter()
+                    .map(|a| a.cpv.as_str())
+                    .collect::<Vec<_>>(),
+                ["app-misc/sat-probe-1.0"],
+                "EAPI 4 SAT must accept installed legacy-1.0[{flag}]"
+            ),
+            other => panic!("expected Ready for EAPI 4 [{flag}], got {other:?}"),
+        }
     }
 
-    // Case B (EAPI 4): `stale_noise` is NOT in IUSE, profile implicit, or
-    // USE_EXPAND, so `effective_vdb_use` strips it in BOTH SAT and `depclean`.
-    let snap_e4_bad = build_snap("4", "dev-libs/legacy[stale_noise]");
-    let dc_e4_bad = depclean(&snap_e4_bad, &DepcleanRequest::default()).unwrap();
-    let rem_e4_bad: Vec<&str> = dc_e4_bad.remove.iter().map(|e| e.cpv.as_str()).collect();
-    assert_eq!(
-        rem_e4_bad,
-        ["dev-libs/legacy-1.0"],
-        "EAPI 4 depclean must strip undeclared stale_noise and fall back to dev-libs/fallback"
-    );
-    match resolve(&snap_e4_bad, &req(&["app-misc/sat-probe"])) {
-        ResolveOutcome::Conflict(_) => {}
-        other => panic!(
-            "EAPI 4 SAT must reject installed legacy-1.0[stale_noise] identically to depclean, got {other:?}"
-        ),
+    // Case B (EAPI 4): non-hidden `USE_EXPAND` (`foo_bar`), EAPI 5+
+    // `profile_iuse_effective` (`eapi5_only`), `"test"`, and `stale_noise` are
+    // NOT implicit in EAPI < 5 and MUST be stripped in BOTH SAT and `depclean`.
+    for flag in ["foo_bar", "eapi5_only", "test", "stale_noise"] {
+        let snap = build_snap("4", &format!("dev-libs/legacy[{flag}]"));
+        let dc = depclean(&snap, &DepcleanRequest::default()).unwrap();
+        let rem: Vec<&str> = dc.remove.iter().map(|e| e.cpv.as_str()).collect();
+        assert_eq!(
+            rem,
+            ["dev-libs/legacy-1.0"],
+            "EAPI 4 depclean must strip non-implicit flag {flag} and fall back to dev-libs/fallback"
+        );
+        match resolve(&snap, &req(&["app-misc/sat-probe"])) {
+            ResolveOutcome::Conflict(_) => {}
+            other => panic!(
+                "EAPI 4 SAT must reject installed legacy-1.0[{flag}] identically to depclean, got {other:?}"
+            ),
+        }
     }
 
     // Case C (EAPI 5 control): built `USE` IS unioned into `iuse_effective`, so
-    // `stale_noise` succeeds identically in BOTH SAT and `depclean`.
-    let snap_e5 = build_snap("5", "dev-libs/legacy[stale_noise]");
-    let dc_e5 = depclean(&snap_e5, &DepcleanRequest::default()).unwrap();
-    let rem_e5: Vec<&str> = dc_e5.remove.iter().map(|e| e.cpv.as_str()).collect();
-    assert_eq!(
-        rem_e5,
-        ["dev-libs/fallback-1.0"],
-        "EAPI 5 depclean must keep legacy-1.0 via built USE flag stale_noise"
-    );
-    match resolve(&snap_e5, &req(&["app-misc/sat-probe"])) {
-        ResolveOutcome::Ready(plan) => assert_eq!(
-            plan.actions
-                .iter()
-                .map(|a| a.cpv.as_str())
-                .collect::<Vec<_>>(),
-            ["app-misc/sat-probe-1.0"]
-        ),
-        other => panic!("EAPI 5 SAT must accept installed legacy-1.0[stale_noise], got {other:?}"),
+    // `stale_noise` / `eapi5_only` / `foo_bar` / `test` succeed in BOTH SAT and `depclean`.
+    for flag in ["stale_noise", "eapi5_only", "foo_bar", "test"] {
+        let snap_e5 = build_snap("5", &format!("dev-libs/legacy[{flag}]"));
+        let dc_e5 = depclean(&snap_e5, &DepcleanRequest::default()).unwrap();
+        let rem_e5: Vec<&str> = dc_e5.remove.iter().map(|e| e.cpv.as_str()).collect();
+        assert_eq!(
+            rem_e5,
+            ["dev-libs/fallback-1.0"],
+            "EAPI 5 depclean must keep legacy-1.0 via built USE flag {flag}"
+        );
+        match resolve(&snap_e5, &req(&["app-misc/sat-probe"])) {
+            ResolveOutcome::Ready(plan) => assert_eq!(
+                plan.actions
+                    .iter()
+                    .map(|a| a.cpv.as_str())
+                    .collect::<Vec<_>>(),
+                ["app-misc/sat-probe-1.0"]
+            ),
+            other => {
+                panic!("EAPI 5 SAT must accept installed legacy-1.0[{flag}], got {other:?}")
+            }
+        }
     }
 }
 
@@ -394,14 +437,23 @@ fn pure_phase1_zero_disk_io_resolve_depclean_and_solve_intent_roundtrip() {
         other => panic!("expected NeedsHydration, got {other:?}"),
     }
 
-    // D. `SolveIntent` implements `Serialize + DeserializeOwned` and preserves equality.
-    fn assert_serde_intent<T: serde::Serialize + serde::de::DeserializeOwned>(val: &T) {
-        let _ = val;
-    }
+    // D. `SolveIntent` real JSON+zstd encode/decode round-trip preserves exact equality.
+    let intent_tmp = TempFsRoot::new("solve-intent-rt");
     let resolve_intent = SolveIntent::Resolve(r);
     let depclean_intent = SolveIntent::Depclean(dc_req);
-    assert_serde_intent(&resolve_intent);
-    assert_serde_intent(&depclean_intent);
+    let r_bundle = intent_tmp.path().join("resolve.json.zst");
+    let d_bundle = intent_tmp.path().join("depclean.json.zst");
+    let raw_opts = mortis_store::snapshot::SnapshotSanitizeOptions { raw_paths: true };
+    mortis_store::snapshot::write_snapshot_bundle(&r_bundle, &snap, &resolve_intent, &raw_opts)
+        .unwrap();
+    let (_, dec_r): (_, SolveIntent) =
+        mortis_store::snapshot::read_snapshot_bundle(&r_bundle).unwrap();
+    assert_eq!(dec_r, resolve_intent);
+    mortis_store::snapshot::write_snapshot_bundle(&d_bundle, &snap, &depclean_intent, &raw_opts)
+        .unwrap();
+    let (_, dec_d): (_, SolveIntent) =
+        mortis_store::snapshot::read_snapshot_bundle(&d_bundle).unwrap();
+    assert_eq!(dec_d, depclean_intent);
     assert_ne!(resolve_intent, depclean_intent);
 }
 
@@ -410,15 +462,18 @@ fn enrich_plan_download_sizes_reads_selected_manifests_and_skips_cached_distfile
     let tmp = TempFsRoot::new("enrich-dl");
     let repo_dir = tmp.path().join("repo");
     let distdir = tmp.path().join("distfiles");
+    let ro_distdir = tmp.path().join("ro-distfiles");
 
-    // Selected ebuild Manifest: `present.tar.xz` (1000 B, already in DISTDIR)
-    // + `missing.tar.xz` (2500 B, not in DISTDIR).
+    // Selected ebuild Manifest: `present.tar.xz` (1000 B, already in DISTDIR),
+    // `ro-cached.tar.xz` (1500 B, in PORTAGE_RO_DISTDIRS), and `missing.tar.xz` (2500 B).
     write_file(
         &repo_dir.join("app-misc/selected/Manifest"),
         "DIST present.tar.xz 1000 BLAKE2B 00 SHA512 00\n\
+         DIST ro-cached.tar.xz 1500 BLAKE2B 00 SHA512 00\n\
          DIST missing.tar.xz 2500 BLAKE2B 00 SHA512 00\n",
     );
     write_file(&distdir.join("present.tar.xz"), "already cached");
+    write_file(&ro_distdir.join("ro-cached.tar.xz"), "ro cached");
 
     // Unselected ebuild Manifest with huge size that must never be summed.
     write_file(
@@ -429,8 +484,15 @@ fn enrich_plan_download_sizes_reads_selected_manifests_and_skips_cached_distfile
     let mut eco = EcoBuilder::new();
     eco.config.repos[0].location = repo_dir;
     eco.config.distdir = distdir;
-    eco.repo("app-misc/selected-1.0")
-        .src_uri("https://example.invalid/present.tar.xz https://example.invalid/missing.tar.xz");
+    eco.config.vars.insert(
+        "PORTAGE_RO_DISTDIRS".into(),
+        ro_distdir.to_string_lossy().into_owned(),
+    );
+    eco.repo("app-misc/selected-1.0").src_uri(
+        "https://example.invalid/present.tar.xz \
+         https://example.invalid/ro-cached.tar.xz \
+         https://example.invalid/missing.tar.xz",
+    );
     eco.repo("app-misc/unselected-1.0")
         .src_uri("https://example.invalid/huge.tar.xz");
     eco.repo("app-misc/binpkg-1.0");
@@ -696,7 +758,7 @@ fn assemble_depclean_snapshot_hydrates_uncached_overlay_and_omits_unrelated_tree
     let live = engine.depclean(&req).unwrap();
     let cfg = engine.load_config().unwrap();
     let vdb = mortis_store::vdb::load_vdb(&cfg.eroot()).unwrap();
-    let snap = engine.assemble_depclean_snapshot(&cfg, &vdb, &req);
+    let snap = engine.assemble_depclean_snapshot(&cfg, &vdb, &req).unwrap();
 
     // Compactness: unrelated repo package must NOT be serialized into depclean snapshot.
     assert!(
@@ -714,4 +776,634 @@ fn assemble_depclean_snapshot_hydrates_uncached_overlay_and_omits_unrelated_tree
     let rep_rem: Vec<&str> = replayed.remove.iter().map(|e| e.cpv.as_str()).collect();
     assert_eq!(live_rem, ["dev-libs/old-ov-dep-1.0"]);
     assert_eq!(rep_rem, live_rem);
+}
+
+#[test]
+fn blocker3_set_errors_static_file_categories_and_preserved_rebuild_slice() {
+    use mortis_store::config::SetPluginExpander;
+
+    #[derive(Debug)]
+    struct FailingPluginExpander;
+    impl SetPluginExpander for FailingPluginExpander {
+        fn expand_set(
+            &self,
+            _config_root: &std::path::Path,
+            _root: &std::path::Path,
+            name: &str,
+        ) -> Result<Vec<String>, String> {
+            Err(format!("ModuleNotFoundError: no module for @{name}"))
+        }
+    }
+
+    // 1. Broken `StaticFileSet` (`${repository:missing}`) in `@world_sets`:
+    //    `expand_and_record` preserves the non-"failed to expand" TargetError,
+    //    failing closed in BOTH live `depclean` (D-01) AND `assemble_depclean_snapshot`
+    //    AND pure Phase-1 `depclean(&snap, ...)`.
+    let mut eco = EcoBuilder::new();
+    eco.vdb("app-misc/protected-1.0");
+    eco.vdb("app-misc/other-1.0");
+    eco.config.sets.world_sets.push("broken-static".into());
+    eco.config.sets.configured_sets.insert(
+        "broken-static".into(),
+        ConfiguredSet {
+            class: "portage.sets.files.StaticFileSet".into(),
+            fields: BTreeMap::from([(
+                "filename".into(),
+                "${repository:missing}/sets/protected".into(),
+            )]),
+        },
+    );
+    let data = eco.build();
+    let dc_req = DepcleanRequest::default();
+
+    let live_err = Engine::depclean_loaded(&data.config, &data.vdb, &dc_req)
+        .expect_err("live depclean must fail closed on broken StaticFileSet in @world_sets");
+    assert!(
+        live_err.to_string().contains("missing"),
+        "expected missing-repository error, got: {live_err}"
+    );
+
+    let engine = Engine::new(SolverConfig::default());
+    let snap_err = engine
+        .assemble_depclean_snapshot(&data.config, &data.vdb, &dc_req)
+        .expect_err("assemble_depclean_snapshot must fail closed on broken StaticFileSet");
+    assert!(snap_err.to_string().contains("missing"), "{snap_err}");
+
+    let raw_snap = ResolveSnapshot::new(
+        data.config.clone(),
+        data.repos.clone(),
+        data.vdb.clone(),
+        None,
+        data.binpkgs.clone(),
+    );
+    let pure_err = depclean(&raw_snap, &dc_req)
+        .expect_err("pure Phase-1 depclean must fail closed on broken StaticFileSet");
+    assert!(pure_err.to_string().contains("missing"), "{pure_err}");
+
+    // 2. Pure Phase-1 missing pre-expanded StaticFileSet (valid path, absent from
+    //    `snap.expanded_sets`) fails closed instead of silently returning Vec::new().
+    let mut eco_unpre = EcoBuilder::new();
+    eco_unpre.vdb("app-misc/protected-1.0");
+    eco_unpre.config.sets.world_sets.push("unpre".into());
+    eco_unpre.config.sets.configured_sets.insert(
+        "unpre".into(),
+        ConfiguredSet {
+            class: "portage.sets.files.StaticFileSet".into(),
+            fields: BTreeMap::from([("filename".into(), "/etc/portage/sets/unpre".into())]),
+        },
+    );
+    let snap_unpre = snapshot_from_eco(eco_unpre);
+    let unpre_err = depclean(&snap_unpre, &dc_req)
+        .expect_err("missing pre-expanded StaticFileSet must fail closed in pure Phase 1");
+    assert!(
+        unpre_err.to_string().contains("Phase-0 pre-expansion"),
+        "{unpre_err}"
+    );
+
+    // 3. `ResolveSnapshot.configured_categories` wired into Phase-1 CategorySet
+    //    (single vartree invalid category fails closed; multiset skips legacy
+    //    unconfigured VDB category).
+    let mut eco_cat = EcoBuilder::new();
+    eco_cat.vdb("app-misc/ok-1.0");
+    eco_cat.vdb("legacy-cat/old-1.0");
+    eco_cat.repo("app-misc/ok-1.0");
+    eco_cat.config.sets.configured_sets.insert(
+        "bad-cat".into(),
+        ConfiguredSet {
+            class: "portage.sets.dbapi.CategorySet".into(),
+            fields: BTreeMap::from([
+                ("category".into(), "legacy-cat".into()),
+                ("repository".into(), "vartree".into()),
+            ]),
+        },
+    );
+    eco_cat.config.sets.multiset_configs.insert(
+        "vartree-cats".into(),
+        ConfiguredSet {
+            class: "portage.sets.dbapi.CategorySet".into(),
+            fields: BTreeMap::from([
+                ("name_pattern".into(), "inst/$category".into()),
+                ("repository".into(), "vartree".into()),
+            ]),
+        },
+    );
+    let mut snap_cat = snapshot_from_eco(eco_cat);
+    snap_cat.configured_categories = Some(BTreeSet::from(["app-misc".to_owned()]));
+
+    match resolve(&snap_cat, &req(&["@bad-cat"])) {
+        ResolveOutcome::Conflict(plan) => {
+            let sum = &plan.conflict.as_ref().unwrap().summary;
+            assert!(
+                sum.contains("invalid category name 'legacy-cat'"),
+                "expected invalid category diagnostic, got: {sum}"
+            );
+        }
+        other => panic!("expected Conflict for invalid vartree CategorySet, got {other:?}"),
+    }
+    match resolve(&snap_cat, &req(&["@inst/legacy-cat"])) {
+        ResolveOutcome::Conflict(plan) => {
+            let sum = &plan.conflict.as_ref().unwrap().summary;
+            assert!(
+                sum.contains("unknown package set '@inst/legacy-cat'"),
+                "unconfigured legacy VDB category must NOT expand via multiset: {sum}"
+            );
+        }
+        other => panic!("expected Conflict for unconfigured multiset category, got {other:?}"),
+    }
+
+    // 4. `assemble_snapshot` and `assemble_depclean_snapshot` preserve
+    //    `ModuleNotFoundError` plugin diagnostics.
+    let mut eco_plug = EcoBuilder::new();
+    eco_plug.vdb("app-misc/foo-1.0");
+    eco_plug.config.sets.world_sets.push("plugset".into());
+    eco_plug.config.sets.configured_sets.insert(
+        "plugset".into(),
+        ConfiguredSet {
+            class: "custom.MissingPluginSet".into(),
+            fields: BTreeMap::new(),
+        },
+    );
+    let plug_data = eco_plug.build();
+    let plug_engine = Engine::new(SolverConfig::default())
+        .with_set_expander(std::sync::Arc::new(FailingPluginExpander));
+    let err_res = plug_engine
+        .assemble_snapshot(&plug_data, &SolveIntent::Resolve(req(&["@plugset"])))
+        .expect_err("assemble_snapshot must preserve plugin ModuleNotFoundError");
+    assert!(
+        err_res.to_string().contains("ModuleNotFoundError"),
+        "{err_res}"
+    );
+    let err_dc = plug_engine
+        .assemble_depclean_snapshot(&plug_data.config, &plug_data.vdb, &dc_req)
+        .expect_err("assemble_depclean_snapshot must preserve plugin ModuleNotFoundError");
+    assert!(
+        err_dc.to_string().contains("ModuleNotFoundError"),
+        "{err_dc}"
+    );
+
+    // 5. `@preserved-rebuild` expanded AFTER prior unrelated atoms in a custom
+    //    set must ONLY mark `@preserved-rebuild` atoms as `preserved_slots`,
+    //    NEVER forcing rebuild of the prior unrelated installed package.
+    let mut eco_pr = EcoBuilder::new();
+    eco_pr.vdb("app-misc/unrelated-1.0");
+    eco_pr.repo("app-misc/unrelated-1.0");
+    eco_pr.vdb("app-misc/consumer-1.0");
+    eco_pr.repo("app-misc/consumer-1.0");
+    eco_pr.config.sets.custom.insert(
+        "combo".into(),
+        vec!["app-misc/unrelated".into(), "@preserved-rebuild".into()],
+    );
+    let mut snap_pr = snapshot_from_eco(eco_pr);
+    snap_pr.expanded_sets.insert(
+        "preserved-rebuild".into(),
+        vec!["app-misc/consumer:0".into()],
+    );
+    let mut r_pr = req(&["@combo"]);
+    r_pr.update = true; // selective: unrelated must stay kept, consumer force-rebuilt!
+    match resolve(&snap_pr, &r_pr) {
+        ResolveOutcome::Ready(plan) => {
+            let cpvs: Vec<&str> = plan.actions.iter().map(|a| a.cpv.as_str()).collect();
+            assert_eq!(
+                cpvs,
+                ["app-misc/consumer-1.0"],
+                "prior unrelated target before @preserved-rebuild must NOT be force-rebuilt"
+            );
+        }
+        other => panic!("expected Ready for @combo, got {other:?}"),
+    }
+
+    // 6. Pure-snapshot `OwnerSet`, `ConfigFileSet` (single & multiset), and
+    //    sanitized `StaticFileSet` (with `filename` stripped, shadowing a
+    //    custom set of the same name) MUST all fail closed when absent from
+    //    `expanded_sets` instead of silently returning empty or reading custom!
+    let mut eco_own = EcoBuilder::new();
+    eco_own.vdb("app-misc/modpkg-1.0");
+    eco_own.config.sets.world_sets.push("module-rebuild".into());
+    let snap_own = snapshot_from_eco(eco_own);
+    assert!(
+        depclean(&snap_own, &dc_req).is_err(),
+        "pure_snapshot depclean must fail closed when OwnerSet @module-rebuild is absent from expanded_sets"
+    );
+
+    let mut eco_cfg_multi = EcoBuilder::new();
+    eco_cfg_multi.vdb("app-misc/usepkg-1.0");
+    eco_cfg_multi
+        .config
+        .sets
+        .world_sets
+        .push("sets/package_use".into());
+    eco_cfg_multi.config.sets.multiset_configs.insert(
+        "package-use-multi".into(),
+        configured_set("portage.sets.files.ConfigFileSet", &[]),
+    );
+    let snap_cfg_multi = snapshot_from_eco(eco_cfg_multi);
+    assert!(
+        depclean(&snap_cfg_multi, &dc_req).is_err(),
+        "pure_snapshot depclean must fail closed when multiset ConfigFileSet is absent from expanded_sets"
+    );
+
+    let mut eco_cfg_single = EcoBuilder::new();
+    eco_cfg_single.vdb("app-misc/usepkg-1.0");
+    eco_cfg_single
+        .config
+        .sets
+        .world_sets
+        .push("my-cfg-set".into());
+    eco_cfg_single.config.sets.configured_sets.insert(
+        "my-cfg-set".into(),
+        configured_set(
+            "portage.sets.files.ConfigFileSet",
+            &[("filename", "/etc/portage/package.use")],
+        ),
+    );
+    let snap_cfg_single = snapshot_from_eco(eco_cfg_single);
+    assert!(
+        depclean(&snap_cfg_single, &dc_req).is_err(),
+        "pure_snapshot depclean must fail closed when single ConfigFileSet is absent from expanded_sets"
+    );
+
+    let mut eco_san_static = EcoBuilder::new();
+    eco_san_static.vdb("app-misc/protected-1.0");
+    eco_san_static
+        .config
+        .sets
+        .custom
+        .insert("shadowed-static".into(), vec!["app-misc/protected".into()]);
+    // Simulate `sanitize_set_fields` stripping `filename` from a configured
+    // `StaticFileSet` whose Phase-0 expansion failed (absent from `expanded_sets`).
+    eco_san_static.config.sets.configured_sets.insert(
+        "shadowed-static".into(),
+        configured_set("portage.sets.files.StaticFileSet", &[]),
+    );
+    eco_san_static
+        .config
+        .sets
+        .world_sets
+        .push("shadowed-static".into());
+    let snap_san_static = snapshot_from_eco(eco_san_static);
+    assert!(
+        depclean(&snap_san_static, &dc_req).is_err(),
+        "sanitized configured StaticFileSet missing from expanded_sets must fail closed instead of falling back to custom set"
+    );
+}
+
+#[test]
+fn blocker4_usepkgonly_retains_propagated_header_for_eapi4_built_use_sets() {
+    // Under `--usepkgonly`, `PortageUniverse::from_parts` must retain the
+    // `propagated_header`-merged `PortageConfig` (not discard it after
+    // constructing `UseEvaluator`), so:
+    // 1. EAPI 4 built USE sets see `propagated_header["ARCH"]` when local
+    //    `config.vars["ARCH"]` is unset;
+    // 2. EAPI 8 built USE sets and `plan.use_expand` see propagated
+    //    `IUSE_IMPLICIT` / `USE_EXPAND_IMPLICIT` / `USE_EXPAND_VALUES_*`.
+    let mut eco = EcoBuilder::new();
+    eco.config.vars.remove("ARCH");
+    eco.config.profiles[0].make_defaults.remove("ARCH");
+    eco.config
+        .vars
+        .insert("ACCEPT_KEYWORDS".into(), "amd64 riscv".into());
+    eco.vdb("dev-libs/legacy-1.0")
+        .eapi("4")
+        .iuse("ssl")
+        .use_flags(&["riscv", "ssl"]);
+    eco.vdb("dev-libs/modern-1.0")
+        .eapi("8")
+        .iuse("ssl")
+        .use_flags(&["amd64", "ssl", "extra_bin_val"]);
+    eco.binpkg("app-misc/app-1.0", 1)
+        .rdepend("dev-libs/legacy[riscv] dev-libs/modern[extra_bin_val]");
+    let mut snap = snapshot_from_eco(eco);
+    snap.binpkgs
+        .propagated_header
+        .insert("ARCH".into(), "riscv".into());
+    snap.binpkgs
+        .propagated_header
+        .insert("USE_EXPAND".into(), "EXTRA_BIN".into());
+    snap.binpkgs
+        .propagated_header
+        .insert("USE_EXPAND_IMPLICIT".into(), "EXTRA_BIN".into());
+    snap.binpkgs
+        .propagated_header
+        .insert("USE_EXPAND_VALUES_EXTRA_BIN".into(), "val".into());
+
+    let mut r = req(&["app-misc/app"]);
+    r.usepkg = true;
+    r.usepkgonly = true;
+    match resolve(&snap, &r) {
+        ResolveOutcome::Ready(plan) => {
+            let cpvs: Vec<&str> = plan.actions.iter().map(|a| a.cpv.as_str()).collect();
+            assert_eq!(cpvs, ["app-misc/app-1.0"]);
+            assert!(
+                plan.use_expand.iter().any(|u| u == "EXTRA_BIN"),
+                "retained propagated_header config must populate plan.use_expand: {:?}",
+                plan.use_expand
+            );
+        }
+        other => panic!(
+            "--usepkgonly must retain propagated_header for EAPI 4 & EAPI 8 built USE sets, got {other:?}"
+        ),
+    }
+}
+
+#[test]
+fn sf4_cross_root_without_broot_vdb_fails_closed_with_broot_unsatisfied() {
+    let mut eco = EcoBuilder::new();
+    eco.config.root = PathBuf::from("/nonexistent/target-root");
+    eco.config.broot = Some(PathBuf::from("/nonexistent/host-broot"));
+    eco.repo("app-misc/eb-1.0").bdepend("dev-build/host-tool");
+    eco.repo("dev-build/host-tool-1.0");
+    eco.binpkg("app-misc/bp-1.0", 1)
+        .idepend("dev-util/host-itool");
+    eco.repo("dev-util/host-itool-1.0");
+    eco.repo("app-misc/eb-blk-1.0").bdepend("!dev-build/bad");
+    eco.repo("app-misc/eb-anyof-blk-1.0")
+        .bdepend("|| ( !dev-build/bad dev-build/good )");
+    eco.binpkg("app-misc/bp-blk-1.0", 1)
+        .idepend("!dev-util/bad");
+
+    // Deliberately leave `snap.broot_vdb = None`!
+    let snap = snapshot_from_eco(eco);
+    assert!(snap.broot_vdb.is_none());
+
+    for target in ["app-misc/eb", "app-misc/eb-blk", "app-misc/eb-anyof-blk"] {
+        match resolve(&snap, &req(&[target])) {
+            ResolveOutcome::Conflict(plan) => {
+                let c = plan.conflict.as_ref().unwrap();
+                let text = format!("{} {}", c.summary, c.explanation);
+                assert!(
+                    text.contains("BROOT") || text.contains("BDEPEND"),
+                    "cross-root {target} with missing broot_vdb must fail closed on BROOT, got: {text}"
+                );
+            }
+            other => {
+                panic!("must NOT fail open on {target} when broot_vdb is None, got {other:?}")
+            }
+        }
+    }
+
+    for target in ["app-misc/bp", "app-misc/bp-blk"] {
+        let mut r_bp = req(&[target]);
+        r_bp.usepkg = true;
+        r_bp.usepkgonly = true;
+        match resolve(&snap, &r_bp) {
+            ResolveOutcome::Conflict(plan) => {
+                let c = plan.conflict.as_ref().unwrap();
+                let text = format!("{} {}", c.summary, c.explanation);
+                assert!(
+                    text.contains("BROOT") || text.contains("IDEPEND"),
+                    "cross-root binpkg {target} with missing broot_vdb must fail closed on BROOT IDEPEND, got: {text}"
+                );
+            }
+            other => {
+                panic!("binpkg {target} must fail closed when broot_vdb is None, got {other:?}")
+            }
+        }
+    }
+}
+
+#[test]
+fn sf5_bare_target_move_dedup_and_installed_ambiguity_marker() {
+    use mortis_solver::canonicalize_target;
+
+    // 1. `move dev-util/meson dev-build/meson` with VDB `dev-util/meson-1.0`
+    //    and repo `dev-build/meson-1.1`: bare `"meson"` resolves unambiguously
+    //    across canonicalize_target, deps_tree, why, why_all, and depclean.
+    let mut eco = EcoBuilder::new();
+    eco.config.updates.entries.push(UpdateEntry::Move {
+        old: "dev-util/meson".parse().unwrap(),
+        new: "dev-build/meson".parse().unwrap(),
+    });
+    eco.vdb("dev-util/meson-1.0");
+    eco.repo("dev-build/meson-1.1");
+    eco.world(&["dev-build/meson"]);
+    let data = eco.build();
+
+    assert_eq!(
+        canonicalize_target(&data, "meson").unwrap(),
+        "dev-build/meson"
+    );
+    let tree = deps_tree(&data, "meson", DepsTreeOptions::default()).unwrap();
+    assert_eq!(tree.root.cpn, "dev-build/meson");
+    let why_rep = why(&data.config, &data.vdb, "meson").unwrap();
+    assert_eq!(why_rep.resolved_atom, "dev-build/meson");
+    let wa = why_all(&data.config, &data.repos, &data.vdb, "meson").unwrap();
+    assert_eq!(wa.target_cpn, "dev-build/meson");
+
+    // 2. Genuine ambiguity where one category was installed under its pre-move
+    //    CPN: ambiguity explanation marks the post-move CPN with `[installed]`.
+    let mut eco_amb = EcoBuilder::new();
+    eco_amb.config.updates.entries.push(UpdateEntry::Move {
+        old: "dev-util/dup".parse().unwrap(),
+        new: "dev-build/dup".parse().unwrap(),
+    });
+    eco_amb.vdb("dev-util/dup-1.0");
+    eco_amb.repo("dev-build/dup-1.0");
+    eco_amb.repo("app-misc/dup-1.0");
+    let data_amb = eco_amb.build();
+    let err = canonicalize_target(&data_amb, "dup")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("dev-build/dup [installed]"),
+        "ambiguity output must mark post-move VDB package [installed]: {err}"
+    );
+}
+
+#[test]
+fn sf6_dynamic_deps_empty_vdb_repo_never_overlays_and_live_move_merges_slot_op() {
+    // 1. Empty `vdb.repo` MUST NOT overlay arbitrary live repo deps or reverse
+    //    blockers under --dynamic-deps=y.
+    let mut eco_empty = EcoBuilder::new();
+    eco_empty.vdb("app-misc/app-1.0").repo_name("");
+    eco_empty
+        .repo("app-misc/app-1.0")
+        .rdepend("dev-libs/live-only !app-misc/victim");
+    eco_empty.repo("dev-libs/live-only-1.0");
+    eco_empty.repo("app-misc/victim-1.0");
+    eco_empty.world(&["app-misc/app"]);
+    let data_empty = eco_empty.build();
+    let mut r_e = req(&["@world"]);
+    r_e.update = true;
+    r_e.deep = true;
+    r_e.dynamic_deps = true;
+    let plan_e = Engine::resolve_loaded(&data_empty, &r_e);
+    assert!(plan_e.is_resolved(), "{:?}", plan_e.conflict);
+    assert!(
+        plan_e.actions.is_empty(),
+        "empty vdb.repo must not cross-repo overlay live-only dep: {:?}",
+        plan_e.actions
+    );
+    let mut r_blk = req(&["app-misc/victim"]);
+    r_blk.dynamic_deps = true;
+    let plan_blk = Engine::resolve_loaded(&data_empty, &r_blk);
+    assert!(
+        plan_blk.is_resolved(),
+        "empty vdb.repo must not inherit live repo reverse blocker: {:?}",
+        plan_blk.conflict
+    );
+    assert_eq!(
+        plan_blk
+            .actions
+            .iter()
+            .map(|a| a.cpv.as_str())
+            .collect::<Vec<_>>(),
+        ["app-misc/victim-1.0"]
+    );
+
+    // 2. Live repo dep `dev-libs/oldlib:=` rewritten via `move oldlib -> newlib`
+    //    BEFORE merging preserved VDB `dev-libs/oldlib:0/1=` matches in-place
+    //    and preserves subslot binding cleanly.
+    let mut eco_mv = EcoBuilder::new();
+    eco_mv.config.updates.entries.push(UpdateEntry::Move {
+        old: "dev-libs/oldlib".parse().unwrap(),
+        new: "dev-libs/newlib".parse().unwrap(),
+    });
+    eco_mv.vdb("dev-libs/oldlib-1.0").slot("0/1");
+    eco_mv
+        .vdb("app-misc/consumer-1.0")
+        .rdepend("dev-libs/oldlib:0/1=");
+    eco_mv.repo("dev-libs/newlib-1.0").slot("0/1");
+    eco_mv.repo("dev-libs/newlib-2.0").slot("0/2");
+    eco_mv
+        .repo("app-misc/consumer-1.0")
+        .rdepend("dev-libs/oldlib:=");
+    eco_mv.world(&["app-misc/consumer"]);
+    let data_mv = eco_mv.build();
+    let mut r_mv = req(&["dev-libs/newlib"]);
+    r_mv.update = true;
+    r_mv.dynamic_deps = true;
+    let plan_mv = Engine::resolve_loaded(&data_mv, &r_mv);
+    assert!(plan_mv.is_resolved(), "{:?}", plan_mv.conflict);
+    let cpvs: Vec<&str> = plan_mv.actions.iter().map(|a| a.cpv.as_str()).collect();
+    assert_eq!(cpvs, ["dev-libs/newlib-2.0", "app-misc/consumer-1.0"]);
+}
+
+#[test]
+fn blocker7_and_sf9_sf10_hydration_fallback_why_fast_fail_elf_gate_and_conflict_warnings() {
+    use mortis_store::cache::{EbuildHydrator, HydrateOutput};
+    use mortis_store::config::PortageConfig;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct CountingFailHydrator(Arc<AtomicUsize>);
+    impl EbuildHydrator for CountingFailHydrator {
+        fn hydrate(
+            &self,
+            _config: &PortageConfig,
+            _batch: &[UncachedEbuild],
+        ) -> Result<HydrateOutput, mortis_store::StoreError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(mortis_store::StoreError::Signature(
+                "mock hydrate fail".into(),
+            ))
+        }
+    }
+
+    // 1. Blocker 7: `resolve_with_hydration_and_snapshot` preserves `::gentoo`
+    //    fallback when overlay hydration returns `updated == 0`, AND the settled
+    //    snapshot replays identically to `::gentoo` (not `NeedsHydration`).
+    let mut eco = EcoBuilder::new();
+    eco.add_repo_cfg("local-ov", PathBuf::from("/nonexistent/local-ov"), 50);
+    eco.repo("app-misc/foo-1.0").repo_name("gentoo");
+    let mut data = eco.build();
+    data.repos.uncached_by_cpn.insert(
+        "app-misc/foo".parse().unwrap(),
+        vec![UncachedEbuild {
+            repo: "local-ov".into(),
+            repo_location: PathBuf::from("/nonexistent/local-ov"),
+            cpv: "app-misc/foo-2.0".parse().unwrap(),
+            ebuild_path: PathBuf::from("/nonexistent/local-ov/app-misc/foo/foo-2.0.ebuild"),
+        }],
+    );
+    let calls = Arc::new(AtomicUsize::new(0));
+    let engine = Engine::new(SolverConfig::default())
+        .with_hydrator(Arc::new(CountingFailHydrator(Arc::clone(&calls))));
+    let r = req(&["app-misc/foo"]);
+    let (plan, settled_snap) = engine
+        .resolve_with_hydration_and_snapshot(&mut data, &r, 0)
+        .unwrap();
+    assert!(
+        plan.is_resolved(),
+        "must fall back to ::gentoo: {:?}",
+        plan.conflict
+    );
+    assert_eq!(plan.actions[0].cpv, "app-misc/foo-1.0");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    match resolve(&settled_snap, &r) {
+        ResolveOutcome::Ready(replayed) => assert_eq!(replayed.actions[0].cpv, "app-misc/foo-1.0"),
+        other => panic!("settled snapshot must replay ::gentoo fallback cleanly, got {other:?}"),
+    }
+
+    // 2. SF 9: `why` verifies installed BEFORE repo hydration, and
+    //    `assemble_depclean_snapshot` skips ELF scan when `FEATURES=preserve-libs`
+    //    is set without `RESTRICT=preserve-libs` or `@preserved-rebuild`.
+    let tmp = TempFsRoot::new("sf9-fast");
+    let root = tmp.path();
+    let repo_dir = root.join("repos/gentoo");
+    setup_minimal_portage_root(root, &repo_dir);
+    write_vdb_pkg(root, "app-misc", "installed-1.0", "0", "");
+    write_file(&root.join("var/lib/portage/world"), "app-misc/installed\n");
+    let why_calls = Arc::new(AtomicUsize::new(0));
+    let eng_why = Engine::new(SolverConfig {
+        config_root: root.to_path_buf(),
+        root: root.to_path_buf(),
+        ..Default::default()
+    })
+    .with_host_env(false)
+    .with_hydrator(Arc::new(CountingFailHydrator(Arc::clone(&why_calls))));
+    assert!(eng_why.why("app-misc/not-installed").is_err());
+    assert_eq!(
+        why_calls.load(Ordering::SeqCst),
+        0,
+        "why must not invoke repo hydration for non-installed targets"
+    );
+
+    let mut cfg_pl = eng_why.load_config().unwrap();
+    let vdb_pl = mortis_store::vdb::load_vdb(&cfg_pl.eroot()).unwrap();
+    cfg_pl.features.insert("preserve-libs".into());
+    let snap_no_elf = eng_why
+        .assemble_depclean_snapshot(&cfg_pl, &vdb_pl, &DepcleanRequest::default())
+        .unwrap();
+    assert!(
+        snap_no_elf.elf_linkage.is_none(),
+        "depclean with FEATURES=preserve-libs and no RESTRICT=preserve-libs must skip ELF scan"
+    );
+    cfg_pl.features.remove("preserve-libs");
+    let snap_with_elf = eng_why
+        .assemble_depclean_snapshot(&cfg_pl, &vdb_pl, &DepcleanRequest::default())
+        .unwrap();
+    assert!(
+        snap_with_elf.elf_linkage.is_some(),
+        "depclean without FEATURES=preserve-libs must collect ELF linkage"
+    );
+
+    // 3. SF 10: `ResolveOutcome::Conflict` preserves `warnings` (incl. `filter_warnings`).
+    let mut eco_c = EcoBuilder::new();
+    eco_c.config.warnings.push("cfg-warn-preserved".into());
+    let snap_c = snapshot_from_eco(eco_c);
+    let mut r_c = req(&["app-misc/missing-target"]);
+    r_c.usepkg_exclude = vec!["app-misc/foo".into()];
+    r_c.usepkg_include = vec!["app-misc/foo".into()];
+    match resolve(&snap_c, &r_c) {
+        ResolveOutcome::Conflict(unsat_plan) => {
+            assert!(
+                unsat_plan
+                    .warnings
+                    .iter()
+                    .any(|w| w == "cfg-warn-preserved"),
+                "ResolveOutcome::Conflict must carry config warnings: {:?}",
+                unsat_plan.warnings
+            );
+            assert!(
+                unsat_plan
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("--usepkg-exclude") && w.contains("--usepkg-include")),
+                "ResolveOutcome::Conflict must carry filter_warnings: {:?}",
+                unsat_plan.warnings
+            );
+        }
+        other => panic!("expected Conflict, got {other:?}"),
+    }
 }

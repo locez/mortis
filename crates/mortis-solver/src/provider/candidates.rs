@@ -10,10 +10,10 @@ use mortis_store::use_eval::{EffectiveUse, PkgMeta};
 use resolvo::{Candidates, DenseIndex, HintDependenciesAvailable, NameId, SolvableId, StringId};
 
 use super::{CandidateMeta, PortageProvider};
-use crate::intern::{BranchItem, NameKey, SolvableEntry};
-use crate::model::{DepClass, GroundedAtom, reinstall_for_flags};
+use crate::intern::SolvableEntry;
+use crate::model::{GroundedAtom, reinstall_for_flags};
 use crate::policy::disposition::{
-    VdbDisposition, VdbDispositionCtx, VdbForceCtx, binpkg_matches_rebuilt_time,
+    BeatsVdbQuery, VdbDisposition, VdbDispositionCtx, VdbForceCtx, binpkg_matches_rebuilt_time,
     eval_vdb_disposition, eval_vdb_force_exclude,
 };
 use crate::policy::rank::{CandidateRankInput, CandidateRankKey, CandidateRankPolicy};
@@ -289,7 +289,6 @@ impl<'a> PortageProvider<'a> {
     /// (`VIS-01..10`).
     pub(super) fn visibility_ctx(&self) -> VisibilityCtx<'_> {
         VisibilityCtx {
-            config: self.universe.config,
             evaluator: &self.universe.evaluator,
             filters: Some(&self.filters),
             accept_chosts: &self.universe.accept_chosts,
@@ -358,9 +357,8 @@ impl<'a> PortageProvider<'a> {
         vdb_meta: &CandidateMeta,
         top_meta: &CandidateMeta,
         equiv_cand: Option<&CandidateMeta>,
-        want_check: bool,
     ) -> bool {
-        if !want_check || top_meta.cpv.version < vdb_meta.cpv.version {
+        if top_meta.cpv.version < vdb_meta.cpv.version {
             return false;
         }
         if self.request.newuse || self.request.changed_use {
@@ -414,6 +412,45 @@ impl<'a> PortageProvider<'a> {
         false
     }
 
+    /// Returns the highest visible source-ebuild version among `visible_non_vdb`
+    /// (`None` under `--usepkgonly`).
+    fn max_visible_ebuild<'m>(
+        &self,
+        visible_non_vdb: impl IntoIterator<Item = &'m CandidateMeta>,
+    ) -> Option<&'m mortis_pms::Version> {
+        (!self.request.usepkgonly)
+            .then(|| {
+                visible_non_vdb
+                    .into_iter()
+                    .filter(|m| !m.is_binpkg)
+                    .map(|m| &m.cpv.version)
+                    .max()
+            })
+            .flatten()
+    }
+
+    /// Returns `true` when `--rebuilt-binaries` is enabled and any visible
+    /// in-slot binary package satisfies `TRG-08` (`build_time` predicate, plus
+    /// `version >= max_visible_ebuild` when provided), independently of
+    /// `top_meta.is_binpkg`.
+    fn has_eligible_rebuilt_binpkg<'m>(
+        &self,
+        vdb_meta: &CandidateMeta,
+        visible_non_vdb: impl IntoIterator<Item = &'m CandidateMeta>,
+        max_visible_ebuild: Option<&mortis_pms::Version>,
+    ) -> bool {
+        self.rebuilt_binaries_enabled()
+            && visible_non_vdb.into_iter().any(|m| {
+                m.is_binpkg
+                    && binpkg_matches_rebuilt_time(
+                        m.build_time,
+                        vdb_meta.build_time,
+                        self.request.rebuilt_binaries_timestamp,
+                    )
+                    && max_visible_ebuild.is_none_or(|ev| m.cpv.version >= *ev)
+            })
+    }
+
     /// Builds the single shared [`VdbDispositionCtx`] evaluated by
     /// [`eval_vdb_disposition`] for both `preferred_visible_subslot` and
     /// `build_pkg_slot_candidates` (`TRG-01..09`), eliminating trigger drift
@@ -426,6 +463,7 @@ impl<'a> PortageProvider<'a> {
         vdb_meta: &CandidateMeta,
         top_replacement: Option<(SolvableId, &CandidateMeta)>,
         equiv_cand: Option<&CandidateMeta>,
+        has_rebuilt_binpkg: bool,
         within_deep_limit: bool,
         check_speculative_subslot: bool,
     ) -> VdbDispositionCtx {
@@ -465,21 +503,12 @@ impl<'a> PortageProvider<'a> {
         let in_check_scope = want_check && within_deep_limit;
         let can_rebuild = top_meta.cpv.version >= vdb_meta.cpv.version;
         let same_ver_rebuild = in_check_scope
-            && self.has_same_ver_rebuild_trigger(vdb_idx, vdb_meta, top_meta, equiv_cand, true);
+            && self.has_same_ver_rebuild_trigger(vdb_idx, vdb_meta, top_meta, equiv_cand);
         let upgrade_ver =
             in_check_scope && self.request.update && top_meta.cpv.version > vdb_meta.cpv.version;
         let masked_downgrade = in_check_scope
             && self.vdb_needs_visible_replacement(vdb_idx, vdb_meta, self.request.update);
-        // `RANK-01` orders by version DESC across both ebuilds and binpkgs, so
-        // `top_meta.is_binpkg` guarantees `top_meta.version >= highest_visible_ebuild`.
-        let rebuilt_binpkg = in_check_scope
-            && self.rebuilt_binaries_enabled()
-            && top_meta.is_binpkg
-            && binpkg_matches_rebuilt_time(
-                top_meta.build_time,
-                vdb_meta.build_time,
-                self.request.rebuilt_binaries_timestamp,
-            );
+        let rebuilt_binpkg = in_check_scope && has_rebuilt_binpkg;
         let exact_origin =
             (in_check_scope && self.repo_change(vdb_meta, top_meta)).then_some(top_sid);
         let speculative_subslot =
@@ -497,6 +526,28 @@ impl<'a> PortageProvider<'a> {
             rebuilt_binpkg,
             speculative_subslot,
         }
+    }
+
+    /// Returns `true` when non-VDB `cand_meta` (`cand_sid`) outranks installed
+    /// `vdb_meta` under `disp` (`TRG-01..09`).
+    fn candidate_beats_vdb(
+        &self,
+        disp: &VdbDisposition,
+        vdb_meta: &CandidateMeta,
+        cand_sid: SolvableId,
+        cand_meta: &CandidateMeta,
+        max_visible_ebuild: Option<&mortis_pms::Version>,
+    ) -> bool {
+        disp.beats_vdb(&BeatsVdbQuery {
+            cand_sid: Some(cand_sid),
+            cand_version: &cand_meta.cpv.version,
+            cand_is_binpkg: cand_meta.is_binpkg,
+            cand_build_time: cand_meta.build_time,
+            vdb_version: &vdb_meta.cpv.version,
+            vdb_build_time: vdb_meta.build_time,
+            highest_visible_ebuild: max_visible_ebuild,
+            rebuilt_binaries_timestamp: self.request.rebuilt_binaries_timestamp,
+        })
     }
 
     /// Computes the effective sub-slot that `(cpn, slot)` is expected to settle
@@ -521,46 +572,61 @@ impl<'a> PortageProvider<'a> {
             return res;
         }
 
-        let mut best: Option<Rc<CandidateMeta>> = None;
-        let mut equiv_cand: Option<Rc<CandidateMeta>> = None;
-        for (_, m) in self
+        let mut visible: Vec<Rc<CandidateMeta>> = self
             .visible_repo_candidates(cpn, Some(slot))
             .chain(self.visible_binpkg_candidates(cpn, Some(slot)))
-        {
-            if let Some((_, vm)) = &vdb_info
-                && m.cpv == vm.cpv
-                && equiv_cand
-                    .as_ref()
-                    .is_none_or(|e| e.is_binpkg && !m.is_binpkg)
-            {
-                equiv_cand = Some(Rc::clone(&m));
-            }
-            if best
-                .as_ref()
-                .is_none_or(|cur| self.cmp_replacement(&m, cur).is_lt())
-            {
-                best = Some(m);
-            }
-        }
+            .map(|(_, m)| m)
+            .collect();
+        visible.sort_by(|a, b| self.cmp_replacement(a, b));
+        let best = visible.first().cloned();
+        let equiv_cand = vdb_info.as_ref().and_then(|(_, vm)| {
+            visible
+                .iter()
+                .find(|m| m.cpv == vm.cpv && !m.is_binpkg)
+                .or_else(|| visible.iter().find(|m| m.cpv == vm.cpv))
+                .cloned()
+        });
 
         let res = match (vdb_info, best) {
             (Some((vdb_idx, vdb_meta)), best_opt) => {
                 let probe_sid = SolvableId::from_index(0);
                 let within_deep = self.slot_within_deep_limit(cpn, slot);
+                let max_ebuild = self.max_visible_ebuild(visible.iter().map(Rc::as_ref));
+                let has_rebuilt = self.has_eligible_rebuilt_binpkg(
+                    &vdb_meta,
+                    visible.iter().map(Rc::as_ref),
+                    max_ebuild,
+                );
                 let ctx = self.build_vdb_disposition_ctx(
                     &key,
                     vdb_idx,
                     &vdb_meta,
                     best_opt.as_deref().map(|b| (probe_sid, b)),
                     equiv_cand.as_deref(),
+                    has_rebuilt,
                     within_deep,
                     false,
                 );
-                match eval_vdb_disposition(&ctx) {
+                let disp = eval_vdb_disposition(&ctx);
+                match disp {
                     VdbDisposition::Keep => Some(vdb_meta.slot.effective_subslot().to_owned()),
-                    VdbDisposition::ForceExclude(_) | VdbDisposition::PreferReplacement { .. } => {
+                    VdbDisposition::ForceExclude(_) => {
                         best_opt.map(|b| b.slot.effective_subslot().to_owned())
                     }
+                    VdbDisposition::PreferReplacement { .. } => visible
+                        .iter()
+                        .enumerate()
+                        .find(|(idx, m)| {
+                            self.candidate_beats_vdb(
+                                &disp,
+                                &vdb_meta,
+                                SolvableId::from_index(*idx),
+                                m,
+                                max_ebuild,
+                            )
+                        })
+                        .map(|(_, m)| m.slot.effective_subslot().to_owned())
+                        .or_else(|| Some(vdb_meta.slot.effective_subslot().to_owned())),
                 }
             }
             (None, Some(best_meta)) => Some(best_meta.slot.effective_subslot().to_owned()),
@@ -596,7 +662,7 @@ impl<'a> PortageProvider<'a> {
             .max()
     }
 
-    pub(super) fn build_pkg_slot_candidates(
+    pub(crate) fn build_pkg_slot_candidates(
         &self,
         name: NameId,
         cpn: &Cpn,
@@ -698,12 +764,18 @@ impl<'a> PortageProvider<'a> {
                 .or_else(|| visible_non_vdb.iter().find(|(_, m)| m.cpv == vdb_meta.cpv))
                 .map(|(_, m)| m.as_ref());
             let within_deep = self.slot_within_deep_limit(cpn, slot);
+            let has_rebuilt = self.has_eligible_rebuilt_binpkg(
+                &vdb_meta,
+                visible_non_vdb.iter().map(|(_, m)| m.as_ref()),
+                None,
+            );
             let disp_ctx = self.build_vdb_disposition_ctx(
                 &slot_key,
                 vdb_idx,
                 &vdb_meta,
                 top_replacement.as_ref().map(|(s, m)| (*s, m.as_ref())),
                 equiv,
+                has_rebuilt,
                 within_deep,
                 true,
             );
@@ -717,7 +789,14 @@ impl<'a> PortageProvider<'a> {
                 }
                 VdbDisposition::Keep => Some(vdb_sid),
                 VdbDisposition::PreferReplacement { .. } => {
-                    top_replacement.as_ref().map(|(s, _)| *s)
+                    let max_vis_ebuild =
+                        self.max_visible_ebuild(visible_non_vdb.iter().map(|(_, m)| m.as_ref()));
+                    visible_non_vdb
+                        .iter()
+                        .find(|(s, m)| {
+                            self.candidate_beats_vdb(&disposition, &vdb_meta, *s, m, max_vis_ebuild)
+                        })
+                        .map(|(s, _)| *s)
                 }
             };
             vdb_meta.vdb_disposition = disposition;
@@ -810,36 +889,6 @@ impl<'a> PortageProvider<'a> {
                 .iter()
                 .any(|sid| st.meta.get(sid).is_some_and(|m| m.excluded.is_none()))
         })
-    }
-
-    /// Returns all cached candidate `SolvableId`s for slot `name`.
-    pub(crate) fn slot_candidate_sids(&self, name: NameId) -> Vec<SolvableId> {
-        self.state
-            .borrow()
-            .slot_candidates
-            .get(&name)
-            .map(|c| c.candidates.clone())
-            .unwrap_or_default()
-    }
-
-    /// Returns the interned [`NameKey`] for `name`.
-    pub(crate) fn name_key(&self, name: NameId) -> NameKey {
-        self.state.borrow().arena.names[name.to_index()].clone()
-    }
-
-    /// Returns branch `SolvableId`s in leftmost order for `AnyOfGroup(gid)`.
-    pub(crate) fn any_of_group_branches(&self, gid: u32) -> Vec<SolvableId> {
-        self.state.borrow().arena.any_of_groups[gid as usize]
-            .branches
-            .clone()
-    }
-
-    /// Returns recorded typed direct dependencies for `sid`, if `get_dependencies` ran.
-    pub(crate) fn solvable_typed_deps(
-        &self,
-        sid: SolvableId,
-    ) -> Option<Vec<(DepClass, BranchItem)>> {
-        self.state.borrow().solvable_typed_deps.get(&sid).cloned()
     }
 
     /// Returns `true` if installed VDB package `vdb_idx` would be excluded as

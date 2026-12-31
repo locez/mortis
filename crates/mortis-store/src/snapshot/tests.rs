@@ -27,10 +27,10 @@ use super::{
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
-struct TempDir(PathBuf);
+pub(super) struct TempDir(pub(super) PathBuf);
 
 impl TempDir {
-    fn new(tag: &str) -> Self {
+    pub(super) fn new(tag: &str) -> Self {
         let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir =
             std::env::temp_dir().join(format!("mortis-snap-ir-{tag}-{}-{seq}", std::process::id()));
@@ -39,7 +39,7 @@ impl TempDir {
         Self(dir)
     }
 
-    fn write(&self, rel: &str, content: impl AsRef<[u8]>) -> PathBuf {
+    pub(super) fn write(&self, rel: &str, content: impl AsRef<[u8]>) -> PathBuf {
         let path = self.0.join(rel);
         if let Some(p) = path.parent() {
             fs::create_dir_all(p).unwrap();
@@ -56,12 +56,12 @@ impl Drop for TempDir {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct DummyIntent {
-    mode: String,
-    targets: Vec<String>,
+pub(super) struct DummyIntent {
+    pub(super) mode: String,
+    pub(super) targets: Vec<String>,
 }
 
-fn sample_repo_pkg(cpv: &str, repo: &str) -> RepoPkg {
+pub(super) fn sample_repo_pkg(cpv: &str, repo: &str) -> RepoPkg {
     let cpv: Cpv = cpv.parse().unwrap();
     RepoPkg {
         cpn: cpv.cpn(),
@@ -96,7 +96,7 @@ fn sample_repo_pkg(cpv: &str, repo: &str) -> RepoPkg {
     }
 }
 
-fn sample_vdb_pkg(cpv: &str, repo: &str) -> VdbPkg {
+pub(super) fn sample_vdb_pkg(cpv: &str, repo: &str) -> VdbPkg {
     let cpv: Cpv = cpv.parse().unwrap();
     VdbPkg {
         cpn: cpv.cpn(),
@@ -167,7 +167,7 @@ fn sample_binpkg(cpv: &str, is_remote: bool) -> BinpkgEntry {
     }
 }
 
-fn build_rich_snapshot(host_prefix: &str, cross_root: bool) -> super::ResolveSnapshot {
+pub(super) fn build_rich_snapshot(host_prefix: &str, cross_root: bool) -> super::ResolveSnapshot {
     let mut vars = BTreeMap::new();
     vars.insert("ARCH".into(), "amd64".into());
     vars.insert("ACCEPT_KEYWORDS".into(), "amd64 ~amd64".into());
@@ -211,13 +211,16 @@ fn build_rich_snapshot(host_prefix: &str, cross_root: bool) -> super::ResolveSna
         ]),
     );
 
-    let mut env_file_sources = BTreeMap::new();
-    env_file_sources.insert(
-        "custom.conf".into(),
-        (
-            PathBuf::from(format!("{host_prefix}/etc/portage/env/custom.conf")),
-            "FEATURES=\"-test\"\nSECRET_RAW_LINE=\"topsecret_raw_env\"\n".into(),
-        ),
+    let mut env_file_chains = BTreeMap::new();
+    env_file_chains.insert(
+        vec!["base.conf".into(), "custom.conf".into()],
+        vec![
+            BTreeMap::from([("SECRET_RAW_LINE".into(), "topsecret_raw_env".into())]),
+            BTreeMap::from([
+                ("USE".into(), "chained_flag".into()),
+                ("MY_TOKEN".into(), "drop_me".into()),
+            ]),
+        ],
     );
 
     let updates = RepoUpdates {
@@ -340,11 +343,7 @@ fn build_rich_snapshot(host_prefix: &str, cross_root: bool) -> super::ResolveSna
         }],
         user_package_env: vec![("dev-libs/openssl".into(), vec!["custom.conf".into()])],
         env_files,
-        env_expand_map: BTreeMap::from([
-            ("ARCH".into(), "amd64".into()),
-            ("MY_TOKEN".into(), "drop_me".into()),
-        ]),
-        env_file_sources,
+        env_file_chains,
         profile_only_vars: ["ARCH".to_owned()].into_iter().collect(),
         license_groups: BTreeMap::from([("FREE".into(), vec!["MIT".into(), "Apache-2.0".into()])]),
         thirdparty_mirrors: BTreeMap::from([(
@@ -599,7 +598,12 @@ fn adversarial_sanitization_strips_all_credentials_secrets_raw_env_and_host_path
             .map(String::as_str),
         Some("-test")
     );
-    assert!(loaded.config.env_file_sources.is_empty());
+    assert_eq!(
+        loaded.config.env_file_chains[&vec!["base.conf".to_owned(), "custom.conf".to_owned()]][1]
+            .get("USE")
+            .map(String::as_str),
+        Some("chained_flag")
+    );
     assert!(loaded.config.gpg_dir.is_none());
     assert!(loaded.config.repos[0].sync_openpgp_key_path.is_none());
     assert!(loaded.config.repos[0].sync_user.is_none());
@@ -643,7 +647,6 @@ fn adversarial_sanitization_strips_all_credentials_secrets_raw_env_and_host_path
         PathBuf::from(format!("{host_prefix}/var/db/repos/gentoo"))
     );
     assert!(raw_paths_san.config.gpg_dir.is_none());
-    assert!(raw_paths_san.config.env_file_sources.is_empty());
     assert!(!raw_paths_san.config.vars.contains_key("GITHUB_TOKEN"));
     assert!(
         !raw_paths_san.config.binrepos[0]
@@ -692,7 +695,7 @@ fn collect_user_patch_digests_fast_path_and_populated_hashing() {
 
 /// Builds a minimal valid ELF64 LE shared library with `DT_SONAME = soname` so
 /// `collect_elf_linkage` can exercise live `scan_elf_file` + shadow checking.
-fn build_minimal_elf64_so(soname: &str) -> Vec<u8> {
+pub(super) fn build_minimal_elf64_so(soname: &str) -> Vec<u8> {
     let ehdr_len = 64usize;
     let phdr_len = 56usize;
     let phdrs_len = phdr_len * 2;
@@ -1140,15 +1143,9 @@ fn redteam_sanitizes_emerge_default_opts_local_uris_sync_opts_infix_vars_and_nes
 
     let (loaded, _): (_, DummyIntent) = read_snapshot_bundle(&bundle_path).unwrap();
 
-    // No dangling `-c` flags; benign `-c fetch.prune=true` and `--depth=1` preserved cleanly.
-    assert_eq!(
-        loaded.config.repos[0].sync_git_clone_extra_opts,
-        vec!["-c", "fetch.prune=true", "--depth=1"]
-    );
-    assert_eq!(
-        loaded.config.repos[0].sync_rsync_extra_opts,
-        vec!["--compress"]
-    );
+    // Phase 1 never runs sync, so sync extra opts are cleared fail-closed.
+    assert!(loaded.config.repos[0].sync_git_clone_extra_opts.is_empty());
+    assert!(loaded.config.repos[0].sync_rsync_extra_opts.is_empty());
 
     // Local `file://` and bare local URIs normalized deterministically.
     assert_eq!(

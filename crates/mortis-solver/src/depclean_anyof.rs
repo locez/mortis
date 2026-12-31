@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use mortis_pms::Cpn;
 
 use crate::depclean::DepcleanCtx;
-use crate::model::{GroundedAtom, GroundedExpr};
+use crate::model::{GroundedAtom, GroundedExpr, format_grounded_expr};
 
 struct BranchChoice<'a> {
     atoms: Vec<&'a GroundedAtom>,
@@ -110,17 +110,6 @@ pub(crate) fn all_selected_already_kept(ctx: &DepcleanCtx<'_>, atoms: &[&Grounde
 pub(crate) fn format_any_of_expr(branches: &[GroundedExpr]) -> String {
     let parts: Vec<String> = branches.iter().map(format_grounded_expr).collect();
     format!("|| ( {} )", parts.join(" "))
-}
-
-fn format_grounded_expr(expr: &GroundedExpr) -> String {
-    match expr {
-        GroundedExpr::Atom(a) => a.to_string(),
-        GroundedExpr::AllOf(items) => {
-            let parts: Vec<String> = items.iter().map(format_grounded_expr).collect();
-            format!("( {} )", parts.join(" "))
-        }
-        GroundedExpr::AnyOf(branches) => format_any_of_expr(branches),
-    }
 }
 
 /// Matches Portage `dep_wordreduce` (with `mydbapi=None`) + `dep_eval`:

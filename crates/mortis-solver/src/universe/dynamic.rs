@@ -14,7 +14,7 @@ use mortis_store::cache::{EbuildHydrator, RepoIndex, RepoPkg, load_repo_pkgs_for
 use mortis_store::config::PortageConfig;
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
-use crate::model::{GroundedExpr, ground_dep_expr};
+use crate::model::{GroundedExpr, format_grounded_expr, ground_dep_expr};
 use crate::policy::visibility::eapi_is_supported;
 use crate::updates::{IndexedUpdates, ScopedUpdates, rewrite_dep_expr};
 
@@ -116,7 +116,7 @@ pub(crate) fn substitute_live_pkg_deps(
     // `IUSE_EFFECTIVE`.
     let enabled = &vdb_pkg.use_enabled;
     let preserved = if eapi_supports_slot_operator(&vdb_pkg.eapi) {
-        find_built_slot_operator_atoms(vdb_pkg, enabled, updates)?
+        find_built_slot_operator_atoms(vdb_pkg, enabled, updates)
     } else {
         Default::default()
     };
@@ -128,11 +128,11 @@ pub(crate) fn substitute_live_pkg_deps(
     Some(SubstitutedDeps {
         eapi: live.eapi.clone(),
         keywords: live.keywords.clone(),
-        depend: merge_live_with_preserved(&live.depend, &preserved.depend, enabled),
-        rdepend: merge_live_with_preserved(&live.rdepend, &preserved.rdepend, enabled),
-        bdepend: merge_live_with_preserved(&live.bdepend, &preserved.bdepend, enabled),
-        idepend: merge_live_with_preserved(&live.idepend, &preserved.idepend, enabled),
-        pdepend: merge_live_with_preserved(&live.pdepend, &preserved.pdepend, enabled),
+        depend: merge_live_with_preserved(&live.depend, &preserved.depend, enabled, updates),
+        rdepend: merge_live_with_preserved(&live.rdepend, &preserved.rdepend, enabled, updates),
+        bdepend: merge_live_with_preserved(&live.bdepend, &preserved.bdepend, enabled, updates),
+        idepend: merge_live_with_preserved(&live.idepend, &preserved.idepend, enabled, updates),
+        pdepend: merge_live_with_preserved(&live.pdepend, &preserved.pdepend, enabled, updates),
     })
 }
 
@@ -174,14 +174,14 @@ fn find_built_slot_operator_atoms(
     vdb_pkg: &VdbPkg,
     enabled: &BTreeSet<String>,
     updates: &IndexedUpdates,
-) -> Option<PreservedBuiltAtoms> {
-    Some(PreservedBuiltAtoms {
-        depend: collect_field_built_atoms(&vdb_pkg.depend, enabled, updates)?,
-        rdepend: collect_field_built_atoms(&vdb_pkg.rdepend, enabled, updates)?,
-        bdepend: collect_field_built_atoms(&vdb_pkg.bdepend, enabled, updates)?,
-        idepend: collect_field_built_atoms(&vdb_pkg.idepend, enabled, updates)?,
-        pdepend: collect_field_built_atoms(&vdb_pkg.pdepend, enabled, updates)?,
-    })
+) -> PreservedBuiltAtoms {
+    PreservedBuiltAtoms {
+        depend: collect_field_built_atoms(&vdb_pkg.depend, enabled, updates),
+        rdepend: collect_field_built_atoms(&vdb_pkg.rdepend, enabled, updates),
+        bdepend: collect_field_built_atoms(&vdb_pkg.bdepend, enabled, updates),
+        idepend: collect_field_built_atoms(&vdb_pkg.idepend, enabled, updates),
+        pdepend: collect_field_built_atoms(&vdb_pkg.pdepend, enabled, updates),
+    }
 }
 
 fn has_possible_slot_op(raw: &str, require_subslot_slash: bool) -> bool {
@@ -204,16 +204,20 @@ fn collect_field_built_atoms(
     raw: &str,
     enabled: &BTreeSet<String>,
     updates: &IndexedUpdates,
-) -> Option<Vec<PreservedEntry>> {
+) -> Vec<PreservedEntry> {
     if !has_possible_slot_op(raw, true) {
-        return Some(Vec::new());
+        return Vec::new();
     }
-    let mut parsed = parse_dep_expr(raw).ok()?;
+    // Match Portage `FakeVartree._apply_dynamic_deps`: tolerate corrupt/unparseable
+    // VDB dependency strings so valid live repository deps can still heal them.
+    let Ok(mut parsed) = parse_dep_expr(raw) else {
+        return Vec::new();
+    };
     rewrite_dep_expr(updates, &mut parsed);
     let grounded = ground_dep_expr(&parsed, enabled);
     let mut out = Vec::new();
     collect_built_in_exprs(&grounded, &mut out);
-    Some(out)
+    out
 }
 
 fn collect_built_in_exprs(exprs: &[GroundedExpr], out: &mut Vec<PreservedEntry>) {
@@ -276,6 +280,7 @@ fn merge_live_with_preserved(
     live: &str,
     preserved: &[PreservedEntry],
     enabled: &BTreeSet<String>,
+    updates: &IndexedUpdates,
 ) -> String {
     if preserved.is_empty() {
         return live.to_owned();
@@ -298,6 +303,7 @@ fn merge_live_with_preserved(
     let base_live = if has_possible_slot_op(live, false)
         && let Ok(mut parsed) = parse_dep_expr(live)
     {
+        rewrite_dep_expr(updates, &mut parsed);
         rewrite_unbound_slot_ops(
             &mut parsed,
             enabled,
@@ -442,20 +448,6 @@ fn format_dep_expr(expr: &DepExpr<DepAtom>, top_level: bool) -> String {
             let parts: Vec<String> = body.iter().map(|e| format_dep_expr(e, false)).collect();
             let prefix = if *negated { "!" } else { "" };
             format!("{prefix}{flag}? ( {} )", parts.join(" "))
-        }
-    }
-}
-
-fn format_grounded_expr(expr: &GroundedExpr) -> String {
-    match expr {
-        GroundedExpr::Atom(atom) => atom.to_string(),
-        GroundedExpr::AllOf(items) => {
-            let parts: Vec<String> = items.iter().map(format_grounded_expr).collect();
-            format!("( {} )", parts.join(" "))
-        }
-        GroundedExpr::AnyOf(branches) => {
-            let parts: Vec<String> = branches.iter().map(format_grounded_expr).collect();
-            format!("|| ( {} )", parts.join(" "))
         }
     }
 }

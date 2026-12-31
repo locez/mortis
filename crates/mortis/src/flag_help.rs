@@ -185,14 +185,15 @@ fn render_subcommand_tiers(out: &mut String, scope: u32, style: Style) {
         render_flag_rows(out, &common, style);
     }
     if !advanced.is_empty() {
-        let _ = writeln!(
-            out,
-            "\n{}",
-            style.paint(
-                "33;1",
-                "Advanced / Plumbing (inherits EMERGE_DEFAULT_OPTS unless --ignore-default-opts):"
-            )
-        );
+        let heading = if FLAGS
+            .iter()
+            .any(|f| (f.scopes & scope) != 0 && f.long == "ignore-default-opts")
+        {
+            "Advanced / Plumbing (inherits EMERGE_DEFAULT_OPTS unless --ignore-default-opts):"
+        } else {
+            "Advanced / Plumbing:"
+        };
+        let _ = writeln!(out, "\n{}", style.paint("33;1", heading));
         render_flag_rows(out, &advanced, style);
     }
 }
@@ -256,5 +257,31 @@ mod tests {
         for (p, s) in p_lines.iter().zip(&s_lines) {
             assert_eq!(visible_len(s), visible_len(p), "mismatch:\n  {p}\n  {s}");
         }
+    }
+
+    #[test]
+    fn replay_help_omits_emerge_default_opts_inheritance_claims() {
+        let replay = render_help(Some(HelpTopic::Replay));
+        assert!(
+            !replay.contains("EMERGE_DEFAULT_OPTS"),
+            "offline `mortis replay --help` must not claim EMERGE_DEFAULT_OPTS inheritance:\n{replay}"
+        );
+        assert!(replay.contains("--color=y|n|auto"), "{replay}");
+        assert!(replay.contains("Advanced / Plumbing:\n"), "{replay}");
+        assert!(replay.contains("--verbose-conflicts"), "{replay}");
+
+        // Commands that do inherit EMERGE_DEFAULT_OPTS keep the annotation.
+        let resolve = render_help(Some(HelpTopic::Resolve));
+        assert!(
+            resolve
+                .contains("Color output (auto, y/always, n/never) [inherits EMERGE_DEFAULT_OPTS]"),
+            "{resolve}"
+        );
+        assert!(
+            resolve.contains(
+                "Advanced / Plumbing (inherits EMERGE_DEFAULT_OPTS unless --ignore-default-opts):"
+            ),
+            "{resolve}"
+        );
     }
 }

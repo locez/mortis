@@ -536,7 +536,10 @@ fn live_active_exprs_for_vdb(
 ) -> Option<Vec<GroundedExpr>> {
     let data = provider.universe();
     let vdb = &data.vdb.packages[vdb_idx];
-    let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
+    if vdb.repo.is_empty() {
+        return None;
+    }
+    let vdb_repo = Some(vdb.repo.as_str());
     let vdb_updates = provider.updates().for_repo(vdb_repo);
     let (eff_cpv, _) = provider.updates().effective_vdb_cpv_slot(vdb);
     let live = data.repos.find(&eff_cpv, vdb_repo)?;
@@ -569,7 +572,7 @@ fn live_active_exprs_for_vdb(
                 f.push((sub.idepend.as_str(), LiveExprFilter::All));
             }
             if provider.include_vdb_bdeps() {
-                if !provider.depend_targets_broot(&provider.universe.vdb_effective_eapi(vdb_idx)) {
+                if !provider.depend_targets_broot(&sub.eapi) {
                     f.push((sub.depend.as_str(), LiveExprFilter::SatisfiableBdep));
                 }
                 if !cross_root {

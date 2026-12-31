@@ -18,7 +18,7 @@ use mortis_store::vdb::{VdbIndex, VdbPkg};
 use serde::Serialize;
 
 use crate::model::DepClass;
-use crate::target::{TargetError, format_did_you_mean, one_line_desc, parse_bare_template};
+use crate::target::{format_did_you_mean, resolve_solver_target};
 use crate::universe::PortageUniverse;
 use crate::updates::{IndexedUpdates, ScopedUpdates, rewrite_dep_expr};
 
@@ -550,190 +550,39 @@ fn resolve_why_all_target(
 ) -> Result<DepAtom, PlanError> {
     let repos = universe.repos;
     let vdb = universe.vdb;
-    let updates = &universe.updates;
-    let mut all_cpns: Vec<&Cpn> = vdb
-        .by_cpn
-        .keys()
-        .chain(repos.by_cpn.keys())
-        .chain(repos.uncached_by_cpn.keys())
-        .collect();
-    if let Some(eff_map) = universe.vdb_effective_by_cpn.as_ref() {
-        all_cpns.extend(eff_map.keys());
-    }
-
-    if let Ok(atom) = trimmed.parse::<DepAtom>() {
-        if atom.blocker.is_blocker() {
-            return Err(PlanError::Source(format!(
-                "invalid target atom '{trimmed}': blockers are not supported"
-            )));
-        }
-        let atom = updates.rewrite_root_atom(vdb, &atom);
-        let exists = repos.by_cpn.contains_key(&atom.cpn)
-            || repos.uncached_by_cpn.contains_key(&atom.cpn)
-            || !universe.vdb_indices_for_cpn(&atom.cpn).is_empty();
-        if !exists {
-            let msg = match format_did_you_mean(all_cpns, trimmed) {
-                Some(dym) => format!("no package matching target '{trimmed}' ({dym})"),
-                None => format!("no package matching target '{trimmed}'"),
-            };
-            return Err(PlanError::Source(msg));
-        }
-        return Ok(atom);
-    }
-
-    if let Some((pkg_name, mut template)) = parse_bare_template(trimmed) {
-        let mut matches: BTreeSet<Cpn> = BTreeSet::new();
-        for cpn in &all_cpns {
-            if cpn.package == pkg_name {
-                matches.insert((*cpn).clone());
-            }
-        }
-
-        if matches.len() > 1 && (template.slot.is_some() || template.repo.is_some()) {
-            let narrowed: BTreeSet<Cpn> = matches
-                .iter()
-                .filter(|cpn| cpn_matches_qualifiers(repos, vdb, updates, cpn, &template))
-                .cloned()
-                .collect();
-            if !narrowed.is_empty() {
-                matches = narrowed;
-            }
-        }
-
-        return match matches.len() {
-            1 => {
-                template.cpn = matches.into_iter().next().unwrap();
-                Ok(updates.rewrite_root_atom(vdb, &template))
-            }
-            0 => {
-                let msg = match format_did_you_mean(all_cpns, trimmed) {
-                    Some(dym) => format!("no package matching target '{trimmed}' ({dym})"),
-                    None => format!("no package matching target '{trimmed}'"),
-                };
-                Err(PlanError::Source(msg))
-            }
-            _ => Err(PlanError::Source(
-                format_ambiguous(trimmed, &matches, &template, universe).format_flat(),
-            )),
-        };
-    }
-
-    let mut hints = Vec::new();
-    if !trimmed.starts_with(['=', '<', '>', '~', '!'])
-        && format!("={trimmed}").parse::<DepAtom>().is_ok()
-    {
-        hints.push(format!(
-            "Versioned atoms require an operator prefix (e.g. '={trimmed}')"
-        ));
-    }
-    if let Some(dym) = format_did_you_mean(all_cpns, trimmed) {
-        hints.push(dym);
-    }
-    let err = TargetError {
-        summary: format!("invalid package atom '{trimmed}'"),
-        explanation: String::new(),
-        hints,
+    let vdb_cpns = match universe.vdb_effective_by_cpn.as_ref() {
+        Some(eff) => eff.keys(),
+        None => vdb.by_cpn.keys(),
     };
-    Err(PlanError::Source(err.format_flat()))
-}
+    let known_cpns = vdb_cpns.clone().chain(repos.by_cpn.keys());
+    let atom = resolve_solver_target(
+        repos,
+        vdb,
+        universe.binpkgs,
+        &universe.updates,
+        known_cpns,
+        trimmed,
+    )
+    .map_err(|err| PlanError::Source(err.format_flat()))?;
 
-fn cpn_matches_qualifiers(
-    repos: &RepoIndex,
-    vdb: &VdbIndex,
-    updates: &ScopedUpdates,
-    cpn: &Cpn,
-    template: &DepAtom,
-) -> bool {
-    if repos
-        .get(cpn)
-        .any(|p| template.matches_slot(&p.slot) && template.matches_repo(Some(p.repo.as_str())))
-    {
-        return true;
+    if atom.blocker.is_blocker() {
+        return Err(PlanError::Source(format!(
+            "invalid target atom '{trimmed}': blockers are not supported"
+        )));
     }
-    let vdb_ok = if updates.is_empty() {
-        vdb.get(cpn).any(|p| {
-            template.matches_slot(&p.slot)
-                && template.matches_repo((!p.repo.is_empty()).then_some(p.repo.as_str()))
-        })
-    } else {
-        vdb.packages.iter().any(|p| {
-            let (eff_cpv, eff_slot) = updates.effective_vdb_cpv_slot(p);
-            (p.cpn == *cpn || eff_cpv.cpn() == *cpn)
-                && (template.matches_slot(&p.slot) || template.matches_slot(&eff_slot))
-                && template.matches_repo((!p.repo.is_empty()).then_some(p.repo.as_str()))
-        })
-    };
-    if vdb_ok {
-        return true;
-    }
-    if template.slot.is_none()
-        && let Some(want_repo) = template.repo.as_deref()
-        && let Some(items) = repos.uncached_by_cpn.get(cpn)
-    {
-        return items.iter().any(|u| u.repo == want_repo);
-    }
-    false
-}
-
-fn format_ambiguous(
-    raw: &str,
-    matches: &BTreeSet<Cpn>,
-    template: &DepAtom,
-    universe: &PortageUniverse<'_>,
-) -> TargetError {
-    let mut lines = Vec::with_capacity(matches.len());
-    for cpn in matches {
-        let installed = !universe.vdb_indices_for_cpn(cpn).is_empty();
-        let desc = best_description(universe.repos, universe.vdb, &universe.updates, cpn);
-        let line = match (installed, desc.as_deref().filter(|d| !d.is_empty())) {
-            (true, Some(d)) => format!("{cpn} [installed] - {d}"),
-            (true, None) => format!("{cpn} [installed]"),
-            (false, Some(d)) => format!("{cpn} - {d}"),
-            (false, None) => cpn.to_string(),
+    let atom = universe.updates.rewrite_root_atom(vdb, &atom);
+    let exists = repos.by_cpn.contains_key(&atom.cpn)
+        || repos.uncached_by_cpn.contains_key(&atom.cpn)
+        || !universe.vdb_indices_for_cpn(&atom.cpn).is_empty();
+    if !exists {
+        let all_cpns = vdb_cpns
+            .chain(repos.by_cpn.keys())
+            .chain(repos.uncached_by_cpn.keys());
+        let msg = match format_did_you_mean(all_cpns, trimmed) {
+            Some(dym) => format!("no package matching target '{trimmed}' ({dym})"),
+            None => format!("no package matching target '{trimmed}'"),
         };
-        lines.push(line);
+        return Err(PlanError::Source(msg));
     }
-    let first = matches.iter().next().unwrap();
-    let mut example = template.clone();
-    example.cpn = first.clone();
-    TargetError {
-        summary: format!(
-            "ambiguous target '{raw}' matches {} packages",
-            matches.len()
-        ),
-        explanation: lines.join("\n"),
-        hints: vec![format!(
-            "Specify category/package explicitly (e.g. '{example}')"
-        )],
-    }
-}
-
-fn best_description(
-    repos: &RepoIndex,
-    vdb: &VdbIndex,
-    updates: &ScopedUpdates,
-    cpn: &Cpn,
-) -> Option<String> {
-    let repo_desc = repos
-        .get(cpn)
-        .filter(|p| !p.description.trim().is_empty())
-        .max_by(|a, b| a.cpv.version.cmp(&b.cpv.version))
-        .map(|p| one_line_desc(&p.description));
-    repo_desc.or_else(|| {
-        if updates.is_empty() {
-            vdb.get(cpn)
-                .filter(|p| !p.description.trim().is_empty())
-                .max_by(|a, b| a.cpv.version.cmp(&b.cpv.version))
-                .map(|p| one_line_desc(&p.description))
-        } else {
-            vdb.packages
-                .iter()
-                .filter(|p| {
-                    (p.cpn == *cpn || updates.effective_vdb_cpv_slot(p).0.cpn() == *cpn)
-                        && !p.description.trim().is_empty()
-                })
-                .max_by(|a, b| a.cpv.version.cmp(&b.cpv.version))
-                .map(|p| one_line_desc(&p.description))
-        }
-    })
+    Ok(atom)
 }

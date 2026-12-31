@@ -301,11 +301,11 @@ fn resolve(args: ResolveArgs) -> Result<u8, String> {
             load_ms,
             dump_path,
             args.raw_paths,
-            args.verbosity,
-            args.color,
         );
         spin.stop();
-        res?
+        let p = res?;
+        cmd_replay::emit_snapshot_written_note(dump_path, args.verbosity, args.color);
+        p
     } else {
         let p = solver.resolve_with_hydration(&mut data, &args.request, load_ms);
         spin.stop();

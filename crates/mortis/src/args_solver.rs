@@ -483,6 +483,9 @@ pub(crate) fn parse_solver_tokens(
     if skipfirst && !resume {
         return Err("--skipfirst requires --resume".into());
     }
+    if raw_paths && dump_snapshot.is_none() {
+        return Err("--raw-paths requires --dump-snapshot".into());
+    }
     if sync && resume {
         return Err("--sync cannot be combined with --resume".into());
     }

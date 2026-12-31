@@ -9,8 +9,8 @@ use std::fmt;
 use std::time::Instant;
 
 use mortis_plan::PlanError;
-use mortis_pms::Cpn;
-use mortis_store::cache::{EbuildHydrator, PortageHydrator};
+use mortis_pms::{Cpn, DepAtom};
+use mortis_store::cache::{EbuildHydrator, PortageHydrator, load_configured_categories};
 use mortis_store::config::{PortageConfig, PortageSetExpander, SetPluginExpander};
 use mortis_store::snapshot::collect_elf_linkage;
 use mortis_store::vdb::VdbIndex;
@@ -19,6 +19,7 @@ use serde::Serialize;
 use crate::depclean::{DepcleanCtx, RevEdge, RevSource};
 use crate::model::{DepClass, GroundedAtom};
 use crate::sets::SetExpansionCache;
+use crate::snapshot_prep::{collect_phase0_sets, needs_depclean_elf_linkage};
 use crate::target::{VdbTargetResult, format_did_you_mean, one_line_desc, resolve_vdb_target};
 use crate::universe::{PortageUniverse, load_vdb_repo_index};
 use crate::updates::ScopedUpdates;
@@ -152,29 +153,8 @@ pub(crate) fn why_with_expander(
     }
 
     let updates = ScopedUpdates::from_config(config);
-    let vdb_repos = load_vdb_repo_index(config, vdb, &updates, hydrator);
-    let elf_linkage = collect_elf_linkage(config, vdb);
-    let universe =
-        PortageUniverse::from_config_repos_vdb(config, &vdb_repos, vdb, Some(&elf_linkage), true);
-    why_on_universe(
-        &universe,
-        trimmed,
-        &mut SetExpansionCache::new(expander),
-        t0,
-    )
-}
-
-pub(crate) fn why_on_universe(
-    universe: &PortageUniverse<'_>,
-    trimmed: &str,
-    set_cache: &mut SetExpansionCache<'_>,
-    t0: Instant,
-) -> Result<WhyReport, PlanError> {
-    let config = universe.config;
-    let vdb = universe.vdb;
-    let updates = &universe.updates;
-
-    let atom = match resolve_vdb_target(vdb, updates, trimmed, "target") {
+    // Validate and verify target is installed BEFORE repo hydration or ELF scanning.
+    let atom = match resolve_vdb_target(vdb, &updates, trimmed, "target") {
         VdbTargetResult::Atom(atom) => updates.rewrite_root_atom(vdb, &atom),
         VdbTargetResult::NotInstalled { suggestion } => {
             let msg = match suggestion {
@@ -187,25 +167,68 @@ pub(crate) fn why_on_universe(
             return Err(PlanError::Source(err.format_flat()));
         }
     };
+    let aliases = updates.reverse_move_aliases(&atom.cpn);
+    let has_pkg_match = aliases.iter().flat_map(|cpn| vdb.get(cpn)).any(|pkg| {
+        let (eff_cpv, eff_slot) = updates.effective_vdb_cpv_slot(pkg);
+        atom.matches_pkg(
+            &eff_cpv,
+            Some(&eff_slot),
+            (!pkg.repo.is_empty()).then_some(pkg.repo.as_str()),
+        )
+    });
+    if !has_pkg_match {
+        return Err(not_installed_error(vdb, &updates, trimmed));
+    }
+
+    let vdb_repos = load_vdb_repo_index(config, vdb, &updates, hydrator);
+    let set_prep = collect_phase0_sets(config, vdb, &[], expander);
+    let elf_linkage = needs_depclean_elf_linkage(config, vdb, set_prep.needs_preserved_rebuild)
+        .then(|| collect_elf_linkage(config, vdb));
+    let configured_categories = load_configured_categories(config).ok().flatten();
+    let universe =
+        PortageUniverse::from_config_repos_vdb(config, &vdb_repos, vdb, elf_linkage.as_ref(), true);
+    let mut set_cache = SetExpansionCache::from_snapshot_with_errors(
+        &set_prep.expanded_sets,
+        elf_linkage.as_ref(),
+        configured_categories.as_ref(),
+        set_prep.set_errors,
+    );
+    why_on_universe(&universe, trimmed, atom, &mut set_cache, t0)
+}
+
+fn not_installed_error(vdb: &VdbIndex, updates: &ScopedUpdates, trimmed: &str) -> PlanError {
+    let eff_cpns: BTreeSet<Cpn> = if updates.is_empty() {
+        vdb.by_cpn.keys().cloned().collect()
+    } else {
+        vdb.packages
+            .iter()
+            .map(|p| updates.effective_vdb_cpv_slot(p).0.cpn())
+            .collect()
+    };
+    let msg = match format_did_you_mean(eff_cpns.iter(), trimmed) {
+        Some(dym) => format!("no installed package matching '{trimmed}' ({dym})"),
+        None => format!("no installed package matching '{trimmed}'"),
+    };
+    PlanError::Source(msg)
+}
+
+fn why_on_universe(
+    universe: &PortageUniverse<'_>,
+    trimmed: &str,
+    atom: DepAtom,
+    set_cache: &mut SetExpansionCache<'_>,
+    t0: Instant,
+) -> Result<WhyReport, PlanError> {
+    let config: &PortageConfig = &universe.config;
+    let vdb = universe.vdb;
+    let updates = &universe.updates;
 
     let mut ctx = DepcleanCtx::new(universe, true);
     let empty_use = BTreeSet::new();
     let grounded = GroundedAtom::from_dep_atom(&atom, &empty_use);
     let mut hits = ctx.matching_vdb_indices(&grounded);
     if hits.is_empty() {
-        let eff_cpns: BTreeSet<Cpn> = if updates.is_empty() {
-            vdb.by_cpn.keys().cloned().collect()
-        } else {
-            vdb.packages
-                .iter()
-                .flat_map(|p| [p.cpn.clone(), updates.effective_vdb_cpv_slot(p).0.cpn()])
-                .collect()
-        };
-        let msg = match format_did_you_mean(eff_cpns.iter(), trimmed) {
-            Some(dym) => format!("no installed package matching '{trimmed}' ({dym})"),
-            None => format!("no installed package matching '{trimmed}'"),
-        };
-        return Err(PlanError::Source(msg));
+        return Err(not_installed_error(vdb, updates, trimmed));
     }
     hits.sort_by(|&a, &b| vdb.packages[a].cpv.cmp(&vdb.packages[b].cpv));
 

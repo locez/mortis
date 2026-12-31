@@ -23,8 +23,8 @@ use super::rank::{
 };
 use super::routing::{DepRouteCtx, DepRouting, SolvableKind, route_dep_class};
 use super::visibility::{
-    EbuildVisibilityInput, VdbVisibilityInput, VisibilityCtx, VisibilityMode, VisibilityTarget,
-    eval_visibility,
+    BinpkgVisibilityInput, EbuildVisibilityInput, VdbVisibilityInput, VisibilityCtx,
+    VisibilityMode, VisibilityOutcome, VisibilityTarget, eval_visibility,
 };
 use crate::SolverData;
 use crate::model::{DepClass, ExclusionTag};
@@ -157,7 +157,6 @@ fn vis04_vis06_vdb_no_masks_checks_keywords_and_chost_identically() {
     let eval = UseEvaluator::new(&cfg);
     let accept_chosts = vec!["x86_64-pc-linux-gnu".to_owned()];
     let ctx = VisibilityCtx {
-        config: &cfg,
         evaluator: &eval,
         filters: None,
         accept_chosts: &accept_chosts,
@@ -235,7 +234,6 @@ fn vis10_defers_unsatisfied_required_use_but_vis07_excludes_undeclared_flag() {
     let cfg = test_config();
     let eval = UseEvaluator::new(&cfg);
     let ctx = VisibilityCtx {
-        config: &cfg,
         evaluator: &eval,
         filters: None,
         accept_chosts: &[],
@@ -469,6 +467,34 @@ fn preferred_visible_subslot_matches_disposition_on_same_ver_ge_and_rebuilt_want
         Some("2"),
         "same_ver_rebuild trigger with top.ver > vdb.ver must predict new subslot '2'"
     );
+    // Verify `vdb_has_pending_subslot_upgrade` (`subslot.rs:499` `dep_will_upgrade`)
+    // genuinely invokes `preferred_visible_subslot` under `-N` (`newuse`, `update: false`).
+    let mut data_sub = data;
+    data_sub
+        .vdb
+        .packages
+        .push(make_vdb_pkg("app-misc/consumer-1.0", "0", 100, "", &[]));
+    data_sub.vdb.packages[1].rdepend = "dev-libs/liba:0/1=".into();
+    data_sub.vdb = VdbIndex::from_packages(data_sub.vdb.packages);
+    let uni_sub = crate::universe::PortageUniverse::from_parts(
+        &data_sub.config,
+        &data_sub.repos,
+        &data_sub.vdb,
+        None,
+        &data_sub.binpkgs,
+        None,
+        None,
+        crate::universe::UniverseOptions::default(),
+    );
+    let (filters_sub, _) = ResolveFilters::from_request(&req).unwrap();
+    let mut provider_sub = PortageProvider::new(&uni_sub, &req, filters_sub, &mut set_cache);
+    provider_sub
+        .build_root_requirements(&mut set_cache)
+        .unwrap();
+    assert!(
+        provider_sub.vdb_has_pending_subslot_upgrade(1),
+        "dep_will_upgrade under -N (without -u) must predict consumer-1.0 subslot rebuild"
+    );
 
     // Drift fix 2: non-root without `--deep` + `--rebuilt-binaries=y` must NOT
     // predict rebuilt binpkg's new subslot because `want_check == false`.
@@ -505,29 +531,142 @@ fn preferred_visible_subslot_matches_disposition_on_same_ver_ge_and_rebuilt_want
         Some("1"),
         "rebuilt_binpkg must respect want_check == false and keep VDB subslot '1'"
     );
-    // Verify `build_pkg_slot_candidates` also evaluates VDB disposition to `Keep`
-    // for the non-root non-deep slot (no drift between subslot probe & candidates).
-    let disp_b = eval_vdb_disposition(&VdbDispositionCtx {
-        force: VdbForceCtx {
-            vdb_cli_excluded: false,
-            is_emptytree_guard: false,
-            empty_tree: false,
-            is_preserved: false,
-            is_reinstall_target: false,
-            is_selective: true,
-            has_replacement: true,
-        },
-        want_check: false,
-        within_deep_limit: true,
-        can_rebuild: true,
-        masked_downgrade: false,
-        exact_origin: None,
-        same_ver_rebuild: false,
-        upgrade_ver: false,
-        rebuilt_binpkg: true,
-        speculative_subslot: false,
-    });
-    assert_eq!(disp_b, VdbDisposition::Keep);
+    // Verify `build_pkg_slot_candidates` itself evaluates VDB disposition to
+    // `Keep` and favors the installed VDB solvable for the non-root non-deep
+    // slot (no drift between subslot probe & real candidate construction).
+    let name_b = provider_b
+        .state
+        .borrow_mut()
+        .arena
+        .intern_pkg_slot(cpn_b, "0".into());
+    let cands_b =
+        provider_b.build_pkg_slot_candidates(name_b, &"dev-libs/libb".parse().unwrap(), "0");
+    let vdb_sid_b = cands_b
+        .candidates
+        .iter()
+        .copied()
+        .find(|&sid| provider_b.solvable_meta(sid).is_some_and(|m| m.is_vdb))
+        .expect("installed VDB candidate present");
+    assert_eq!(cands_b.favored, Some(vdb_sid_b));
+    assert_eq!(
+        provider_b.solvable_meta(vdb_sid_b).unwrap().vdb_disposition,
+        VdbDisposition::Keep
+    );
+}
+
+#[test]
+fn vis08_binpkg_visibility_changed_slot_in_proactive_and_lazy_deps_differ() {
+    use std::cell::Cell;
+
+    let mut cfg = test_config();
+    cfg.user_package_mask.push("=app-misc/masked-1.0".into());
+    let eval = UseEvaluator::new(&cfg);
+    let accept_chosts = vec!["x86_64-pc-linux-gnu".to_owned()];
+    let ctx = VisibilityCtx {
+        evaluator: &eval,
+        filters: None,
+        accept_chosts: &accept_chosts,
+        usepkgonly: false,
+        changed_slot: true,
+        check_binpkg_use: true,
+        check_binpkg_changed_deps: true,
+    };
+
+    // 1. VisibilityMode::BinpkgProactive enforces --changed-slot drift (not only Sat).
+    let bin = make_binpkg("app-misc/foo-1.0", "0/1", 1, 100);
+    let live_slot: mortis_pms::Slot = "0/2".parse().unwrap();
+    let deps_called = Cell::new(false);
+    let deps_cb = || {
+        deps_called.set(true);
+        false
+    };
+    let iuse_eff = BTreeSet::from(["amd64".to_owned()]);
+    let out_slot = eval_visibility(
+        &ctx,
+        VisibilityTarget::Binpkg(BinpkgVisibilityInput {
+            pkg: &bin,
+            eff_cpv: &bin.cpv,
+            eff_slot: &bin.slot,
+            pkg_meta: PkgMeta::from(&bin),
+            iuse_effective: &iuse_eff,
+            enabled: &bin.use_enabled,
+            is_live: false,
+            user_patches_exclusion: None,
+            live_ebuild_slot: Some(&live_slot),
+            use_diff: Vec::new(),
+            deps_differ: &deps_cb,
+        }),
+        VisibilityMode::BinpkgProactive,
+    );
+    assert!(
+        matches!(
+            out_slot,
+            VisibilityOutcome::Excluded(ExclusionTag::BinpkgExcluded { .. })
+        ),
+        "BinpkgProactive must exclude slot-drifted binpkg under --changed-slot: {out_slot:?}"
+    );
+    assert!(
+        !deps_called.get(),
+        "lazy deps_differ must NOT run when --changed-slot already excluded the binpkg"
+    );
+
+    // 2. Masked binpkg exits early without invoking lazy `deps_differ`.
+    let masked_bin = make_binpkg("app-misc/masked-1.0", "0", 2, 100);
+    let out_masked = eval_visibility(
+        &ctx,
+        VisibilityTarget::Binpkg(BinpkgVisibilityInput {
+            pkg: &masked_bin,
+            eff_cpv: &masked_bin.cpv,
+            eff_slot: &masked_bin.slot,
+            pkg_meta: PkgMeta::from(&masked_bin),
+            iuse_effective: &iuse_eff,
+            enabled: &masked_bin.use_enabled,
+            is_live: false,
+            user_patches_exclusion: None,
+            live_ebuild_slot: None,
+            use_diff: Vec::new(),
+            deps_differ: &deps_cb,
+        }),
+        VisibilityMode::Sat,
+    );
+    assert!(matches!(
+        out_masked,
+        VisibilityOutcome::Excluded(ExclusionTag::Masked { .. })
+    ));
+    assert!(
+        !deps_called.get(),
+        "lazy deps_differ must NOT run when package.mask already excluded the binpkg"
+    );
+
+    // 3. Passing all cheap checks DOES invoke lazy `deps_differ` and excludes on true.
+    let ok_bin = make_binpkg("app-misc/ok-1.0", "0/1", 3, 100);
+    let same_slot: mortis_pms::Slot = "0/1".parse().unwrap();
+    let deps_true = || {
+        deps_called.set(true);
+        true
+    };
+    let out_deps = eval_visibility(
+        &ctx,
+        VisibilityTarget::Binpkg(BinpkgVisibilityInput {
+            pkg: &ok_bin,
+            eff_cpv: &ok_bin.cpv,
+            eff_slot: &ok_bin.slot,
+            pkg_meta: PkgMeta::from(&ok_bin),
+            iuse_effective: &iuse_eff,
+            enabled: &ok_bin.use_enabled,
+            is_live: false,
+            user_patches_exclusion: None,
+            live_ebuild_slot: Some(&same_slot),
+            use_diff: Vec::new(),
+            deps_differ: &deps_true,
+        }),
+        VisibilityMode::Sat,
+    );
+    assert!(deps_called.get());
+    assert!(matches!(
+        out_deps,
+        VisibilityOutcome::Excluded(ExclusionTag::BinpkgChangedDeps)
+    ));
 }
 
 // ---------------------------------------------------------------------------
@@ -545,6 +684,7 @@ fn dep01_dep02_cross_root_binpkg_drops_bdepend_even_with_bdeps_and_checks_idepen
         deep_active: false,
         in_complete_graph: false,
         full_complete_graph: false,
+        removal_action: false,
     };
     // DEP-01: cross-root Binpkg ALWAYS drops BDEPEND even under --with-bdeps=y.
     assert_eq!(route_dep_class(base), DepRouting::Drop);
@@ -592,10 +732,111 @@ fn dep01_dep02_cross_root_binpkg_drops_bdepend_even_with_bdeps_and_checks_idepen
                 deep_active: false,
                 in_complete_graph: false,
                 full_complete_graph: false,
+                removal_action: false,
             }),
             expected
         );
     }
+}
+
+#[test]
+fn dep02_dep06_vdb_routing_table_and_cross_root_eapi6_removal_action() {
+    let vdb_base = DepRouteCtx {
+        kind: SolvableKind::Vdb,
+        class: DepClass::Depend,
+        eapi_num: 6,
+        cross_root: true,
+        include_vdb_bdeps: true,
+        deep_active: true,
+        in_complete_graph: false,
+        full_complete_graph: false,
+        removal_action: false,
+    };
+    // Cross-root EAPI 6 VDB DEPEND: SAT drops it (`removal_action: false`),
+    // while depclean / depclean_order (`removal_action: true`) keeps it protected.
+    assert_eq!(route_dep_class(vdb_base), DepRouting::Drop);
+    assert_eq!(
+        route_dep_class(DepRouteCtx {
+            removal_action: true,
+            ..vdb_base
+        }),
+        DepRouting::OptionalSatisfiable
+    );
+    // Cross-root EAPI 6 VDB DEPEND with `--with-bdeps=n` stays Drop even on removal.
+    assert_eq!(
+        route_dep_class(DepRouteCtx {
+            include_vdb_bdeps: false,
+            removal_action: true,
+            ..vdb_base
+        }),
+        DepRouting::Drop
+    );
+    // Cross-root VDB IDEPEND and BDEPEND remain Drop even on removal_action.
+    for class in [DepClass::Idepend, DepClass::Bdepend] {
+        assert_eq!(
+            route_dep_class(DepRouteCtx {
+                class,
+                eapi_num: 8,
+                removal_action: true,
+                ..vdb_base
+            }),
+            DepRouting::Drop
+        );
+    }
+    // Cross-root EAPI 7+ VDB DEPEND stays OptionalSatisfiable in both SAT and removal.
+    for removal_action in [false, true] {
+        assert_eq!(
+            route_dep_class(DepRouteCtx {
+                eapi_num: 7,
+                removal_action,
+                ..vdb_base
+            }),
+            DepRouting::OptionalSatisfiable
+        );
+    }
+    // Single-root VDB non-deep runtime & build routing (DEP-06).
+    let sr = DepRouteCtx {
+        kind: SolvableKind::Vdb,
+        class: DepClass::Rdepend,
+        eapi_num: 8,
+        cross_root: false,
+        include_vdb_bdeps: true,
+        deep_active: false,
+        in_complete_graph: false,
+        full_complete_graph: false,
+        removal_action: false,
+    };
+    assert_eq!(route_dep_class(sr), DepRouting::VdbSubslotAndBlockers);
+    assert_eq!(
+        route_dep_class(DepRouteCtx {
+            in_complete_graph: true,
+            ..sr
+        }),
+        DepRouting::VdbSatisfiedOnly
+    );
+    assert_eq!(
+        route_dep_class(DepRouteCtx {
+            in_complete_graph: true,
+            full_complete_graph: true,
+            ..sr
+        }),
+        DepRouting::FullRequire
+    );
+    assert_eq!(
+        route_dep_class(DepRouteCtx {
+            class: DepClass::Depend,
+            ..sr
+        }),
+        DepRouting::VdbSubslotOnly
+    );
+    assert_eq!(
+        route_dep_class(DepRouteCtx {
+            class: DepClass::Idepend,
+            deep_active: true,
+            ..sr
+        }),
+        DepRouting::FullRequire
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -686,6 +927,17 @@ fn rank01_candidate_rank_key_and_bucket_ordering() {
     );
     assert_eq!(
         classify_candidate_bucket(false, false, false, true, None, None),
+        CandidateBucket::Preferred
+    );
+    // ForceExclude marks VDB itself as Excluded while replacements stay Preferred.
+    let force_disp =
+        VdbDisposition::ForceExclude(ExclusionTag::ForceRebuild { why: "--emptytree" });
+    assert_eq!(
+        classify_candidate_bucket(false, true, false, true, Some(&force_disp), None),
+        CandidateBucket::Excluded
+    );
+    assert_eq!(
+        classify_candidate_bucket(false, false, false, true, Some(&force_disp), None),
         CandidateBucket::Preferred
     );
 }

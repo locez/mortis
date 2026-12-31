@@ -11,6 +11,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path};
 
 use crate::StoreError;
+use crate::sys::safe_fs::open_regular_nofollow;
 
 const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS32: u8 = 1;
@@ -200,7 +201,7 @@ fn parse_needed_elf_2_line(line: &str, line_no: usize) -> Result<NeededEntry, St
 /// Parses one ELF32/ELF64 binary at `path`, returning `Ok(None)` for non-ELF
 /// or non-dynamic (`ET_REL` / static) files.
 pub fn scan_elf_file(path: &Path, image_rel_path: &str) -> Result<Option<NeededEntry>, StoreError> {
-    let mut file = File::open(path).map_err(|source| StoreError::Io {
+    let mut file = open_regular_nofollow(path).map_err(|source| StoreError::Io {
         path: path.to_path_buf(),
         source,
     })?;

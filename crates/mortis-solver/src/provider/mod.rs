@@ -38,7 +38,7 @@ pub(crate) use self::subslot::VdbSubslotBinding;
 use self::subslot::{collect_installed_libc_cpns, collect_subslot_bindings};
 use self::vdb_blockers::collect_vdb_reverse_blockers;
 use crate::diagnostics::WorldMatcher;
-use crate::intern::{BranchItem, InternArena, SolvableEntry, VersionSetKey};
+use crate::intern::{BranchItem, InternArena, NameKey, SolvableEntry, VersionSetKey};
 use crate::model::{DepClass, ExclusionTag, GroundedAtom, GroundedExpr};
 use crate::policy::disposition::VdbDisposition;
 use crate::sets::{
@@ -293,7 +293,7 @@ impl<'a> PortageProvider<'a> {
             collect_subslot_bindings(universe, include_vdb_bdeps, cross_root, track_new_slots)
         };
         let world = WorldMatcher::from_config(
-            universe.config,
+            &universe.config,
             &universe.updates,
             universe.vdb,
             request.oneshot,
@@ -301,7 +301,7 @@ impl<'a> PortageProvider<'a> {
         );
         let vdb_reverse_blockers =
             collect_vdb_reverse_blockers(universe, request.dynamic_deps, cross_root);
-        let libc_cpns = collect_installed_libc_cpns(universe.vdb, &universe.updates);
+        let libc_cpns = collect_installed_libc_cpns(universe);
         let mut arena = InternArena::default();
         arena.host_arch = universe.host_arch.clone();
 
@@ -371,7 +371,7 @@ impl<'a> PortageProvider<'a> {
     /// Returns `true` when build-time `DEPEND` for an `eapi` package targets
     /// host `BROOT` (`ESYSROOT == BROOT` or EAPI 0–6 under cross-root).
     pub(crate) fn depend_targets_broot(&self, eapi: &str) -> bool {
-        self.universe.is_cross_root() && broot::depend_targets_broot(self.universe.config, eapi)
+        self.universe.is_cross_root() && broot::depend_targets_broot(&self.universe.config, eapi)
     }
 
     /// Accesses the active host `BROOT` resolver when cross-root mode is enabled.
@@ -477,7 +477,7 @@ impl<'a> PortageProvider<'a> {
                 let mut visited = HashSet::new();
                 let mut expanded = ExpandedSet::default();
                 expand_set_with_updates(
-                    self.universe.config,
+                    &self.universe.config,
                     &self.universe.updates,
                     self.universe.vdb,
                     set_name,
@@ -663,9 +663,39 @@ impl<'a> PortageProvider<'a> {
         self.state.borrow().meta.get(&id).cloned()
     }
 
+    /// Returns all cached candidate `SolvableId`s for slot `name`.
+    pub(crate) fn slot_candidate_sids(&self, name: NameId) -> Vec<SolvableId> {
+        self.state
+            .borrow()
+            .slot_candidates
+            .get(&name)
+            .map(|c| c.candidates.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the interned [`NameKey`] for `name`.
+    pub(crate) fn name_key(&self, name: NameId) -> NameKey {
+        self.state.borrow().arena.names[name.to_index()].clone()
+    }
+
+    /// Returns branch `SolvableId`s in leftmost order for `AnyOfGroup(gid)`.
+    pub(crate) fn any_of_group_branches(&self, gid: u32) -> Vec<SolvableId> {
+        self.state.borrow().arena.any_of_groups[gid as usize]
+            .branches
+            .clone()
+    }
+
+    /// Returns recorded typed direct dependencies for `sid`, if `get_dependencies` ran.
+    pub(crate) fn solvable_typed_deps(
+        &self,
+        sid: SolvableId,
+    ) -> Option<Vec<(DepClass, BranchItem)>> {
+        self.state.borrow().solvable_typed_deps.get(&sid).cloned()
+    }
+
     /// Returns the host `ARCH` derived from `ARCH` or `ACCEPT_KEYWORDS`.
     pub(crate) fn host_arch(&self) -> Option<&str> {
-        host_arch_from_config(self.universe.config)
+        self.universe.host_arch.as_deref()
     }
 
     /// Returns all known `Cpn`s across VDB, repos, binpkgs, and uncached overlays.
@@ -865,7 +895,7 @@ mod tests {
             ..Default::default()
         };
         let empty_sets = BTreeMap::new();
-        let mut sc = SetExpansionCache::from_snapshot(&empty_sets, None);
+        let mut sc = SetExpansionCache::from_snapshot(&empty_sets, None, None);
         let p_on = PortageProvider::new(&universe, &req_on, filters, &mut sc);
         assert!(
             p_on.check_binpkg_user_patches(0, &cpv, "0", true).is_some(),

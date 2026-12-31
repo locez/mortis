@@ -29,6 +29,7 @@ pub fn enrich_plan_download_sizes(
     }
 
     let evaluator = UseEvaluator::new(config);
+    let ro_distdirs = config.effective_ro_distdirs();
     let mut manifest_sizes: HashMap<(String, Cpn), BTreeMap<String, u64>> = HashMap::new();
 
     for action in &mut plan.actions {
@@ -71,10 +72,8 @@ pub fn enrich_plan_download_sizes(
                 .join(&pkg.cpn.category)
                 .join(&pkg.cpn.package)
                 .join("Manifest");
-            let Ok(text) = std::fs::read_to_string(&path) else {
-                return BTreeMap::new();
-            };
-            mortis_store::manifest::parse_manifest(&text)
+            mortis_store::manifest::load_manifest(&path)
+                .unwrap_or_default()
                 .into_iter()
                 .map(|d| (d.filename, d.size))
                 .collect()
@@ -82,7 +81,10 @@ pub fn enrich_plan_download_sizes(
 
         action.download_size = filenames
             .into_iter()
-            .filter(|name| !config.distdir.join(name).is_file())
+            .filter(|name| {
+                !config.distdir.join(name).is_file()
+                    && !ro_distdirs.iter().any(|dir| dir.join(name).is_file())
+            })
             .filter_map(|name| sizes.get(&name).copied())
             .sum();
     }

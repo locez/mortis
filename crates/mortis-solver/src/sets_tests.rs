@@ -686,7 +686,7 @@ fn config_file_set_single_and_multiset_expand_natively_matching_keylist_loader()
             .unwrap()
             .is_empty()
     );
-    let known = known_set_names_with_disk(&cfg, true);
+    let known = known_set_names_with_disk(&cfg, None, true);
     for expected in [
         "sets/package_use",
         "sets/package_mask",
@@ -746,7 +746,7 @@ fn category_set_vartree_native_and_porttree_plugin_fallback_with_known_names() {
         ),
     );
 
-    let known = known_set_names_with_disk(&cfg, true);
+    let known = known_set_names_with_disk(&cfg, None, true);
     assert!(known.contains("installed/app-misc"));
     assert!(known.contains("installed/dev-libs"));
     assert!(known.contains("sys-apps/*"));

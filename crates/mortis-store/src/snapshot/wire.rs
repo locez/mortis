@@ -17,11 +17,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::StoreError;
 
-use super::ResolveSnapshot;
+use super::{ResolveSnapshot, SNAPSHOT_SCHEMA_VERSION};
 
 pub use wire_config::{
-    BinrepoConfigDto, ConfiguredSetDto, PackageSetsDto, PortageConfigDto, PreservedLibDto,
-    RepoConfigDto, StaticSetMetaDto, UpdateEntryDto,
+    BinrepoConfigDto, ConfiguredSetDto, EnvFileChainDto, PackageSetsDto, PortageConfigDto,
+    PreservedLibDto, RepoConfigDto, StaticSetMetaDto, UpdateEntryDto,
 };
 pub use wire_indexes::{
     BinpkgEntryDto, BinpkgIndexDto, BinpkgUserPatchDto, ElfLinkageSnapshotDto, NeededEntryDto,
@@ -59,6 +59,10 @@ pub struct SnapshotWireDto {
     /// Optional pre-scanned ELF linkage snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elf_linkage: Option<ElfLinkageSnapshotDto>,
+    /// Optional stacked category allowlist (`profiles/categories` +
+    /// `/etc/portage/categories`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configured_categories: Option<Vec<String>>,
 }
 
 impl SnapshotWireDto {
@@ -85,27 +89,58 @@ impl SnapshotWireDto {
                 .elf_linkage
                 .as_ref()
                 .map(ElfLinkageSnapshotDto::from_elf),
+            configured_categories: snap
+                .configured_categories
+                .as_ref()
+                .map(|cats| cats.iter().cloned().collect()),
         }
     }
 
-    /// Reconstructs a validated [`ResolveSnapshot`], deterministically
-    /// rebuilding all derived `by_cpn` indexes.
+    /// Reconstructs a validated [`ResolveSnapshot`], enforcing
+    /// [`SNAPSHOT_SCHEMA_VERSION`], `elf_linkage.packages.len() == vdb.packages.len()`,
+    /// and deterministically rebuilding all derived `by_cpn` indexes.
     pub fn into_snapshot(self) -> Result<ResolveSnapshot, StoreError> {
+        if self.schema_version != SNAPSHOT_SCHEMA_VERSION {
+            return Err(parse_err(
+                "snapshot.schema_version",
+                format!(
+                    "unsupported snapshot schema_version {} (expected {SNAPSHOT_SCHEMA_VERSION})",
+                    self.schema_version
+                ),
+            ));
+        }
         let mut user_patch_digests = BTreeMap::new();
         for entry in self.user_patch_digests {
             let cpv = parse_cpv(&entry.cpv, "user_patch_digests.cpv")?;
             user_patch_digests.insert((cpv, entry.slot), entry.digest);
         }
+        let vdb = self.vdb.into_index()?;
+        let elf_linkage = self.elf_linkage.map(ElfLinkageSnapshotDto::into_elf);
+        if let Some(elf) = &elf_linkage
+            && elf.packages.len() != vdb.packages.len()
+        {
+            return Err(parse_err(
+                "snapshot.elf_linkage.packages",
+                format!(
+                    "elf_linkage.packages length {} does not match vdb.packages length {}",
+                    elf.packages.len(),
+                    vdb.packages.len()
+                ),
+            ));
+        }
         Ok(ResolveSnapshot {
             schema_version: self.schema_version,
             config: self.config.into_config()?,
             repos: self.repos.into_index()?,
-            vdb: self.vdb.into_index()?,
+            vdb,
             broot_vdb: self.broot_vdb.map(VdbIndexDto::into_index).transpose()?,
             binpkgs: self.binpkgs.into_index()?,
             user_patch_digests,
             expanded_sets: self.expanded_sets,
-            elf_linkage: self.elf_linkage.map(ElfLinkageSnapshotDto::into_elf),
+            elf_linkage,
+            configured_categories: self
+                .configured_categories
+                .map(|cats| cats.into_iter().collect()),
         })
     }
 }

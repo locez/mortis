@@ -880,7 +880,7 @@ fn sync_reloads_post_sync_repo_metadata_so_warmed_snapshot_hits_load_repos_cache
     // Regression for MEDIUM #7 (CLI sync half): initial git clone delivers
     // `profiles/repo_name` (aliasing the repos.conf section name) and
     // `metadata/layout.conf`. `mortis sync` must reload post-sync repo
-    // configuration BEFORE calling `warm_repo_cache` so the resulting snapshot
+    // configuration BEFORE calling `warm_repo_caches_for` so the resulting snapshot
     // filename/fingerprint matches `load_repos_cached_summary` / `load_repos*`!
     let fx = SyncFixture::new("sync-warm-key-match");
     let (uri, _, work) = fx.init_bare_git_repo("aliased-origin");

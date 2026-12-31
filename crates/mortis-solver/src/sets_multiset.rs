@@ -61,7 +61,9 @@ pub(super) fn expand_config_file_set_single(
         return Ok(false);
     }
     if !allow_disk {
-        return Ok(true);
+        return Err(set_error(format!(
+            "package set '@{name}' (ConfigFileSet) requires Phase-0 pre-expansion in ResolveSnapshot::expanded_sets"
+        )));
     }
     let resolved = resolve_static_file_path(config, Path::new(raw));
     load_config_file_atoms(&resolved, updates, vdb, out);
@@ -71,12 +73,14 @@ pub(super) fn expand_config_file_set_single(
 /// Expands a single-set `CategorySet` (`portage/_sets/dbapi.py:387-402`).
 /// Returns `Ok(true)` when handled natively (`repository = vartree`), or
 /// `Ok(false)` to delegate lazily to `SetPluginExpander` (`porttree`/`bintree`).
+#[allow(clippy::too_many_arguments)]
 pub(super) fn expand_category_set_single(
     config: &PortageConfig,
     updates: &ScopedUpdates,
     vdb: &VdbIndex,
     name: &str,
     cfg: &ConfiguredSet,
+    configured_categories: Option<&BTreeSet<String>>,
     allow_disk: bool,
     out: &mut ExpandedSet,
 ) -> Result<bool, TargetError> {
@@ -86,8 +90,16 @@ pub(super) fn expand_category_set_single(
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| set_error(format!("no category given for package set '@{name}'")))?;
-    if allow_disk
-        && let Ok(Some(configured)) = load_configured_categories(config)
+    let loaded_cats;
+    let configured = match configured_categories {
+        Some(cats) => Some(cats),
+        None if allow_disk => {
+            loaded_cats = load_configured_categories(config).ok().flatten();
+            loaded_cats.as_ref()
+        }
+        None => None,
+    };
+    if let Some(configured) = configured
         && !configured.contains(category)
     {
         return Err(set_error(format!(
@@ -110,6 +122,7 @@ pub(super) fn try_expand_native_multiset(
     updates: &ScopedUpdates,
     vdb: &VdbIndex,
     name: &str,
+    configured_categories: Option<&BTreeSet<String>>,
     allow_disk: bool,
     out: &mut ExpandedSet,
 ) -> Result<MultisetMatch, TargetError> {
@@ -150,14 +163,12 @@ pub(super) fn try_expand_native_multiset(
                     Some(raw) => resolve_static_file_path(config, Path::new(raw)),
                     None => default_etc_portage_dir(config),
                 };
-                if allow_disk {
-                    load_config_file_atoms(
-                        &dir.join(format!("package.{suffix}")),
-                        updates,
-                        vdb,
-                        out,
-                    );
+                if !allow_disk {
+                    return Err(set_error(format!(
+                        "package set '@{name}' (ConfigFileSet) requires Phase-0 pre-expansion in ResolveSnapshot::expanded_sets"
+                    )));
                 }
+                load_config_file_atoms(&dir.join(format!("package.{suffix}")), updates, vdb, out);
                 return Ok(MultisetMatch::Expanded);
             }
             "dbapi.CategorySet" => {
@@ -170,12 +181,12 @@ pub(super) fn try_expand_native_multiset(
                 let Some(matched_cat) = extract_placeholder_value(pattern, "category", name) else {
                     continue;
                 };
-                let cats_opt = if allow_disk {
-                    configured_cats
+                let cats_opt = match configured_categories {
+                    Some(cats) => Some(cats),
+                    None if allow_disk => configured_cats
                         .get_or_insert_with(|| load_configured_categories(config).ok().flatten())
-                        .as_ref()
-                } else {
-                    None
+                        .as_ref(),
+                    None => None,
                 };
                 if !category_allowed_for_multiset(cfg, matched_cat, cats_opt, vdb, updates) {
                     continue;
@@ -240,6 +251,7 @@ pub(super) fn is_plugin_set_not_found(detail: &str) -> bool {
 /// sections to `out` (used strictly on the fuzzy `"did you mean?"` error path).
 pub(super) fn collect_multiset_known_names(
     config: &PortageConfig,
+    configured_categories: Option<&BTreeSet<String>>,
     allow_disk: bool,
     out: &mut BTreeSet<String>,
 ) {
@@ -275,12 +287,12 @@ pub(super) fn collect_multiset_known_names(
                 if !pattern.contains("$category") && !pattern.contains("${category}") {
                     continue;
                 }
-                let cats_opt = if allow_disk {
-                    configured_cats
+                let cats_opt = match configured_categories {
+                    Some(cats) => Some(cats),
+                    None if allow_disk => configured_cats
                         .get_or_insert_with(|| load_configured_categories(config).ok().flatten())
-                        .as_ref()
-                } else {
-                    None
+                        .as_ref(),
+                    None => None,
                 };
                 if let Some(raw_cats) = cfg.fields.get("categories") {
                     let listed: Vec<&str> = raw_cats.split_whitespace().collect();

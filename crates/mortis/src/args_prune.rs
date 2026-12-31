@@ -403,6 +403,9 @@ pub(crate) fn parse_prune(mut parser: lexopt::Parser) -> Result<Command, lexopt:
     if ask && output != Output::Human {
         return Err("--ask cannot be combined with --json/--ndjson".into());
     }
+    if raw_paths && dump_snapshot.is_none() {
+        return Err("--raw-paths requires --dump-snapshot".into());
+    }
     Ok(Command::Prune(PruneArgs {
         paths,
         request: req,

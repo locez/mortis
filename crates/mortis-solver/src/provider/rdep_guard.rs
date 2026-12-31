@@ -139,6 +139,7 @@ impl PortageProvider<'_> {
                         deep_active: true,
                         in_complete_graph: false,
                         full_complete_graph: false,
+                        removal_action: false,
                     })
                     .is_target_root()
                 })

@@ -78,12 +78,12 @@ pub struct PortageConfigDto {
     /// `/etc/portage/package.env`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_package_env: Vec<(String, Vec<String>)>,
-    /// Allowlist-filtered `/etc/portage/env/*` variables (raw file sources omitted).
+    /// Allowlist-filtered `/etc/portage/env/*` variables.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env_files: BTreeMap<String, BTreeMap<String, String>>,
-    /// Allowlist-filtered `env_expand_map`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub env_expand_map: BTreeMap<String, String>,
+    /// Allowlist-filtered pre-evaluated multi-file `/etc/portage/env/*` chains.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub env_file_chains: Vec<EnvFileChainDto>,
     /// Effective `PROFILE_ONLY_VARIABLES`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub profile_only_vars: Vec<String>,
@@ -129,6 +129,15 @@ pub struct PortageConfigDto {
     /// Non-fatal config warnings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+}
+
+/// Wire record for one pre-evaluated multi-file `/etc/portage/env/*` chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvFileChainDto {
+    /// Ordered `/etc/portage/env/<relpath>` sequence.
+    pub files: Vec<String>,
+    /// Allowlist-filtered variable maps aligned with `files`.
+    pub maps: Vec<BTreeMap<String, String>>,
 }
 
 /// Wire DTO for [`RepoConfig`].
@@ -372,7 +381,14 @@ impl PortageConfigDto {
             user_package_accept_restrict: c.user_package_accept_restrict.clone(),
             user_package_env: c.user_package_env.clone(),
             env_files: c.env_files.clone(),
-            env_expand_map: c.env_expand_map.clone(),
+            env_file_chains: c
+                .env_file_chains
+                .iter()
+                .map(|(files, maps)| EnvFileChainDto {
+                    files: files.clone(),
+                    maps: maps.clone(),
+                })
+                .collect(),
             profile_only_vars: c.profile_only_vars.iter().cloned().collect(),
             package_provided: c.package_provided.clone(),
             license_groups: c.license_groups.clone(),
@@ -461,8 +477,11 @@ impl PortageConfigDto {
             user_package_accept_restrict: self.user_package_accept_restrict,
             user_package_env: self.user_package_env,
             env_files: self.env_files,
-            env_expand_map: self.env_expand_map,
-            env_file_sources: BTreeMap::new(),
+            env_file_chains: self
+                .env_file_chains
+                .into_iter()
+                .map(|c| (c.files, c.maps))
+                .collect(),
             profile_only_vars: self.profile_only_vars.into_iter().collect(),
             package_provided: self.package_provided,
             license_groups: self.license_groups,

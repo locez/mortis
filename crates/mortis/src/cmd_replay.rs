@@ -3,7 +3,7 @@
 //! `mortis prune`.
 //!
 //! `mortis replay` executes strictly in memory over a saved
-//! [`ResolveSnapshot`] bundle: it NEVER reads host `/etc/portage`,
+//! [`mortis_store::snapshot::ResolveSnapshot`] bundle: it NEVER reads host `/etc/portage`,
 //! `/var/db/pkg`, `EMERGE_DEFAULT_OPTS`, or lifecycle hooks, NEVER performs
 //! network I/O, NEVER writes to disk, and NEVER invokes
 //! `enrich_plan_download_sizes`.
@@ -15,16 +15,11 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use lexopt::prelude::*;
-use mortis_plan::{
-    ConflictReason, ConflictReport, DepcleanPlan, DepcleanRequest, ResolvePlan, ResolveRequest,
-    ResolveStats, ResolveStatus, SCHEMA_VERSION,
-};
-use mortis_solver::{
-    Engine as SolverEngine, ResolveOutcome, SolveIntent, SolverData, enrich_plan_download_sizes,
-};
+use mortis_plan::{DepcleanPlan, DepcleanRequest, ResolvePlan, ResolveRequest, SCHEMA_VERSION};
+use mortis_solver::{Engine as SolverEngine, ResolveOutcome, SolveIntent, SolverData};
 use mortis_store::config::PortageConfig;
 use mortis_store::snapshot::{
-    ResolveSnapshot, SnapshotSanitizeOptions, read_snapshot_bundle, write_snapshot_bundle,
+    SnapshotSanitizeOptions, read_snapshot_bundle, write_snapshot_bundle,
 };
 use mortis_store::vdb::VdbIndex;
 
@@ -35,13 +30,10 @@ use crate::flag_spec::HelpTopic;
 use crate::output::{ColorChoice, Style, format_plan_error};
 use crate::{prune_out, resolve_out};
 
-/// Maximum Phase-0 hydration rounds when capturing a `--dump-snapshot` bundle.
-const MAX_SNAPSHOT_HYDRATE_ROUNDS: usize = 4;
-
 /// `mortis replay [OPTIONS] <snapshot>` options.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ReplayArgs {
-    /// Path to a saved `.json.zst` [`ResolveSnapshot`] bundle.
+    /// Path to a saved `.json.zst` [`mortis_store::snapshot::ResolveSnapshot`] bundle.
     pub(crate) path: PathBuf,
     /// Emit structured JSON on stdout.
     pub(crate) json: bool,
@@ -115,15 +107,12 @@ pub(crate) fn replay_cmd(args: ReplayArgs) -> Result<u8, String> {
             if args.verbose_conflicts {
                 req.verbose_conflicts = true;
             }
-            let t0 = Instant::now();
             match mortis_solver::resolve(&snap, &req) {
                 ResolveOutcome::Ready(plan) => {
                     resolve_out::render(&plan, args.json, args.verbosity, args.tree, args.color)?;
                     Ok(0)
                 }
-                ResolveOutcome::Conflict(conflict) => {
-                    let solve_ms = t0.elapsed().as_millis() as u64;
-                    let mut plan = conflict_to_unsat_plan(&snap, *conflict, 0, solve_ms);
+                ResolveOutcome::Conflict(mut plan) => {
                     resolve_out::append_autounmask_hint(&mut plan);
                     resolve_out::render(&plan, args.json, args.verbosity, args.tree, args.color)?;
                     Ok(1)
@@ -144,12 +133,12 @@ pub(crate) fn replay_cmd(args: ReplayArgs) -> Result<u8, String> {
     }
 }
 
-/// Assembles a Phase-0 [`ResolveSnapshot`] for `mortis resolve --dump-snapshot`,
-/// writes the sanitized bundle to `dump_path` before Phase 1, executes pure
-/// Phase-1 [`mortis_solver::resolve`] (hydrating Stage-2 overlay misses if
-/// needed and refreshing the bundle), and enriches ebuild download sizes
-/// post-Phase-1 for the live run.
-#[allow(clippy::too_many_arguments)]
+/// Runs full Phase-0 Stage-1 + Stage-2 overlay hydration and `_md5_` freshness
+/// validation alongside dependency resolution, then writes the settled
+/// sanitized [`mortis_store::snapshot::ResolveSnapshot`] bundle ONCE to `dump_path`.
+///
+/// Callers must stop any active terminal spinner BEFORE invoking
+/// [`emit_snapshot_written_note`].
 pub(crate) fn resolve_with_snapshot_dump(
     solver: &SolverEngine,
     data: &mut SolverData,
@@ -157,71 +146,22 @@ pub(crate) fn resolve_with_snapshot_dump(
     load_ms: u64,
     dump_path: &Path,
     raw_paths: bool,
-    verbosity: Verbosity,
-    color: ColorChoice,
 ) -> Result<ResolvePlan, String> {
     let intent = SolveIntent::Resolve(request.clone());
     let sanitize_opts = SnapshotSanitizeOptions { raw_paths };
-    let mut total_load_ms = load_ms;
-
-    for pass in 0..=MAX_SNAPSHOT_HYDRATE_ROUNDS {
-        let snap = solver
-            .assemble_snapshot(data, &intent)
-            .map_err(format_plan_error)?;
-        write_snapshot_bundle(dump_path, &snap, &intent, &sanitize_opts).map_err(|e| {
-            format!(
-                "failed to write snapshot bundle {}: {e}",
-                dump_path.display()
-            )
-        })?;
-
-        let t0 = Instant::now();
-        match mortis_solver::resolve(&snap, request) {
-            ResolveOutcome::NeedsHydration(cpns) if pass < MAX_SNAPSHOT_HYDRATE_ROUNDS => {
-                let t_hyd = Instant::now();
-                let updated = solver.hydrate_cpns(data, cpns.clone());
-                total_load_ms = total_load_ms.saturating_add(t_hyd.elapsed().as_millis() as u64);
-                if updated == 0 {
-                    emit_snapshot_written_note(dump_path, verbosity, color);
-                    return Ok(needs_hydration_unsat_plan(
-                        &snap,
-                        &cpns,
-                        total_load_ms,
-                        t0.elapsed().as_millis() as u64,
-                    ));
-                }
-            }
-            ResolveOutcome::NeedsHydration(cpns) => {
-                emit_snapshot_written_note(dump_path, verbosity, color);
-                return Ok(needs_hydration_unsat_plan(
-                    &snap,
-                    &cpns,
-                    total_load_ms,
-                    t0.elapsed().as_millis() as u64,
-                ));
-            }
-            ResolveOutcome::Ready(mut plan) => {
-                emit_snapshot_written_note(dump_path, verbosity, color);
-                plan.stats.load_ms = total_load_ms;
-                enrich_plan_download_sizes(&mut plan, &data.config, &data.repos);
-                return Ok(*plan);
-            }
-            ResolveOutcome::Conflict(conflict) => {
-                emit_snapshot_written_note(dump_path, verbosity, color);
-                let solve_ms = t0.elapsed().as_millis() as u64;
-                return Ok(conflict_to_unsat_plan(
-                    &snap,
-                    *conflict,
-                    total_load_ms,
-                    solve_ms,
-                ));
-            }
-        }
-    }
-    unreachable!("snapshot hydrate loop terminates on final pass")
+    let (plan, snap) = solver
+        .resolve_with_hydration_and_snapshot(data, request, load_ms)
+        .map_err(format_plan_error)?;
+    write_snapshot_bundle(dump_path, &snap, &intent, &sanitize_opts).map_err(|e| {
+        format!(
+            "failed to write snapshot bundle {}: {e}",
+            dump_path.display()
+        )
+    })?;
+    Ok(plan)
 }
 
-/// Assembles a Phase-0 [`ResolveSnapshot`] for `mortis prune --dump-snapshot`,
+/// Assembles a Phase-0 [`mortis_store::snapshot::ResolveSnapshot`] for `mortis prune --dump-snapshot`,
 /// writes the sanitized bundle to `dump_path` before Phase 1, and executes pure
 /// Phase-1 [`mortis_solver::depclean`].
 #[allow(clippy::too_many_arguments)]
@@ -236,7 +176,9 @@ pub(crate) fn prune_with_snapshot_dump(
     color: ColorChoice,
 ) -> Result<DepcleanPlan, String> {
     let intent = SolveIntent::Depclean(request.clone());
-    let snap = solver.assemble_depclean_snapshot(config, vdb, request);
+    let snap = solver
+        .assemble_depclean_snapshot(config, vdb, request)
+        .map_err(format_plan_error)?;
     let sanitize_opts = SnapshotSanitizeOptions { raw_paths };
     write_snapshot_bundle(dump_path, &snap, &intent, &sanitize_opts).map_err(|e| {
         format!(
@@ -248,7 +190,7 @@ pub(crate) fn prune_with_snapshot_dump(
     mortis_solver::depclean(&snap, request).map_err(format_plan_error)
 }
 
-fn emit_snapshot_written_note(path: &Path, verbosity: Verbosity, color: ColorChoice) {
+pub(crate) fn emit_snapshot_written_note(path: &Path, verbosity: Verbosity, color: ColorChoice) {
     if verbosity != Verbosity::Quiet {
         let note = Style::for_stderr(color).paint("36;1", "snapshot:");
         eprintln!("mortis: {note} wrote {}", path.display());
@@ -286,81 +228,6 @@ fn render_needs_hydration<T: Display>(
         );
     }
     Ok(())
-}
-
-fn needs_hydration_unsat_plan<T: Display>(
-    snap: &ResolveSnapshot,
-    cpns: &BTreeSet<T>,
-    load_ms: u64,
-    solve_ms: u64,
-) -> ResolvePlan {
-    let list: Vec<String> = cpns.iter().map(ToString::to_string).collect();
-    let conflict = ConflictReport {
-        reason: ConflictReason::Missing,
-        summary: format!(
-            "uncached overlay metadata could not be hydrated for: {}",
-            list.join(", ")
-        ),
-        explanation: String::new(),
-        hints: vec![
-            "ensure Portage ebuild metadata hydration is available for uncached overlays"
-                .to_owned(),
-        ],
-        config_fixes: Vec::new(),
-        config_changes: Vec::new(),
-        has_unfixable_conjunctive: true,
-        withheld_license_conflict: false,
-        license_alternatives: Vec::new(),
-    };
-    conflict_to_unsat_plan(snap, conflict, load_ms, solve_ms)
-}
-
-fn conflict_to_unsat_plan(
-    snap: &ResolveSnapshot,
-    conflict: ConflictReport,
-    load_ms: u64,
-    solve_ms: u64,
-) -> ResolvePlan {
-    let mut warnings = snap.config.warnings.clone();
-    warnings.extend(snap.repos.warnings.iter().cloned());
-    warnings.extend(snap.vdb.warnings.iter().cloned());
-    warnings.extend(snap.binpkgs.warnings.iter().cloned());
-
-    ResolvePlan {
-        schema_version: SCHEMA_VERSION,
-        status: ResolveStatus::Unsat,
-        actions: Vec::new(),
-        nomerge_nodes: Vec::new(),
-        blockers: Vec::new(),
-        warnings,
-        conflict: Some(conflict),
-        stats: ResolveStats {
-            load_ms,
-            solve_ms,
-            order_ms: 0,
-            vdb_pkgs: snap.vdb.len(),
-            repo_pkgs: snap.repos.len() + snap.binpkgs.len(),
-        },
-        skipped_updates: Vec::new(),
-        rebuild_causes: Vec::new(),
-        use_expand: split_config_tokens(&snap.config, "USE_EXPAND"),
-        use_expand_hidden: split_config_tokens(&snap.config, "USE_EXPAND_HIDDEN"),
-        autounmask_applied: false,
-        applied_changes: Vec::new(),
-    }
-}
-
-fn split_config_tokens(config: &PortageConfig, key: &str) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    if let Some(raw) = config.var(key) {
-        for tok in raw.split_whitespace() {
-            if seen.insert(tok) {
-                out.push(tok.to_owned());
-            }
-        }
-    }
-    out
 }
 
 #[cfg(test)]

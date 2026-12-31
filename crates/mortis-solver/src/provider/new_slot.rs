@@ -204,6 +204,7 @@ impl PortageProvider<'_> {
                 deep_active: false,
                 in_complete_graph: false,
                 full_complete_graph: false,
+                removal_action: false,
             });
             if !routing.is_target_root() {
                 continue;
@@ -277,6 +278,7 @@ impl PortageProvider<'_> {
                     deep_active: true,
                     in_complete_graph: false,
                     full_complete_graph: false,
+                    removal_action: false,
                 });
                 if routing.is_target_root() { raw } else { "" }
             });
@@ -394,6 +396,7 @@ impl PortageProvider<'_> {
                             deep_active: true,
                             in_complete_graph: false,
                             full_complete_graph: false,
+                            removal_action: false,
                         });
                         if routing.is_target_root() { raw } else { "" }
                     });
@@ -773,7 +776,6 @@ mod tests {
 
         let vdb8 = vdb.packages.iter().find(|p| p.cpv.package == "e8").unwrap();
         let b8 = compute_built_use_sets(
-            &cfg,
             &evaluator,
             parse_eapi_num(&vdb8.eapi),
             &vdb8.iuse,
@@ -795,7 +797,6 @@ mod tests {
 
         let vdb4 = vdb.packages.iter().find(|p| p.cpv.package == "e4").unwrap();
         let b4 = compute_built_use_sets(
-            &cfg,
             &evaluator,
             parse_eapi_num(&vdb4.eapi),
             &vdb4.iuse,

@@ -386,6 +386,7 @@ fn read_profile_node(
         profile_formats,
         allow_repo_deps,
         allow_build_id,
+        is_user_profile,
         user_config: extended_syntax,
         make_defaults,
         packages,

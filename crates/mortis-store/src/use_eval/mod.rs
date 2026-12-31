@@ -4,22 +4,26 @@
 
 mod compile;
 pub(crate) mod rules;
+mod types;
 mod updates;
 mod visibility;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::PathBuf;
 
-use mortis_pms::{Cpv, IuseEntry, Keyword, PatternOptions, Slot};
+use mortis_pms::PatternOptions;
 
 use crate::config::{DEFAULT_USE_ORDER, INCREMENTALS, PortageConfig, eval_env_file_sequence};
 
 pub use rules::{collect_license_names, eval_token_expr, expand_colon_syntax};
+pub use types::{
+    EffectiveUse, KeywordMismatch, LicenseMismatch, MaskInfo, PkgMeta, PropertiesMismatch,
+    RequiredUseFailure, RestrictMismatch,
+};
 pub use visibility::KeywordStatus;
 
 use compile::{
-    compile_package_licenses, compile_profile_tables, compile_repo_and_mask_tables,
-    insert_merged_pair_rules, parse_rule_pattern,
+    calc_eapi_pre5_iuse_implicit, compile_package_licenses, compile_profile_tables,
+    compile_repo_and_mask_tables, insert_merged_pair_rules, parse_rule_pattern,
 };
 use rules::{
     RepoUseTables, RuleTable, UseModifiers, apply_simple_incremental, apply_strict_use_flags,
@@ -27,88 +31,6 @@ use rules::{
     insert_pair_rules_with_options, stack_env_maps,
 };
 use updates::RuleUpdates;
-
-/// Borrowed package view accepted by [`UseEvaluator`].
-#[derive(Debug, Clone, Copy)]
-pub struct PkgMeta<'a> {
-    /// Package CPV.
-    pub cpv: &'a Cpv,
-    /// Package `SLOT[/SUBSLOT]`.
-    pub slot: &'a Slot,
-    /// Repository name, if known.
-    pub repo: Option<&'a str>,
-    /// EAPI string.
-    pub eapi: &'a str,
-    /// Parsed `KEYWORDS`.
-    pub keywords: &'a [Keyword],
-    /// Parsed explicit `IUSE` entries.
-    pub iuse: &'a [IuseEntry],
-    /// Raw `RESTRICT` string.
-    pub restrict: &'a str,
-    /// Raw `PROPERTIES` string.
-    pub properties: &'a str,
-    /// Raw `LICENSE` string.
-    pub license: &'a str,
-    /// Multi-instance binary package `BUILD_ID`, if known.
-    pub build_id: Option<u64>,
-}
-
-/// Deterministic effective USE state for one package candidate.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct EffectiveUse {
-    /// Final enabled USE flags (filtered to `iuse_effective`).
-    pub enabled: BTreeSet<String>,
-    /// Explicit `IUSE` flag names (stripped of leading `+`/`-`).
-    pub iuse: BTreeSet<String>,
-    /// Normalized `IUSE_EFFECTIVE` (explicit ∪ profile implicit).
-    pub iuse_effective: BTreeSet<String>,
-    /// Effective forced USE flags (filtered to `iuse_effective`).
-    pub forced: BTreeSet<String>,
-    /// Effective masked USE flags (filtered to `iuse_effective`).
-    pub masked: BTreeSet<String>,
-}
-
-/// Package is masked by `package.mask`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MaskInfo {
-    /// Matching mask atom text.
-    pub atom: String,
-}
-
-/// Package lacks an accepted keyword in `ACCEPT_KEYWORDS` / `package.accept_keywords`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeywordMismatch {
-    /// Package's `KEYWORDS` tokens (or `["**"]` when `KEYWORDS` is empty).
-    pub missing_keywords: Vec<String>,
-}
-
-/// Package `LICENSE` is not satisfied by `ACCEPT_LICENSE` / `package.license`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LicenseMismatch {
-    /// Unaccepted license names.
-    pub missing_licenses: Vec<String>,
-}
-
-/// Package `PROPERTIES` is not satisfied by `ACCEPT_PROPERTIES` / `package.properties`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PropertiesMismatch {
-    /// Unaccepted `PROPERTIES` tokens.
-    pub missing_properties: Vec<String>,
-}
-
-/// Package `RESTRICT` is not satisfied by `ACCEPT_RESTRICT` / `package.accept_restrict`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RestrictMismatch {
-    /// Unaccepted `RESTRICT` tokens.
-    pub missing_restrict: Vec<String>,
-}
-
-/// Package `REQUIRED_USE` failed under its effective USE flags.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RequiredUseFailure {
-    /// Raw `REQUIRED_USE` expression that failed.
-    pub expr: String,
-}
 
 /// Per-profile `make.defaults` translated USE tokens and `package.use` rules,
 /// applied interleaved inside the `"defaults"` layer of `USE_ORDER`.
@@ -129,9 +51,10 @@ pub struct UseEvaluator {
     use_order: Vec<String>,
     use_expand: Vec<String>,
     use_expand_unprefixed: Vec<String>,
-    use_expand_hidden: Vec<String>,
+    use_expand_hidden_prefixes: Vec<String>,
     use_expand_hidden_values: BTreeSet<String>,
     profile_iuse_effective: BTreeSet<String>,
+    eapi_pre5_iuse_implicit: BTreeSet<String>,
     profile_defaults: Vec<ProfileDefaults>,
     make_globals: BTreeMap<String, String>,
     make_conf: BTreeMap<String, String>,
@@ -162,9 +85,7 @@ pub struct UseEvaluator {
     package_accept_restrict: RuleTable<Vec<String>>,
     user_package_env: RuleTable<Vec<String>>,
     env_files: BTreeMap<String, BTreeMap<String, String>>,
-    env_expand_map: BTreeMap<String, String>,
-    env_file_sources: BTreeMap<String, (PathBuf, String)>,
-    profile_only_vars: BTreeSet<String>,
+    env_file_chains: BTreeMap<Vec<String>, Vec<BTreeMap<String, String>>>,
 }
 
 impl UseEvaluator {
@@ -199,6 +120,10 @@ impl UseEvaluator {
         let use_expand = split_var("USE_EXPAND");
         let use_expand_unprefixed = split_var("USE_EXPAND_UNPREFIXED");
         let use_expand_hidden = split_var("USE_EXPAND_HIDDEN");
+        let use_expand_hidden_prefixes: Vec<String> = use_expand_hidden
+            .iter()
+            .map(|v| format!("{}_", v.to_ascii_lowercase()))
+            .collect();
         let mut use_expand_hidden_values = BTreeSet::new();
         for var in &use_expand_hidden {
             let unprefixed = use_expand_unprefixed.iter().any(|u| u == var);
@@ -234,6 +159,12 @@ impl UseEvaluator {
             compile_repo_and_mask_tables(config, &repo_masters, &pre_env_features, &rule_updates);
         let compiled_profiles =
             compile_profile_tables(config, &use_expand, &use_expand_unprefixed, &rule_updates);
+        let eapi_pre5_iuse_implicit = calc_eapi_pre5_iuse_implicit(
+            arch.as_deref(),
+            &arch_list,
+            &use_expand_hidden_values,
+            &compiled_profiles.profile_mods,
+        );
         let (package_license, conf_global_license) =
             compile_package_licenses(config, &rule_updates);
 
@@ -337,9 +268,10 @@ impl UseEvaluator {
             use_order,
             use_expand,
             use_expand_unprefixed,
-            use_expand_hidden,
+            use_expand_hidden_prefixes,
             use_expand_hidden_values,
             profile_iuse_effective,
+            eapi_pre5_iuse_implicit,
             profile_defaults: compiled_profiles.profile_defaults,
             make_globals,
             make_conf: config.make_conf.clone(),
@@ -370,16 +302,38 @@ impl UseEvaluator {
             package_accept_restrict,
             user_package_env,
             env_files: config.env_files.clone(),
-            env_expand_map: config.env_expand_map.clone(),
-            env_file_sources: config.env_file_sources.clone(),
-            profile_only_vars: config.profile_only_vars.clone(),
+            env_file_chains: config.env_file_chains.clone(),
         }
     }
 
-    /// Profile-level implicit `IUSE_EFFECTIVE` baseline (for normalizing legacy
-    /// VDB entries lacking an `IUSE_EFFECTIVE` file).
+    /// Profile-level implicit `IUSE_EFFECTIVE` baseline (EAPI >= 5; for
+    /// normalizing legacy VDB entries lacking an `IUSE_EFFECTIVE` file).
     pub fn profile_iuse_effective(&self) -> &BTreeSet<String> {
         &self.profile_iuse_effective
+    }
+
+    /// Profile-level EAPI < 5 implicit `IUSE` set matching live Portage
+    /// `config._get_implicit_iuse()`: `ARCH` ∪ `PORTAGE_ARCHLIST` ∪
+    /// `USE_EXPAND_HIDDEN` values ∪ profile `use.force` ∪ profile `use.mask` ∪
+    /// `{"build", "bootstrap"}`.
+    ///
+    /// Excludes EAPI 5+ `IUSE_IMPLICIT` / `USE_EXPAND_IMPLICIT`, non-hidden
+    /// `USE_EXPAND`, and `"test"`. For arbitrary `USE_EXPAND_HIDDEN` prefix
+    /// checks (`<var>_*`), use [`Self::is_eapi_pre5_iuse_implicit`].
+    pub fn eapi_pre5_iuse_implicit(&self) -> &BTreeSet<String> {
+        &self.eapi_pre5_iuse_implicit
+    }
+
+    /// Returns `true` when `flag` matches Portage's EAPI < 5
+    /// `_iuse_implicit_match`: either a member of
+    /// [`Self::eapi_pre5_iuse_implicit`] or prefixed by a lowercased
+    /// `USE_EXPAND_HIDDEN` variable (`<var>_*`).
+    pub fn is_eapi_pre5_iuse_implicit(&self, flag: &str) -> bool {
+        self.eapi_pre5_iuse_implicit.contains(flag)
+            || self
+                .use_expand_hidden_prefixes
+                .iter()
+                .any(|prefix| flag.starts_with(prefix))
     }
 
     /// Effective `FEATURES` for `pkg` with Portage `env > pkg > conf > defaults > globals > repo`
@@ -431,14 +385,6 @@ impl UseEvaluator {
 
         let mut iuse_effective = explicit_iuse.clone();
         let eapi_num = pkg.eapi.parse::<u32>().unwrap_or(0);
-        let hidden_prefixes: Vec<String> = if eapi_num < 5 {
-            self.use_expand_hidden
-                .iter()
-                .map(|v| format!("{}_", v.to_ascii_lowercase()))
-                .collect()
-        } else {
-            Vec::new()
-        };
         if eapi_num >= 5 {
             iuse_effective.extend(self.profile_iuse_effective.iter().cloned());
         } else {
@@ -466,12 +412,16 @@ impl UseEvaluator {
             &masked_raw,
             false,
         );
-        if !hidden_prefixes.is_empty() {
+        if eapi_num < 5 && !self.use_expand_hidden_prefixes.is_empty() {
             // Ensure any EAPI < 5 hidden USE_EXPAND flag enabled via profile/conf/env
             // is also present in `iuse_effective` so `enabled ⊆ iuse_effective` holds
             // and `RESTRICT="kernel_linux? ( test )"` evaluates accurately.
             for f in &flags {
-                if hidden_prefixes.iter().any(|p| f.starts_with(p)) {
+                if self
+                    .use_expand_hidden_prefixes
+                    .iter()
+                    .any(|p| f.starts_with(p))
+                {
                     iuse_effective.insert(f.clone());
                 }
             }
@@ -794,13 +744,7 @@ impl UseEvaluator {
                 names.push(name.as_str());
             }
         }
-        eval_env_file_sequence(
-            &names,
-            &self.env_files,
-            &self.env_file_sources,
-            &self.env_expand_map,
-            &self.profile_only_vars,
-        )
+        eval_env_file_sequence(&names, &self.env_files, &self.env_file_chains)
     }
 
     fn restrict_disables_test(

@@ -224,11 +224,12 @@ fn updates_respect_repo_scoping_and_user_profile_vs_repo_profile() {
         .push(("dev-libs/moved-old".into(), vec!["~amd64".into()]));
     cfg.profiles.push(user_prof);
 
-    // `/etc/portage/profile` WITH explicit `eapi` (`user_config = false`, path ends with etc/portage/profile)
-    // MUST also be rewritten.
+    // `/etc/portage/profile` WITH explicit `eapi` (`is_user_profile = true`,
+    // `user_config = false`) MUST also be rewritten even with a sanitized path.
     let mut user_prof_eapi = ProfileNode {
-        path: PathBuf::from("/etc/portage/profile"),
+        path: PathBuf::from("/profiles/2"),
         eapi: "8".into(),
+        is_user_profile: true,
         user_config: false,
         ..Default::default()
     };
@@ -609,4 +610,83 @@ fn repo_profile_eapi_atom_validation_ignores_higher_eapi_atoms() {
         eval.check_mask(&e5_sub.meta()).is_some(),
         "EAPI 5 repo profiles/package.mask allows :0/1"
     );
+}
+
+#[test]
+fn eapi_pre5_iuse_implicit_matches_portage_oracle_and_excludes_eapi5_nonhidden_and_test() {
+    let mut cfg = base_cfg();
+    cfg.vars
+        .insert("PORTAGE_ARCHLIST".into(), "amd64 arm64 riscv".into());
+    cfg.vars
+        .insert("USE_EXPAND".into(), "VIDEO_CARDS ELIBC KERNEL".into());
+    cfg.vars
+        .insert("USE_EXPAND_HIDDEN".into(), "ELIBC KERNEL".into());
+    cfg.vars
+        .insert("USE_EXPAND_IMPLICIT".into(), "ABI_X86".into());
+    cfg.vars
+        .insert("USE_EXPAND_VALUES_ELIBC".into(), "glibc musl".into());
+    cfg.vars
+        .insert("USE_EXPAND_VALUES_ABI_X86".into(), "32 64".into());
+    cfg.vars
+        .insert("IUSE_IMPLICIT".into(), "abi_x86_64 eapi5_only".into());
+    cfg.vars.insert("VIDEO_CARDS".into(), "amdgpu".into());
+    cfg.vars.insert("KERNEL".into(), "linux".into());
+
+    cfg.profiles[0]
+        .use_force
+        .extend(["forced_keep".into(), "forced_drop".into()]);
+    cfg.profiles[0]
+        .use_mask
+        .extend(["masked_keep".into(), "masked_drop".into()]);
+    cfg.profiles.push(ProfileNode {
+        eapi: "8".into(),
+        use_force: vec!["-forced_drop".into()],
+        use_mask: vec!["-masked_drop".into()],
+        ..Default::default()
+    });
+
+    let eval = UseEvaluator::new(&cfg);
+    let pre5 = eval.eapi_pre5_iuse_implicit();
+
+    for expected in [
+        "amd64",
+        "arm64",
+        "riscv",
+        "elibc_glibc",
+        "elibc_musl",
+        "kernel_linux",
+        "forced_keep",
+        "masked_keep",
+        "build",
+        "bootstrap",
+    ] {
+        assert!(
+            pre5.contains(expected),
+            "expected {expected:?} in eapi_pre5_iuse_implicit: {pre5:?}"
+        );
+        assert!(eval.is_eapi_pre5_iuse_implicit(expected));
+    }
+
+    // Arbitrary `USE_EXPAND_HIDDEN` prefix (`<var>_*`) matches predicate even if not in VALUES.
+    assert!(eval.is_eapi_pre5_iuse_implicit("elibc_uclibc"));
+    assert!(eval.is_eapi_pre5_iuse_implicit("kernel_FreeBSD"));
+
+    // Cancelled force/mask, EAPI 5+ IUSE_IMPLICIT, non-hidden USE_EXPAND, and `"test"` MUST NOT match.
+    for excluded in [
+        "forced_drop",
+        "masked_drop",
+        "abi_x86_64",
+        "eapi5_only",
+        "video_cards_amdgpu",
+        "test",
+    ] {
+        assert!(
+            !pre5.contains(excluded),
+            "{excluded:?} must NOT be in eapi_pre5_iuse_implicit"
+        );
+        assert!(
+            !eval.is_eapi_pre5_iuse_implicit(excluded),
+            "{excluded:?} must NOT match is_eapi_pre5_iuse_implicit"
+        );
+    }
 }

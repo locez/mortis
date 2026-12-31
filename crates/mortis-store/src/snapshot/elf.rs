@@ -18,6 +18,12 @@ use crate::sys::root_path::{
 use crate::sys::safe_fs::read_regular_to_string_nofollow;
 use crate::vdb::{MAX_VDB_FILE_BYTES, VdbIndex, read_vdb_field_in_root};
 
+/// Maximum `include` nesting depth when walking `<eroot>/etc/ld.so.conf`.
+const MAX_LD_SO_CONF_DEPTH: usize = 16;
+
+/// Maximum distinct files read while walking `<eroot>/etc/ld.so.conf`.
+const MAX_LD_SO_CONF_FILES: usize = 256;
+
 /// Per-installed-package ELF metadata aligned 1:1 with [`VdbIndex::packages`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PkgElfSnapshot {
@@ -375,7 +381,16 @@ fn collect_default_lib_dirs(
         && ld_conf.is_file()
     {
         let mut visited = HashSet::new();
-        read_ld_so_conf(root, &eroot, &ld_conf, &mut visited, &mut dirs);
+        let mut files_read = 0usize;
+        read_ld_so_conf(
+            root,
+            &eroot,
+            &ld_conf,
+            &mut visited,
+            0,
+            &mut files_read,
+            &mut dirs,
+        );
         dirs.push(with_ep("/usr/lib"));
         dirs.push(with_ep("/lib"));
     } else {
@@ -404,19 +419,28 @@ fn read_ld_so_conf(
     eroot: &Path,
     path: &Path,
     visited: &mut HashSet<PathBuf>,
+    depth: usize,
+    files_read: &mut usize,
     out: &mut Vec<String>,
 ) {
+    if depth > MAX_LD_SO_CONF_DEPTH || *files_read >= MAX_LD_SO_CONF_FILES {
+        return;
+    }
     let Ok(canon) = resolve_in_root_path(root, path, true) else {
         return;
     };
     if !visited.insert(canon.clone()) {
         return;
     }
+    *files_read += 1;
     let Ok(text) = read_regular_to_string_nofollow(&canon, MAX_VDB_FILE_BYTES) else {
         return;
     };
     let base_dir = canon.parent().unwrap_or(eroot);
     for raw in text.lines() {
+        if *files_read >= MAX_LD_SO_CONF_FILES {
+            break;
+        }
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
@@ -425,9 +449,15 @@ fn read_ld_so_conf(
             .strip_prefix("include")
             .filter(|r| r.starts_with(char::is_whitespace))
         {
+            if depth >= MAX_LD_SO_CONF_DEPTH {
+                continue;
+            }
             for pat in rest.split_whitespace() {
                 for matched in expand_simple_include(root, eroot, base_dir, pat) {
-                    read_ld_so_conf(root, eroot, &matched, visited, out);
+                    if *files_read >= MAX_LD_SO_CONF_FILES {
+                        break;
+                    }
+                    read_ld_so_conf(root, eroot, &matched, visited, depth + 1, files_read, out);
                 }
             }
         } else {

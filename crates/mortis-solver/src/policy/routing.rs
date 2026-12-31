@@ -67,6 +67,9 @@ pub(crate) struct DepRouteCtx {
     pub(crate) in_complete_graph: bool,
     /// True when `--complete-graph=y` is explicitly active.
     pub(crate) full_complete_graph: bool,
+    /// True for removal actions (`depclean`, `depclean_order`) where cross-root
+    /// EAPI 0-6 `DEPEND` stays target-root protected instead of `Drop`.
+    pub(crate) removal_action: bool,
 }
 
 /// Parses an EAPI string into its numeric prefix (`0` on malformed/empty).
@@ -80,7 +83,9 @@ pub(crate) fn parse_eapi_num(eapi: &str) -> u32 {
 ///   `CheckHostBroot`; `Binpkg` routes ONLY `IDEPEND` to `CheckHostBroot` and
 ///   **always** drops `BDEPEND` (even when `--with-bdeps=y`).
 /// - `DEP-02`: Under `cross_root && eapi_num < 7`, `DEPEND` routes to
-///   `CheckHostBroot` for `Ebuild` and `Drop` for `Binpkg`/`Vdb`.
+///   `CheckHostBroot` for `Ebuild` and `Drop` for `Binpkg`/SAT `Vdb`, while
+///   removal actions (`depclean`, `depclean_order`, `removal_action == true`)
+///   keep target-root EAPI 0–6 `DEPEND` protected (`OptionalSatisfiable`).
 /// - `DEP-03`: Remaining active `Ebuild` classes route to `FullRequire`.
 /// - `DEP-04`: `Binpkg` `RDEPEND`/`PDEPEND` and single-root `IDEPEND` route to
 ///   `FullRequire` (`IDEPEND` is never dropped for binpkgs).
@@ -91,7 +96,7 @@ pub(crate) fn parse_eapi_num(eapi: &str) -> u32 {
 ///   `--complete-graph=y`), while non-deep `Vdb` build deps route to
 ///   `VdbSubslotOnly` when `include_vdb_bdeps`.
 pub(crate) const fn route_dep_class(ctx: DepRouteCtx) -> DepRouting {
-    let depend_is_broot = ctx.cross_root && ctx.eapi_num < 7;
+    let depend_is_broot = ctx.cross_root && ctx.eapi_num < 7 && !ctx.removal_action;
 
     match ctx.kind {
         SolvableKind::Ebuild => match ctx.class {

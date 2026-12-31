@@ -228,7 +228,7 @@ pub(crate) fn order_plan(
                 let pkg = &data.repos.packages[repo_idx];
                 (
                     pkg.defined_phases.clone(),
-                    data.repos.ebuild_path(data.config, pkg),
+                    data.repos.ebuild_path(&data.config, pkg),
                 )
             }
             SolvableEntry::Binpkg { binpkg_idx, .. } => (
@@ -325,13 +325,13 @@ pub(crate) fn order_plan(
             for &vdb_idx in vdb_idxs {
                 let vdb = &data.vdb.packages[vdb_idx];
                 let (eff_cpv, eff_slot) = provider.updates().effective_vdb_cpv_slot(vdb);
-                let vdb_eff_iuse = vdb_effective_iuse(provider, vdb);
+                let vdb_use = data.effective_vdb_use(vdb_idx);
                 if !atom.matches_full(
                     &eff_cpv,
                     &eff_slot,
                     (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
-                    &vdb_eff_iuse,
-                    &vdb.use_enabled,
+                    &vdb_use.iuse_effective,
+                    &vdb_use.enabled,
                 ) {
                     continue;
                 }
@@ -350,7 +350,7 @@ pub(crate) fn order_plan(
                         vdb,
                         &eff_cpv,
                         &eff_slot,
-                        &vdb_eff_iuse,
+                        &vdb_use,
                         bkind,
                         world,
                         &mut uninstall_by_vdb,
@@ -395,7 +395,7 @@ pub(crate) fn order_plan(
                         vdb,
                         &eff_cpv,
                         &eff_slot,
-                        &vdb_eff_iuse,
+                        &vdb_use,
                         bkind,
                         world,
                         &mut uninstall_by_vdb,
@@ -468,13 +468,13 @@ pub(crate) fn order_plan(
                     .entry((vdb_idx, rev.atom.to_string(), true))
                     .or_default()
                     .push(target_cpv.to_string());
-                let vdb_eff_iuse = vdb_effective_iuse(provider, vdb);
+                let vdb_use = data.effective_vdb_use(vdb_idx);
                 let uninst_idx = ensure_uninstall_node(
                     vdb_idx,
                     vdb,
                     &eff_vdb_cpv,
                     &eff_vdb_slot,
-                    &vdb_eff_iuse,
+                    &vdb_use,
                     bkind,
                     world,
                     &mut uninstall_by_vdb,
@@ -509,13 +509,13 @@ pub(crate) fn order_plan(
                     &solved_by_slot,
                     &uninstall_by_vdb,
                 )?;
-                let vdb_eff_iuse = vdb_effective_iuse(provider, vdb);
+                let vdb_use = data.effective_vdb_use(vdb_idx);
                 let uninst_idx = ensure_uninstall_node(
                     vdb_idx,
                     vdb,
                     &eff_vdb_cpv,
                     &eff_vdb_slot,
-                    &vdb_eff_iuse,
+                    &vdb_use,
                     bkind,
                     world,
                     &mut uninstall_by_vdb,
@@ -722,18 +722,6 @@ pub(crate) fn order_plan(
     })
 }
 
-pub(super) fn vdb_effective_iuse(provider: &PortageProvider<'_>, vdb: &VdbPkg) -> BTreeSet<String> {
-    let universe = provider.universe();
-    crate::universe::compute_built_use_sets(
-        universe.config,
-        &universe.evaluator,
-        crate::policy::routing::parse_eapi_num(&vdb.eapi),
-        &vdb.iuse,
-        &vdb.use_enabled,
-    )
-    .iuse_effective
-}
-
 fn is_atom_vdb_satisfied(
     provider: &PortageProvider<'_>,
     atom: &GroundedAtom,
@@ -756,13 +744,13 @@ fn is_atom_vdb_satisfied(
         {
             continue;
         }
-        let eff_iuse = vdb_effective_iuse(provider, vdb);
+        let vdb_use = data.effective_vdb_use(vdb_idx);
         if atom.matches_full(
             &eff_cpv,
             &eff_slot,
             (!vdb.repo.is_empty()).then_some(vdb.repo.as_str()),
-            &eff_iuse,
-            &vdb.use_enabled,
+            &vdb_use.iuse_effective,
+            &vdb_use.enabled,
         ) {
             return true;
         }
@@ -776,7 +764,7 @@ fn ensure_uninstall_node(
     vdb: &VdbPkg,
     eff_cpv: &Cpv,
     eff_slot: &Slot,
-    vdb_eff_iuse: &BTreeSet<String>,
+    vdb_use: &crate::universe::VdbEffectiveUse,
     bkind: BlockerKind,
     world: &WorldMatcher,
     uninstall_by_vdb: &mut HashMap<usize, usize>,
@@ -814,8 +802,8 @@ fn ensure_uninstall_node(
             cpn: vdb.cpn.clone(),
             slot: vdb.slot.clone(),
             repo: vdb.repo.clone(),
-            eff_use: vdb.use_enabled.clone(),
-            iuse_effective: vdb_eff_iuse.clone(),
+            eff_use: vdb_use.enabled.clone(),
+            iuse_effective: vdb_use.iuse_effective.clone(),
             deps: Vec::new(),
             hard_uninstall: bkind == BlockerKind::Hard,
         });

@@ -231,6 +231,12 @@ impl RepoIndex {
         }
     }
 
+    /// Returns the stacked category allowlist cached during [`load_repos`]
+    /// (and its summary/query variants), if category manifests existed on disk.
+    pub fn configured_categories(&self) -> Option<&BTreeSet<String>> {
+        self.allowed_categories.as_ref().and_then(Option::as_ref)
+    }
+
     /// Removes packages at `to_remove` indices and rebuilds `by_cpn` cleanly.
     pub(super) fn remove_indices(&mut self, to_remove: &HashSet<usize>) {
         if to_remove.is_empty() {
@@ -786,7 +792,20 @@ fn load_repos_inner(
 /// [`load_repos_summary`], and [`load_repos_for_query`] loaders. Returns the
 /// number of repositories whose binary snapshot was written cleanly.
 pub fn warm_repo_cache(config: &PortageConfig) -> Result<usize, StoreError> {
+    warm_repo_caches_for(config, None)
+}
+
+/// Like [`warm_repo_cache`], optionally restricting warming to repository names
+/// in `only_repos` (skipping unrelated repositories BEFORE inspecting their
+/// filesystem state or computing fingerprints).
+pub fn warm_repo_caches_for(
+    config: &PortageConfig,
+    only_repos: Option<&HashSet<String>>,
+) -> Result<usize, StoreError> {
     if snapshot::repo_cache_disabled() || config.config_root.as_os_str().is_empty() {
+        return Ok(0);
+    }
+    if only_repos.is_some_and(HashSet::is_empty) {
         return Ok(0);
     }
     if !snapshot::can_write_snapshot_root(&config.config_root) {
@@ -795,6 +814,11 @@ pub fn warm_repo_cache(config: &PortageConfig) -> Result<usize, StoreError> {
     let allowed_categories = load_configured_categories(config)?;
     let mut warmed = 0usize;
     for repo in &config.repos {
+        if let Some(filter) = only_repos
+            && !filter.contains(&repo.name)
+        {
+            continue;
+        }
         if let RepoFastDecision::Fast {
             md5_cache,
             fp: Some(fp),

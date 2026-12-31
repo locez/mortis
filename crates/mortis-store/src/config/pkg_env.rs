@@ -2,6 +2,9 @@
 //! promotion, Portage user/group/fetch/checksum accessors, and
 //! `PORTAGE_FETCH_RESUME_MIN_SIZE` parsing.
 
+#[path = "pkg_env_chains.rs"]
+mod chains;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
@@ -10,9 +13,12 @@ use mortis_pms::{Cpv, PackagePattern, PatternOptions, Slot};
 use crate::digest::ChecksumFilter;
 use crate::use_eval::rules::{RuleTable, apply_simple_incremental, expand_colon_syntax};
 
+use chains::eval_env_file_sequence_from_sources;
+pub(super) use chains::precompute_env_file_chains;
+pub(crate) use chains::{eval_env_file_sequence, is_subsequence};
+
 use super::parse::is_env_blacklisted;
 use super::profile::{merge_effective_vars, prune_incremental_preserve_neg, stack_incremental};
-use super::shell::parse_shell_str_with_dir;
 use super::{INCREMENTALS, PortageConfig, ProfileNode};
 
 /// Portage variables disallowed in per-package `package.env` files
@@ -183,56 +189,6 @@ pub(super) fn promote_global_package_rules(
     append_conf_tokens(make_conf, "ACCEPT_RESTRICT", &global_restrict);
 }
 
-/// Evaluates a sequence of `/etc/portage/env/*` files sequentially sharing one
-/// mutable `expand_map` copy (Portage `config.py:2287-2324`), falling back to
-/// pre-parsed `env_files` for synthetic test configs.
-pub(crate) fn eval_env_file_sequence(
-    names: &[&str],
-    env_files: &BTreeMap<String, BTreeMap<String, String>>,
-    env_file_sources: &BTreeMap<String, (PathBuf, String)>,
-    env_expand_map: &BTreeMap<String, String>,
-    profile_only_vars: &BTreeSet<String>,
-) -> Vec<BTreeMap<String, String>> {
-    if names.is_empty() {
-        return Vec::new();
-    }
-    if names.len() == 1 && !env_file_sources.contains_key(names[0]) {
-        return env_files.get(names[0]).cloned().into_iter().collect();
-    }
-    if !names.iter().any(|n| env_file_sources.contains_key(*n)) {
-        return names
-            .iter()
-            .filter_map(|n| env_files.get(*n).cloned())
-            .collect();
-    }
-    let mut expand_map = env_expand_map.clone();
-    let mut total_bytes = 0usize;
-    let mut out = Vec::with_capacity(names.len());
-    for &name in names {
-        if let Some((path, text)) = env_file_sources.get(name) {
-            if let Ok(mut vars) =
-                parse_shell_str_with_dir(text, path, &expand_map, &mut total_bytes)
-            {
-                for (k, v) in &vars {
-                    expand_map.insert(k.clone(), v.clone());
-                }
-                vars.retain(|k, _| {
-                    !profile_only_vars.contains(k)
-                        && !is_env_blacklisted(k)
-                        && !is_global_only_var(k)
-                });
-                out.push(vars);
-            }
-        } else if let Some(map) = env_files.get(name) {
-            for (k, v) in map {
-                expand_map.insert(k.clone(), v.clone());
-            }
-            out.push(map.clone());
-        }
-    }
-    out
-}
-
 /// Pops exact `*/*` entries from `user_package_env`, evaluates matched env files
 /// sequentially sharing `expand_map`, and merges their variables into `make_conf`
 /// (`conf` layer; incremental append for [`INCREMENTALS`], replacement otherwise)
@@ -260,7 +216,7 @@ pub(super) fn promote_global_package_env(
         return false;
     }
     let name_refs: Vec<&str> = global_files.iter().map(String::as_str).collect();
-    let maps = eval_env_file_sequence(
+    let maps = eval_env_file_sequence_from_sources(
         &name_refs,
         env_files,
         env_file_sources,
@@ -333,7 +289,7 @@ fn matched_pkg_env_names<'a>(
 }
 
 /// Evaluates matching `/etc/portage/env/*` files sequentially per package
-/// sharing a mutable `expand_map` copy (Portage `config.py:2287-2324`).
+/// from Phase-0 pre-evaluated maps/chains with zero disk I/O.
 pub(crate) fn eval_matched_pkg_env(
     config: &PortageConfig,
     cpv: &Cpv,
@@ -344,13 +300,7 @@ pub(crate) fn eval_matched_pkg_env(
     if names.is_empty() {
         return Vec::new();
     }
-    eval_env_file_sequence(
-        &names,
-        &config.env_files,
-        &config.env_file_sources,
-        &config.env_expand_map,
-        &config.profile_only_vars,
-    )
+    eval_env_file_sequence(&names, &config.env_files, &config.env_file_chains)
 }
 
 /// Returns matching `/etc/portage/env/*` maps for `(cpv, slot, repo)` ordered
@@ -720,98 +670,5 @@ impl PortageConfig {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resolve_pkg_var_and_features_enforce_env_gt_pkg_gt_conf_reset_and_global_only() {
-        let mut cfg = PortageConfig::default();
-        cfg.make_globals
-            .insert("FEATURES".into(), "sandbox preserve-libs".into());
-        cfg.make_conf
-            .insert("INSTALL_MASK".into(), "/usr/share/man".into());
-        cfg.make_conf
-            .insert("PORTAGE_TMPDIR".into(), "/conf/tmp".into());
-        cfg.make_conf.insert("MAKEOPTS".into(), "-j8".into());
-        cfg.make_conf.insert("ALLOW_TEST".into(), "network".into());
-        cfg.make_conf
-            .insert("CONFIG_PROTECT_MASK".into(), "/etc/env.d".into());
-        cfg.vars.insert("CONFIG_PROTECT".into(), "/etc".into());
-
-        cfg.user_package_env
-            .push(("app-misc/demo".into(), vec!["override.conf".into()]));
-        cfg.env_files.insert(
-            "override.conf".into(),
-            BTreeMap::from([
-                (
-                    "FEATURES".into(),
-                    "-test -sandbox -binpkg-request-signature".into(),
-                ),
-                ("INSTALL_MASK".into(), "/usr/share/doc".into()),
-                ("PORTAGE_TMPDIR".into(), "/penv/tmp".into()),
-                ("MAKEOPTS".into(), "-j16".into()),
-                ("ALLOW_TEST".into(), "none".into()),
-                ("CONFIG_PROTECT".into(), "-* /forbidden".into()),
-                ("CONFIG_PROTECT_MASK".into(), "/etc/gconf".into()),
-            ]),
-        );
-
-        cfg.env_overrides
-            .insert("FEATURES".into(), "test binpkg-request-signature".into());
-        cfg.env_overrides
-            .insert("INSTALL_MASK".into(), String::new());
-        cfg.env_overrides
-            .insert("PORTAGE_TMPDIR".into(), "/env/tmp".into());
-        cfg.env_overrides.insert("MAKEOPTS".into(), "-j1".into());
-        cfg.env_overrides.insert("ALLOW_TEST".into(), "all".into());
-        cfg.env_overrides
-            .insert("CONFIG_PROTECT_MASK".into(), "-/etc/gconf".into());
-
-        let feats = cfg.resolve_pkg_features("app-misc/demo-1.0", "0", Some("gentoo"));
-        assert!(feats.contains("test"));
-        assert!(feats.contains("binpkg-request-signature"));
-        assert!(feats.contains("preserve-libs"));
-        assert!(!feats.contains("sandbox"));
-
-        assert_eq!(
-            cfg.resolve_pkg_var("INSTALL_MASK", "app-misc/demo-1.0", "0", None)
-                .as_deref(),
-            Some("")
-        );
-        assert_eq!(
-            cfg.resolve_pkg_var("PORTAGE_TMPDIR", "app-misc/demo-1.0", "0", None)
-                .as_deref(),
-            Some("/env/tmp")
-        );
-        assert_eq!(
-            cfg.resolve_pkg_var("MAKEOPTS", "app-misc/demo-1.0", "0", None)
-                .as_deref(),
-            Some("-j1")
-        );
-        assert_eq!(
-            cfg.resolve_pkg_var("ALLOW_TEST", "app-misc/demo-1.0", "0", None)
-                .as_deref(),
-            Some("all")
-        );
-        assert_eq!(
-            cfg.resolve_pkg_var("CONFIG_PROTECT", "app-misc/demo-1.0", "0", None)
-                .as_deref(),
-            Some("/etc")
-        );
-        assert_eq!(
-            cfg.resolve_pkg_var("CONFIG_PROTECT_MASK", "app-misc/demo-1.0", "0", None)
-                .as_deref(),
-            Some("/etc/env.d")
-        );
-
-        cfg.env_files
-            .get_mut("override.conf")
-            .unwrap()
-            .insert("FEATURES".into(), "-* userpriv".into());
-        let feats_reset = cfg.resolve_pkg_features("app-misc/demo-1.0", "0", None);
-        assert!(!feats_reset.contains("preserve-libs"));
-        assert!(feats_reset.contains("userpriv"));
-        assert!(feats_reset.contains("test"));
-        assert!(feats_reset.contains("binpkg-request-signature"));
-    }
-}
+#[path = "pkg_env_tests.rs"]
+mod tests;

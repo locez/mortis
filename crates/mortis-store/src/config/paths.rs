@@ -16,7 +16,7 @@ use super::pkg_env::is_global_only_var;
 use super::profile::stack_incremental;
 use super::repos::{load_repos_conf, with_trailing_slash};
 use super::shell::{parse_shell_file, parse_shell_str_with_dir};
-use super::{LoadOptions, ProfileNode, RepoConfig};
+use super::{LoadOptions, PortageConfig, ProfileNode, RepoConfig};
 
 /// Joins a root-relative path (without leading `/`) under `root`.
 pub(crate) fn join_under(root: &Path, rel: &str) -> PathBuf {
@@ -92,6 +92,56 @@ pub(super) fn join_eroot(root: &Path, eprefix: &str) -> PathBuf {
         root.to_path_buf()
     } else {
         root.join(trimmed)
+    }
+}
+
+/// Lexically normalizes a path (collapsing `.`/`..` and trimming whitespace)
+/// without touching disk; empty/whitespace/`"."` normalize to `"/"`.
+pub(super) fn normalize_abs_lexical(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return PathBuf::from("/");
+    }
+    let norm = crate::sys::root_path::normalize_lexical(Path::new(trimmed));
+    if norm == Path::new(".") {
+        PathBuf::from("/")
+    } else {
+        norm
+    }
+}
+
+impl PortageConfig {
+    /// Resolves the build-host `BROOT` path for this configuration: uses
+    /// explicit `self.broot` when set, otherwise `/` joined with any host
+    /// Prefix offset (`PORTAGE_OVERRIDE_EPREFIX`) — decoupled from target
+    /// `self.eprefix`.
+    pub fn broot_eroot(&self) -> PathBuf {
+        if let Some(explicit) = self.broot.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+            return normalize_abs_lexical(explicit);
+        }
+        if let Some(host_ep) = self
+            .env_overrides
+            .get("PORTAGE_OVERRIDE_EPREFIX")
+            .map(|s| s.trim().trim_matches('/'))
+            .filter(|s| !s.is_empty())
+        {
+            return normalize_abs_lexical(&Path::new("/").join(host_ep));
+        }
+        PathBuf::from("/")
+    }
+
+    /// Returns `true` when this configuration targets a cross-root whose build
+    /// host [`Self::broot_eroot`] differs from [`Self::eroot`].
+    pub fn is_cross_root(&self) -> bool {
+        let eroot = normalize_abs_lexical(&self.eroot());
+        if let Some(explicit) = self.broot.as_deref().filter(|p| !p.as_os_str().is_empty()) {
+            return normalize_abs_lexical(explicit) != eroot;
+        }
+        if normalize_abs_lexical(&self.root) == Path::new("/") {
+            return false;
+        }
+        self.broot_eroot() != eroot
     }
 }
 

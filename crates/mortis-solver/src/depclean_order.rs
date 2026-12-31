@@ -50,6 +50,7 @@ pub(crate) fn order_removals(
                 deep_active: true,
                 in_complete_graph: false,
                 full_complete_graph: false,
+                removal_action: true,
             })
             .is_target_root()
             {

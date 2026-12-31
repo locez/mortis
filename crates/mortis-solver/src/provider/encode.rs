@@ -761,7 +761,8 @@ impl PortageProvider<'_> {
     }
 
     /// Recursively checks whether a grounded dependency expression is currently
-    /// satisfied in `self.data.vdb` alone (never falling back to `data.repos`).
+    /// satisfied in `self.universe.vdb` alone (never falling back to
+    /// `self.universe.repos`).
     pub(super) fn is_expr_satisfied_in_vdb(&self, expr: &GroundedExpr) -> bool {
         match expr {
             GroundedExpr::Atom(atom) => {

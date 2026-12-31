@@ -378,10 +378,12 @@ pub struct PreservedLibTargetDto {
 
 impl RepoIndexDto {
     pub(super) fn from_index(idx: &RepoIndex) -> Self {
-        let mut uncached: Vec<UncachedEbuildDto> = idx
-            .uncached_by_cpn
-            .values()
-            .flat_map(|items| items.iter())
+        let mut cpn_buckets: Vec<(&Cpn, &Vec<UncachedEbuild>)> =
+            idx.uncached_by_cpn.iter().collect();
+        cpn_buckets.sort_by_key(|(a, _)| *a);
+        let uncached: Vec<UncachedEbuildDto> = cpn_buckets
+            .into_iter()
+            .flat_map(|(_, items)| items.iter())
             .map(|u| UncachedEbuildDto {
                 repo: u.repo.clone(),
                 repo_location: path_to_str(&u.repo_location),
@@ -389,7 +391,6 @@ impl RepoIndexDto {
                 ebuild_path: path_to_str(&u.ebuild_path),
             })
             .collect();
-        uncached.sort_by(|a, b| a.cpv.cmp(&b.cpv).then_with(|| a.repo.cmp(&b.repo)));
         Self {
             packages: idx.packages.iter().map(RepoPkgDto::from_pkg).collect(),
             uncached,

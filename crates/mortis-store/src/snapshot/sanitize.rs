@@ -11,12 +11,18 @@
 //!    cross-root `ROOT != /` fidelity) unless [`SnapshotSanitizeOptions::raw_paths`]
 //!    is explicitly enabled.
 
+#[path = "sanitize_paths.rs"]
+mod paths;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::PathBuf;
 
-use crate::config::PortageConfig;
-use crate::sys::redact::{sanitize_url_for_snapshot, scrub_embedded_urls};
+use crate::config::{PortageConfig, is_subsequence};
 
+use self::paths::{
+    PathScrubber, is_non_empty_eprefix, sanitize_path_segment, sanitize_uri_or_local,
+    scrub_pkg_uri_field, unique_slug,
+};
 use super::ResolveSnapshot;
 
 /// Controls optional aspects of [`sanitize_snapshot`].
@@ -44,9 +50,9 @@ pub fn sanitize_snapshot(
 
     sanitize_config(&mut out.config, &dynamic_expand, &scrubber, opts.raw_paths);
     sanitize_repos(&mut out.repos, &scrubber, opts.raw_paths);
-    sanitize_vdb(&mut out.vdb, &scrubber);
+    sanitize_vdb(&mut out.vdb, &scrubber, opts.raw_paths);
     if let Some(broot_vdb) = out.broot_vdb.as_mut() {
-        sanitize_vdb(broot_vdb, &scrubber);
+        sanitize_vdb(broot_vdb, &scrubber, opts.raw_paths);
     }
     sanitize_binpkgs(&mut out.binpkgs, &dynamic_expand, &scrubber, opts.raw_paths);
     for atoms in out.expanded_sets.values_mut() {
@@ -67,11 +73,11 @@ fn sanitize_config(
     scrubber: &PathScrubber,
     raw_paths: bool,
 ) {
-    // 1. Never serialize GnuPG dirs or raw `/etc/portage/env/*` file contents.
+    // 1. Never serialize GnuPG dirs.
     cfg.gpg_dir = None;
-    cfg.env_file_sources.clear();
 
-    // 2. Sanitize repos (URLs, sync opts, OpenPGP key path, sync_user, location).
+    // 2. Sanitize repos (URLs, OpenPGP key path, sync_user, location).
+    // Phase 1 never executes sync, so clear all sync extra opts fail-closed.
     let mut used_repo_slugs = BTreeSet::new();
     for (idx, repo) in cfg.repos.iter_mut().enumerate() {
         let slug = unique_slug(&repo.name, idx, &mut used_repo_slugs);
@@ -80,9 +86,9 @@ fn sanitize_config(
         if let Some(uri) = repo.sync_uri.as_mut() {
             *uri = sanitize_uri_or_local(uri, &format!("repo-{slug}"), scrubber, raw_paths);
         }
-        sanitize_sync_opts(&mut repo.sync_rsync_extra_opts, scrubber);
-        sanitize_sync_opts(&mut repo.sync_git_clone_extra_opts, scrubber);
-        sanitize_sync_opts(&mut repo.sync_git_pull_extra_opts, scrubber);
+        repo.sync_rsync_extra_opts.clear();
+        repo.sync_git_clone_extra_opts.clear();
+        repo.sync_git_pull_extra_opts.clear();
         if !raw_paths {
             repo.location = PathBuf::from(format!("/repos/{slug}"));
         }
@@ -138,10 +144,30 @@ fn sanitize_config(
     filter_var_map(&mut cfg.make_conf, dynamic_expand, scrubber, raw_paths);
     filter_var_map(&mut cfg.env_overrides, dynamic_expand, scrubber, raw_paths);
     filter_var_map(&mut cfg.vars, dynamic_expand, scrubber, raw_paths);
-    filter_var_map(&mut cfg.env_expand_map, dynamic_expand, scrubber, raw_paths);
     for env_map in cfg.env_files.values_mut() {
         filter_var_map(env_map, dynamic_expand, scrubber, raw_paths);
     }
+    for chain_maps in cfg.env_file_chains.values_mut() {
+        for env_map in chain_maps {
+            filter_var_map(env_map, dynamic_expand, scrubber, raw_paths);
+        }
+    }
+    let differing_chains: Vec<Vec<String>> = cfg
+        .env_file_chains
+        .iter()
+        .filter_map(|(files, maps)| {
+            let standalone: Vec<BTreeMap<String, String>> = files
+                .iter()
+                .filter_map(|f| cfg.env_files.get(f).cloned())
+                .collect();
+            (*maps != standalone).then(|| files.clone())
+        })
+        .collect();
+    cfg.env_file_chains.retain(|files, _| {
+        differing_chains
+            .iter()
+            .any(|k| k == files || is_subsequence(k, files))
+    });
     for (idx, profile) in cfg.profiles.iter_mut().enumerate() {
         filter_var_map(
             &mut profile.make_defaults,
@@ -165,8 +191,10 @@ fn sanitize_config(
         cfg.config_root = PathBuf::from("/");
         cfg.root = PathBuf::from(scrubber.logical_root);
         cfg.broot = cfg.broot.as_ref().map(|_| scrubber.logical_broot.clone());
-        if !cfg.eprefix.trim().is_empty() {
+        if is_non_empty_eprefix(&cfg.eprefix) {
             cfg.eprefix = scrubber.logical_eprefix.to_owned();
+        } else {
+            cfg.eprefix.clear();
         }
         cfg.distdir = PathBuf::from("/distfiles");
         cfg.pkgdir = PathBuf::from("/binpkgs");
@@ -180,6 +208,9 @@ fn sanitize_config(
     }
 
     // 7. Scrub embedded URLs and leaked host path prefixes from sets & warnings.
+    // Raw `sets_conf` is unused in Phase 1; configured/multiset `fields` keep
+    // strictly Phase-1 pure-evaluation keys (fail-closed against plugin secrets
+    // and private host paths).
     for entry in &mut cfg.sets.preserved_rebuild {
         for p in &mut entry.paths {
             *p = scrubber.scrub_text(p);
@@ -188,34 +219,50 @@ fn sanitize_config(
     if let Some(err) = cfg.sets.preserved_rebuild_error.as_mut() {
         *err = scrubber.scrub_text(err);
     }
-    for section in cfg.sets.sets_conf.values_mut() {
-        for v in section.values_mut() {
-            *v = scrubber.scrub_text(v);
-        }
-    }
+    cfg.sets.sets_conf.clear();
     for cs in cfg.sets.configured_sets.values_mut() {
-        for v in cs.fields.values_mut() {
-            *v = scrubber.scrub_text(v);
-        }
+        sanitize_set_fields(&mut cs.fields, scrubber);
     }
     for ms in cfg.sets.multiset_configs.values_mut() {
-        for v in ms.fields.values_mut() {
-            *v = scrubber.scrub_text(v);
-        }
+        sanitize_set_fields(&mut ms.fields, scrubber);
     }
     for w in &mut cfg.warnings {
         *w = scrubber.scrub_text(w);
     }
 }
 
+fn sanitize_set_fields(fields: &mut BTreeMap<String, String>, scrubber: &PathScrubber) {
+    fields.retain(|k, _| is_allowlisted_set_field(k));
+    for v in fields.values_mut() {
+        *v = scrubber.scrub_text(v);
+    }
+}
+
+fn is_allowlisted_set_field(key: &str) -> bool {
+    matches!(
+        key,
+        "variable"
+            | "includes"
+            | "excludes"
+            | "excludes_output"
+            | "metadata-source"
+            | "packages"
+            | "category"
+            | "categories"
+            | "repository"
+            | "only_visible"
+            | "name_pattern"
+            | "greedy"
+            | "world-candidate"
+            | "multiset"
+            | "name"
+    )
+}
+
 fn sanitize_repos(repos: &mut crate::cache::RepoIndex, scrubber: &PathScrubber, raw_paths: bool) {
     for pkg in &mut repos.packages {
-        if pkg.src_uri.contains("://") {
-            pkg.src_uri = scrub_embedded_urls(&pkg.src_uri);
-        }
-        if pkg.homepage.contains("://") {
-            pkg.homepage = scrub_embedded_urls(&pkg.homepage);
-        }
+        scrub_pkg_uri_field(&mut pkg.src_uri, scrubber, raw_paths);
+        scrub_pkg_uri_field(&mut pkg.homepage, scrubber, raw_paths);
     }
     if !raw_paths {
         for items in repos.uncached_by_cpn.values_mut() {
@@ -236,11 +283,9 @@ fn sanitize_repos(repos: &mut crate::cache::RepoIndex, scrubber: &PathScrubber, 
     }
 }
 
-fn sanitize_vdb(vdb: &mut crate::vdb::VdbIndex, scrubber: &PathScrubber) {
+fn sanitize_vdb(vdb: &mut crate::vdb::VdbIndex, scrubber: &PathScrubber, raw_paths: bool) {
     for pkg in &mut vdb.packages {
-        if pkg.homepage.contains("://") {
-            pkg.homepage = scrub_embedded_urls(&pkg.homepage);
-        }
+        scrub_pkg_uri_field(&mut pkg.homepage, scrubber, raw_paths);
     }
     for w in &mut vdb.warnings {
         *w = scrubber.scrub_text(w);
@@ -319,112 +364,15 @@ fn sanitize_elf(elf: &mut super::elf::ElfLinkageSnapshot, scrubber: &PathScrubbe
         .collect();
 }
 
-fn sanitize_uri_or_local(
-    raw: &str,
-    slug: &str,
-    scrubber: &PathScrubber,
-    raw_paths: bool,
-) -> String {
-    let scrubbed = scrubber.scrub_text(&sanitize_url_for_snapshot(raw));
-    if raw_paths {
-        return scrubbed;
-    }
-    let trimmed = scrubbed.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
-        return format!("file:///redacted-local/{slug}");
-    }
-    if !trimmed.contains("://")
-        && (trimmed.starts_with('/') || trimmed.starts_with("./") || trimmed.starts_with("../"))
-    {
-        return format!("/redacted-local/{slug}");
-    }
-    scrubbed
-}
-
-fn is_sensitive_sync_value(raw: &str) -> bool {
-    let lower = raw.to_ascii_lowercase();
-    lower.contains("extraheader")
-        || lower.contains("credential.")
-        || lower.contains("sshcommand")
-        || lower.contains("cookiefile")
-        || lower.contains("askpass")
-        || lower.contains("sslkey")
-        || lower.contains("password=")
-        || lower.contains("token=")
-        || lower.contains("secret=")
-        || lower.contains("auth=")
-        || lower.contains("bearer")
-}
-
-fn sanitize_sync_opts(opts: &mut Vec<String>, scrubber: &PathScrubber) {
-    let raw = std::mem::take(opts);
-    let mut cleaned = Vec::with_capacity(raw.len());
-    let mut i = 0usize;
-    while i < raw.len() {
-        let opt = &raw[i];
-        let lower = opt.to_ascii_lowercase();
-
-        // Flag + value pair that always carries auth/SSH/header secrets.
-        if matches!(
-            lower.as_str(),
-            "--password-file" | "-e" | "--rsh" | "--header"
-        ) {
-            i += if i + 1 < raw.len() { 2 } else { 1 };
-            continue;
-        }
-
-        // Attached `--flag=val` or `-e<cmd>` forms for auth/SSH/header flags.
-        if lower.starts_with("--password-file=")
-            || lower.starts_with("--rsh=")
-            || lower.starts_with("--header=")
-            || (lower.starts_with("-e") && opt.len() > 2 && !lower.starts_with("--"))
-        {
-            i += 1;
-            continue;
-        }
-
-        // Git `-c <key=val>` / `--config <key=val>` pair: keep or drop BOTH together.
-        if lower == "-c" || lower == "--config" {
-            if let Some(next) = raw.get(i + 1) {
-                if !is_sensitive_sync_value(next) {
-                    cleaned.push(opt.clone());
-                    cleaned.push(scrubber.scrub_text(next));
-                }
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-
-        // Attached `-c<key=val>` or `--config=<key=val>` form.
-        if let Some(rest) = opt
-            .strip_prefix("-c")
-            .filter(|r| !r.is_empty() && !opt.starts_with("--"))
-            .or_else(|| opt.strip_prefix("--config="))
-        {
-            if !is_sensitive_sync_value(rest) {
-                cleaned.push(scrubber.scrub_text(opt));
-            }
-            i += 1;
-            continue;
-        }
-
-        if is_sensitive_sync_value(opt) {
-            i += 1;
-            continue;
-        }
-
-        cleaned.push(scrubber.scrub_text(opt));
-        i += 1;
-    }
-    *opts = cleaned;
-}
-
 fn collect_dynamic_use_expand_vars(snap: &ResolveSnapshot) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut ingest = |map: &BTreeMap<String, String>| {
-        for key in ["USE_EXPAND", "USE_EXPAND_UNPREFIXED"] {
+        for key in [
+            "USE_EXPAND",
+            "USE_EXPAND_UNPREFIXED",
+            "USE_EXPAND_HIDDEN",
+            "USE_EXPAND_IMPLICIT",
+        ] {
             if let Some(raw) = map.get(key) {
                 for tok in raw.split_whitespace() {
                     let clean = tok.trim_start_matches('-');
@@ -439,6 +387,14 @@ fn collect_dynamic_use_expand_vars(snap: &ResolveSnapshot) -> BTreeSet<String> {
     ingest(&snap.config.make_conf);
     ingest(&snap.config.env_overrides);
     ingest(&snap.config.vars);
+    for m in snap.config.env_files.values() {
+        ingest(m);
+    }
+    for chain in snap.config.env_file_chains.values() {
+        for m in chain {
+            ingest(m);
+        }
+    }
     for p in &snap.config.profiles {
         ingest(&p.make_defaults);
     }
@@ -457,11 +413,12 @@ fn filter_var_map(
 ) {
     map.retain(|k, _| !is_denied_var(k) && is_allowlisted_var(k, dynamic_expand));
     for (k, v) in map.iter_mut() {
-        if !raw_paths
-            && matches!(k.as_str(), "EPREFIX" | "PORTAGE_OVERRIDE_EPREFIX")
-            && !v.trim().is_empty()
-        {
-            *v = scrubber.logical_eprefix.to_owned();
+        if !raw_paths && matches!(k.as_str(), "EPREFIX" | "PORTAGE_OVERRIDE_EPREFIX") {
+            if is_non_empty_eprefix(v) {
+                *v = scrubber.logical_eprefix.to_owned();
+            } else {
+                v.clear();
+            }
         } else {
             *v = scrubber.scrub_text(v);
         }
@@ -530,6 +487,7 @@ fn is_allowlisted_var(key: &str, dynamic_expand: &BTreeSet<String>) -> bool {
             | "CHOST"
             | "PORTAGE_ARCHLIST"
             | "ARCH"
+            | "ALLOW_TEST"
             | "EMERGE_DEFAULT_OPTS"
             | "INSTALL_MASK"
             | "PKG_INSTALL_MASK"
@@ -542,287 +500,27 @@ fn is_allowlisted_var(key: &str, dynamic_expand: &BTreeSet<String>) -> bool {
             | "LD_LIBRARY_PATH"
             | "DEFAULT_ABI"
             | "MULTILIB_ABIS"
+            | "ACCEPT_KEYWORDS"
+            | "ACCEPT_LICENSE"
+            | "ACCEPT_PROPERTIES"
+            | "ACCEPT_RESTRICT"
+            | "ACCEPT_CHOSTS"
+            | "CONFIG_PROTECT"
+            | "CONFIG_PROTECT_MASK"
+            | "USE_EXPAND"
+            | "USE_EXPAND_HIDDEN"
+            | "USE_EXPAND_IMPLICIT"
+            | "USE_EXPAND_UNPREFIXED"
+            | "ABI"
     ) {
         return true;
     }
-    if key.starts_with("ACCEPT_")
-        || key.starts_with("USE_EXPAND")
-        || key.starts_with("ABI")
+    if key.starts_with("USE_EXPAND_VALUES_")
+        || key.starts_with("ABI_")
         || key.starts_with("CPU_FLAGS_")
-        || key.starts_with("CONFIG_PROTECT")
         || key.starts_with("CHOST_")
     {
         return true;
     }
     dynamic_expand.contains(key)
-}
-
-struct PathScrubber {
-    raw_paths: bool,
-    logical_root: &'static str,
-    logical_eprefix: &'static str,
-    logical_broot: PathBuf,
-    repo_logical_paths: BTreeMap<String, PathBuf>,
-    /// `(host_prefix, logical_replacement)` sorted longest-prefix-first.
-    replacements: Vec<(String, String)>,
-}
-
-impl PathScrubber {
-    fn from_snapshot(snap: &ResolveSnapshot, raw_paths: bool) -> Self {
-        let cfg = &snap.config;
-        let cross_root = is_cross_root(cfg) || snap.broot_vdb.is_some();
-        let logical_root = if cross_root { "/target-root" } else { "/" };
-        let has_eprefix = !cfg.eprefix.trim().is_empty()
-            || cfg
-                .vars
-                .get("EPREFIX")
-                .is_some_and(|v| !v.trim().is_empty())
-            || cfg
-                .env_overrides
-                .get("PORTAGE_OVERRIDE_EPREFIX")
-                .is_some_and(|v| !v.trim().is_empty());
-        let logical_eprefix = if has_eprefix { "/eprefix" } else { "" };
-        let logical_broot = if cross_root {
-            PathBuf::from("/broot")
-        } else if !logical_eprefix.is_empty() {
-            PathBuf::from(logical_eprefix)
-        } else {
-            PathBuf::from("/")
-        };
-
-        let mut repo_logical_paths = BTreeMap::new();
-        let mut replacements: Vec<(String, String)> = Vec::new();
-
-        let mut push_path = |host: &Path, replacement: String| {
-            let s = normalize_prefix_str(host);
-            if s.len() > 1 {
-                replacements.push((s, replacement));
-            }
-        };
-
-        let mut used_repo_slugs = BTreeSet::new();
-        for (idx, repo) in cfg.repos.iter().enumerate() {
-            let slug = unique_slug(&repo.name, idx, &mut used_repo_slugs);
-            let logical = format!("/repos/{slug}");
-            repo_logical_paths.insert(repo.name.clone(), PathBuf::from(&logical));
-            push_path(&repo.location, logical);
-            if let Some(key_path) = repo.sync_openpgp_key_path.as_deref() {
-                push_path(key_path, "<redacted-key-path>".to_owned());
-            }
-        }
-
-        let mut used_binrepo_slugs = BTreeSet::new();
-        for (idx, br) in cfg.binrepos.iter().enumerate() {
-            if let Some(loc) = br.location.as_deref() {
-                let slug = unique_slug(&br.name, idx, &mut used_binrepo_slugs);
-                push_path(loc, format!("/binhosts/{slug}"));
-            }
-        }
-
-        if let Some(gpg) = cfg.gpg_dir.as_deref() {
-            push_path(gpg, "<redacted-gpg-dir>".to_owned());
-        }
-        push_path(&cfg.distdir, "/distfiles".to_owned());
-        push_path(&cfg.pkgdir, "/binpkgs".to_owned());
-        for (idx, d) in cfg.ro_distdirs.iter().enumerate() {
-            push_path(d, format!("/ro-distfiles/{idx}"));
-        }
-        for (idx, p) in cfg.profiles.iter().enumerate() {
-            push_path(&p.path, format!("/profiles/{idx}"));
-        }
-        for (name, meta) in &cfg.sets.custom_set_meta {
-            push_path(
-                &meta.path,
-                format!("/etc/portage/sets/{}", sanitize_path_segment(name)),
-            );
-        }
-        if let Some(broot) = cfg.broot.as_deref() {
-            push_path(broot, logical_broot.to_string_lossy().into_owned());
-        }
-        if !cfg.eprefix.trim().is_empty() {
-            push_path(Path::new(cfg.eprefix.trim()), "/eprefix".to_owned());
-        }
-        for map in [
-            &cfg.env_overrides,
-            &cfg.vars,
-            &cfg.make_conf,
-            &cfg.make_globals,
-        ] {
-            for key in ["EPREFIX", "PORTAGE_OVERRIDE_EPREFIX"] {
-                if let Some(ep) = map.get(key).map(|s| s.trim()).filter(|s| s.len() > 1) {
-                    push_path(Path::new(ep), "/eprefix".to_owned());
-                }
-            }
-        }
-        push_path(&cfg.root, logical_root.to_owned());
-        push_path(&cfg.config_root, "/".to_owned());
-
-        // Also scrub `$HOME` from config maps AND ambient process environment.
-        for map in [&cfg.env_overrides, &cfg.vars, &cfg.make_conf] {
-            if let Some(home) = map.get("HOME").map(|s| s.trim()).filter(|s| s.len() > 1) {
-                push_path(Path::new(home), "/home/redacted".to_owned());
-            }
-        }
-        if !raw_paths
-            && let Ok(home) = std::env::var("HOME")
-            && home.trim().len() > 1
-        {
-            push_path(Path::new(home.trim()), "/home/redacted".to_owned());
-        }
-
-        // Longest host prefix first so nested paths match before their parent.
-        replacements.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-        replacements.dedup_by(|a, b| a.0 == b.0);
-
-        Self {
-            raw_paths,
-            logical_root,
-            logical_eprefix,
-            logical_broot,
-            repo_logical_paths,
-            replacements,
-        }
-    }
-
-    fn repo_location(&self, repo_name: &str) -> Option<PathBuf> {
-        self.repo_logical_paths.get(repo_name).cloned()
-    }
-
-    fn scrub_text(&self, raw: &str) -> String {
-        let mut s = scrub_embedded_urls(raw);
-        if self.raw_paths || self.replacements.is_empty() {
-            return s;
-        }
-        for (host, logical) in &self.replacements {
-            if !s.contains(host.as_str()) {
-                continue;
-            }
-            s = replace_path_prefix(&s, host, logical);
-        }
-        s
-    }
-}
-
-fn replace_path_prefix(text: &str, host: &str, logical: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(pos) = rest.find(host) {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos + host.len()..];
-        let boundary_ok = after.is_empty()
-            || matches!(
-                after.as_bytes()[0],
-                b'/' | b':'
-                    | b' '
-                    | b'\t'
-                    | b'\n'
-                    | b'\r'
-                    | b'\''
-                    | b'"'
-                    | b')'
-                    | b']'
-                    | b','
-                    | b';'
-            );
-        if boundary_ok {
-            if logical == "/" && after.starts_with('/') {
-                // Avoid collapsing `/host/etc` into `//etc`.
-            } else {
-                out.push_str(logical);
-            }
-        } else {
-            out.push_str(host);
-        }
-        rest = after;
-    }
-    out.push_str(rest);
-    out
-}
-
-fn normalize_prefix_str(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    let trimmed = raw.trim().trim_end_matches('/');
-    if trimmed.is_empty() {
-        "/".to_owned()
-    } else {
-        trimmed.to_owned()
-    }
-}
-
-fn normalize_abs(path: &Path) -> PathBuf {
-    let raw = path.to_string_lossy();
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return PathBuf::from("/");
-    }
-    let mut out = PathBuf::new();
-    for comp in Path::new(trimmed).components() {
-        match comp {
-            Component::Prefix(p) => out.push(p.as_os_str()),
-            Component::RootDir => out.push("/"),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(seg) => out.push(seg),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from("/")
-    } else {
-        out
-    }
-}
-
-fn is_cross_root(config: &PortageConfig) -> bool {
-    let eroot = normalize_abs(&config.eroot());
-    if let Some(explicit) = config
-        .broot
-        .as_deref()
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        return normalize_abs(explicit) != eroot;
-    }
-    if normalize_abs(&config.root) == Path::new("/") {
-        return false;
-    }
-    let broot = if let Some(host_ep) = config
-        .env_overrides
-        .get("PORTAGE_OVERRIDE_EPREFIX")
-        .map(|s| s.trim().trim_matches('/'))
-        .filter(|s| !s.is_empty())
-    {
-        normalize_abs(&Path::new("/").join(host_ep))
-    } else {
-        PathBuf::from("/")
-    };
-    eroot != broot
-}
-
-fn sanitize_path_segment(raw: &str) -> String {
-    let s: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if s.is_empty() || s == "." || s == ".." {
-        "unnamed".to_owned()
-    } else {
-        s
-    }
-}
-
-fn unique_slug(raw: &str, idx: usize, used: &mut BTreeSet<String>) -> String {
-    let base = sanitize_path_segment(raw);
-    if used.insert(base.clone()) {
-        return base;
-    }
-    let alt = format!("{base}-{idx}");
-    used.insert(alt.clone());
-    alt
 }

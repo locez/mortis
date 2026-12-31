@@ -18,6 +18,7 @@
 
 pub(crate) mod dynamic;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
@@ -36,9 +37,9 @@ use crate::model::DepClass;
 use crate::policy::routing::parse_eapi_num;
 use crate::policy::visibility::{
     EbuildVisibilityInput, VdbVisibilityInput, VisibilityCtx, VisibilityMode, VisibilityTarget,
-    eapi_pre5_implicit_flag, eval_visibility,
+    eval_visibility,
 };
-use crate::provider::broot::{BrootResolver, broot_eroot};
+use crate::provider::broot::BrootResolver;
 use crate::provider::exclude::accept_chosts_from_config;
 use crate::provider::host_arch_from_config;
 use crate::updates::{
@@ -107,7 +108,7 @@ impl VdbVisibility {
 /// (`PROJ-01..05`). Zero disk, network, or subprocess I/O.
 #[derive(Debug)]
 pub(crate) struct PortageUniverse<'a> {
-    pub(crate) config: &'a PortageConfig,
+    pub(crate) config: Cow<'a, PortageConfig>,
     pub(crate) repos: &'a RepoIndex,
     pub(crate) vdb: &'a VdbIndex,
     pub(crate) binpkgs: &'a BinpkgIndex,
@@ -159,20 +160,18 @@ impl<'a> PortageUniverse<'a> {
         elf_linkage: Option<&'a ElfLinkageSnapshot>,
         opts: UniverseOptions,
     ) -> Self {
-        let (evaluator, host_arch) =
+        let config: Cow<'a, PortageConfig> =
             if opts.propagate_binpkg_header && !binpkgs.propagated_header.is_empty() {
                 let mut cfg = config.clone();
                 merge_packages_header_iuse_vars(&binpkgs.propagated_header, &mut cfg.vars);
-                let arch = host_arch_from_config(&cfg).map(str::to_owned);
-                (UseEvaluator::new(&cfg), arch)
+                Cow::Owned(cfg)
             } else {
-                (
-                    UseEvaluator::new(config),
-                    host_arch_from_config(config).map(str::to_owned),
-                )
+                Cow::Borrowed(config)
             };
+        let evaluator = UseEvaluator::new(&config);
+        let host_arch = host_arch_from_config(&config).map(str::to_owned);
 
-        let updates = ScopedUpdates::from_config(config);
+        let updates = ScopedUpdates::from_config(&config);
         let global_updates = updates.for_repo(None);
         let provided_cpvs: Vec<Cpv> = config
             .package_provided
@@ -192,8 +191,12 @@ impl<'a> PortageUniverse<'a> {
             .iter()
             .map(|b| (b.name.clone(), b.priority))
             .collect();
-        let accept_chosts = accept_chosts_from_config(config);
-        let broot = broot_vdb.map(|bv| BrootResolver::new(broot_eroot(config), bv, &updates));
+        let accept_chosts = accept_chosts_from_config(&config);
+        let broot = config
+            .is_cross_root()
+            .then_some(broot_vdb)
+            .flatten()
+            .map(|bvdb| BrootResolver::new(config.broot_eroot(), bvdb, &updates));
 
         Self {
             config,
@@ -244,7 +247,7 @@ impl<'a> PortageUniverse<'a> {
 
     /// Returns `true` when cross-root host `BROOT` resolution is active (`PROJ-04`).
     pub(crate) fn is_cross_root(&self) -> bool {
-        self.broot.is_some()
+        self.config.is_cross_root()
     }
 
     /// Returns the host `BROOT` resolver when cross-root mode is active (`PROJ-04`).
@@ -281,30 +284,21 @@ impl<'a> PortageUniverse<'a> {
             .effective_vdb_cpv_slot(&self.vdb.packages[vdb_idx])
     }
 
-    /// Returns the physical on-disk CPV for `vdb.packages[vdb_idx]` (`PROJ-01`).
-    #[allow(dead_code)]
-    pub(crate) fn physical_vdb_cpv(&self, vdb_idx: usize) -> &Cpv {
-        &self.vdb.packages[vdb_idx].cpv
-    }
-
-    /// Looks up the precomputed `USER_PATCHES` SHA-256 digest for `binpkg_idx`
-    /// purely from [`ResolveSnapshot::user_patch_digests`] (zero disk I/O).
-    pub(crate) fn user_patch_digest(
-        &self,
-        binpkg_idx: usize,
-        eff_cpv: &Cpv,
-        eff_slot: &str,
-    ) -> &str {
-        let Some(map) = self.user_patch_digests else {
-            return "";
-        };
-        if let Some(d) = map.get(&(eff_cpv.clone(), eff_slot.to_owned())) {
-            return d.as_str();
-        }
-        let raw = &self.binpkgs.packages[binpkg_idx];
-        map.get(&(raw.cpv.clone(), raw.slot.slot.clone()))
-            .map(String::as_str)
-            .unwrap_or("")
+    /// Looks up the precomputed `USER_PATCHES` SHA-256 digest for
+    /// `(eff_cpv, eff_slot)` purely from [`ResolveSnapshot::user_patch_digests`]
+    /// (zero disk I/O).
+    ///
+    /// Returns `None` when user-patch digests were not collected in Phase 0
+    /// (e.g. non-binpkg solves where `dag/graph.rs` probes local binpkgs for
+    /// `-k` cycle hints). When collected, strictly queries the post-move
+    /// `(eff_cpv, eff_slot)` key without falling back to pre-move physical CPVs.
+    pub(crate) fn user_patch_digest(&self, eff_cpv: &Cpv, eff_slot: &str) -> Option<&str> {
+        let map = self.user_patch_digests?;
+        Some(
+            map.get(&(eff_cpv.clone(), eff_slot.to_owned()))
+                .map(String::as_str)
+                .unwrap_or(""),
+        )
     }
 
     /// Lazily computes and memoizes the `--dynamic-deps=y` live ebuild
@@ -317,7 +311,10 @@ impl<'a> PortageUniverse<'a> {
             return cached.clone();
         }
         let vdb = &self.vdb.packages[vdb_idx];
-        let vdb_repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());
+        if vdb.repo.is_empty() {
+            return None;
+        }
+        let vdb_repo = Some(vdb.repo.as_str());
         let (eff_cpv, _) = self.updates.effective_vdb_cpv_slot(vdb);
         let computed = self
             .repos
@@ -377,7 +374,6 @@ impl<'a> PortageUniverse<'a> {
             eapi_num = parse_eapi_num(&sub.eapi);
         }
         let built = Rc::new(compute_built_use_sets(
-            self.config,
             &self.evaluator,
             eapi_num,
             &vdb.iuse,
@@ -513,7 +509,6 @@ impl<'a> PortageUniverse<'a> {
 
     fn pure_visibility_ctx(&self) -> VisibilityCtx<'_> {
         VisibilityCtx {
-            config: self.config,
             evaluator: &self.evaluator,
             filters: None,
             accept_chosts: &self.accept_chosts,
@@ -528,22 +523,21 @@ impl<'a> PortageUniverse<'a> {
 /// Canonical `PROJ-03` built-package `IUSE_EFFECTIVE` and enabled `USE`
 /// recomputation shared across VDB, host `BROOT` VDB, and binary packages:
 ///
-/// `iuse_effective = profile_iuse_effective ∪ explicit_IUSE ∪ (EAPI >= 5 ? built_USE : pre5_implicit_in_built_USE)`
+/// - EAPI >= 5: `profile_iuse_effective ∪ explicit_IUSE ∪ built_USE`
+/// - EAPI < 5: `eapi_pre5_iuse_implicit ∪ explicit_IUSE ∪ (built_USE ∩ is_eapi_pre5_iuse_implicit)`
 ///
 /// Always ignores stale on-disk `IUSE_EFFECTIVE`, preserves `enabled ⊆ iuse_effective`,
-/// and gates EAPI < 5 implicit flags identically across SAT and `depclean`.
+/// and delegates EAPI < 5 implicit flags strictly to [`UseEvaluator`].
 pub(crate) fn compute_built_use_sets(
-    config: &PortageConfig,
     evaluator: &UseEvaluator,
     eapi_num: u32,
     iuse: &[IuseEntry],
     use_enabled: &BTreeSet<String>,
 ) -> VdbEffectiveUse {
     let explicit: BTreeSet<String> = iuse.iter().map(|e| e.flag.clone()).collect();
-    let mut iuse_effective = evaluator.profile_iuse_effective().clone();
-    iuse_effective.extend(explicit.iter().cloned());
-
     if eapi_num >= 5 {
+        let mut iuse_effective = evaluator.profile_iuse_effective().clone();
+        iuse_effective.extend(explicit.iter().cloned());
         iuse_effective.extend(use_enabled.iter().cloned());
         VdbEffectiveUse {
             iuse: explicit,
@@ -551,14 +545,11 @@ pub(crate) fn compute_built_use_sets(
             enabled: use_enabled.clone(),
         }
     } else {
-        iuse_effective.insert("build".to_owned());
-        iuse_effective.insert("bootstrap".to_owned());
-        if let Some(arch) = config.var("ARCH").map(str::trim).filter(|s| !s.is_empty()) {
-            iuse_effective.insert(arch.to_owned());
-        }
+        let mut iuse_effective = evaluator.eapi_pre5_iuse_implicit().clone();
+        iuse_effective.extend(explicit.iter().cloned());
         let mut enabled = BTreeSet::new();
         for flag in use_enabled {
-            if iuse_effective.contains(flag) || eapi_pre5_implicit_flag(config, evaluator, flag) {
+            if iuse_effective.contains(flag) || evaluator.is_eapi_pre5_iuse_implicit(flag) {
                 iuse_effective.insert(flag.clone());
                 enabled.insert(flag.clone());
             }

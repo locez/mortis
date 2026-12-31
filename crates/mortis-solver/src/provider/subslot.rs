@@ -2,24 +2,26 @@
 //! preservation, lazy `Condition` construction, and installed `virtual/libc`
 //! discovery.
 
+#[path = "subslot_prune.rs"]
+mod prune;
+
 use std::collections::{HashMap, HashSet};
 
 use mortis_pms::{Blocker, Cpn, DepAtom, DepExpr, SlotDep, Version, parse_dep_expr};
-use mortis_store::vdb::VdbIndex;
 use resolvo::{
-    Condition, ConditionId, ConditionalRequirement, DenseIndex, Interner, LogicalOperator, NameId,
-    Requirement, SolvableId, VersionSetId,
+    Condition, ConditionId, ConditionalRequirement, Interner, LogicalOperator, Requirement,
+    SolvableId, VersionSetId,
 };
 
-use super::super::policy::disposition::BeatsVdbQuery;
-use super::{CandidateMeta, PortageProvider, SolvableEntry};
+pub(super) use self::prune::{collect_installed_libc_cpns, strip_built_slot_operator_deps};
+use super::{CandidateMeta, PortageProvider};
 use crate::intern::VersionSetKey;
 use crate::model::{
     DepClass, GroundedAtom, GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi,
 };
 use crate::policy::routing::{DepRouteCtx, SolvableKind, parse_eapi_num, route_dep_class};
 use crate::universe::PortageUniverse;
-use crate::updates::{IndexedUpdates, ScopedUpdates, rewrite_dep_expr};
+use crate::updates::{IndexedUpdates, rewrite_dep_expr};
 
 /// One concrete bound `:slot/subslot=` dependency atom on a target `(Cpn, Slot)`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -368,15 +370,15 @@ pub(super) fn collect_subslot_bindings(
         let vdb_updates = universe.updates.for_repo(vdb_repo);
         let vdb_use = universe.effective_vdb_use(vdb_idx);
         let mut seen: HashSet<Vec<Vec<BoundSubslotDep>>> = HashSet::new();
-        let eapi_num = parse_eapi_num(&vdb.eapi);
-        let raws = [
-            (DepClass::Rdepend, &vdb.rdepend),
-            (DepClass::Pdepend, &vdb.pdepend),
-            (DepClass::Idepend, &vdb.idepend),
-            (DepClass::Depend, &vdb.depend),
-            (DepClass::Bdepend, &vdb.bdepend),
-        ];
-        for (class, raw) in raws {
+        let eapi_num = parse_eapi_num(&universe.vdb_effective_eapi(vdb_idx));
+        for class in [
+            DepClass::Rdepend,
+            DepClass::Pdepend,
+            DepClass::Idepend,
+            DepClass::Depend,
+            DepClass::Bdepend,
+        ] {
+            let raw = universe.vdb_effective_dep(vdb_idx, class);
             if !raw.contains('=') || !raw.contains('/') {
                 continue;
             }
@@ -389,12 +391,13 @@ pub(super) fn collect_subslot_bindings(
                 deep_active: false,
                 in_complete_graph: false,
                 full_complete_graph: false,
+                removal_action: false,
             })
             .is_target_root()
             {
                 continue;
             }
-            let Ok(mut expr) = parse_dep_expr(raw) else {
+            let Ok(mut expr) = parse_dep_expr(&raw) else {
                 continue;
             };
             rewrite_dep_expr(vdb_updates, &mut expr);
@@ -478,7 +481,7 @@ impl PortageProvider<'_> {
         Some(combined)
     }
 
-    pub(super) fn vdb_has_pending_subslot_upgrade(&self, vdb_idx: usize) -> bool {
+    pub(crate) fn vdb_has_pending_subslot_upgrade(&self, vdb_idx: usize) -> bool {
         let Some(binding_idxs) = self.vdb_bindings_by_idx.get(&vdb_idx) else {
             return false;
         };
@@ -496,12 +499,20 @@ impl PortageProvider<'_> {
                 br.iter().any(|dep| {
                     let dep_key = (dep.dep_cpn.clone(), dep.dep_slot.clone());
                     let same_slot_pending = dep.has_other_subslot && {
+                        let has_rebuild_flag = self.request.update
+                            || self.request.newrepo
+                            || self.request.newuse
+                            || self.request.changed_use
+                            || self.request.changed_deps
+                            || self.request.changed_slot
+                            || self.rebuilt_binaries_enabled();
+                        let in_dep_scope = (self.request.deep
+                            && self.slot_within_deep_limit(&dep.dep_cpn, &dep.dep_slot))
+                            || self.root_target_slots.contains(&dep_key);
                         let dep_will_upgrade = self.request.empty_tree
+                            || self.preserved_slots.contains(&dep_key)
                             || (!is_selective && self.reinstall_target_slots.contains(&dep_key))
-                            || ((self.request.update || self.request.newrepo)
-                                && ((self.request.deep
-                                    && self.slot_within_deep_limit(&dep.dep_cpn, &dep.dep_slot))
-                                    || self.root_target_slots.contains(&dep_key)));
+                            || (has_rebuild_flag && in_dep_scope);
                         dep_will_upgrade
                             && self
                                 .preferred_visible_subslot(&dep.dep_cpn, &dep.dep_slot)
@@ -576,6 +587,7 @@ impl PortageProvider<'_> {
                     deep_active: false,
                     in_complete_graph: false,
                     full_complete_graph: false,
+                    removal_action: false,
                 })
                 .is_target_root()
             })
@@ -618,6 +630,7 @@ impl PortageProvider<'_> {
                     deep_active: false,
                     in_complete_graph: false,
                     full_complete_graph: false,
+                    removal_action: false,
                 })
                 .is_target_root()
             })
@@ -756,105 +769,6 @@ impl PortageProvider<'_> {
             }
         }
     }
-
-    /// Finds any speculative sub-slot rebuilds whose bound `:=` deps turned out
-    /// satisfied in `solution` (e.g. dep held back by an orphan) and returns
-    /// constraints pinning those slots back to their installed `Vdb` solvable.
-    pub(super) fn find_unneeded_speculative_rebuild_pins(
-        &self,
-        solution: &[SolvableId],
-    ) -> Vec<VersionSetId> {
-        let mut st = self.state.borrow_mut();
-        let mut solved_subslots: HashMap<(Cpn, String), String> = HashMap::new();
-        for &sid in solution {
-            if let Some(m) = st.meta.get(&sid) {
-                solved_subslots.insert(
-                    (m.cpv.cpn(), m.slot.slot.clone()),
-                    m.slot.effective_subslot().to_owned(),
-                );
-            }
-        }
-
-        let mut to_pin: Vec<(NameId, SolvableId)> = Vec::new();
-        for &sid in solution {
-            let Some(cur_meta) = st.meta.get(&sid) else {
-                continue;
-            };
-            if cur_meta.is_vdb {
-                continue;
-            }
-            let name_id = st.arena.solvables[sid.to_index()].name();
-            let Some(slot_cands) = st.slot_candidates.get(&name_id) else {
-                continue;
-            };
-            let Some(vdb_sid) =
-                slot_cands.candidates.iter().copied().find(|s| {
-                    matches!(st.arena.solvables[s.to_index()], SolvableEntry::Vdb { .. })
-                })
-            else {
-                continue;
-            };
-            let Some(vdb_meta) = st.meta.get(&vdb_sid) else {
-                continue;
-            };
-            let SolvableEntry::Vdb { vdb_idx, .. } = st.arena.solvables[vdb_sid.to_index()] else {
-                continue;
-            };
-            let beats_query = BeatsVdbQuery {
-                cand_sid: Some(sid),
-                cand_version: &cur_meta.cpv.version,
-                cand_is_binpkg: cur_meta.is_binpkg,
-                cand_build_time: cur_meta.build_time,
-                vdb_version: &vdb_meta.cpv.version,
-                vdb_build_time: vdb_meta.build_time,
-                highest_visible_ebuild: self.highest_visible_ebuild_for_rebuilt(
-                    &st,
-                    &slot_cands.candidates,
-                    Some(vdb_meta),
-                ),
-                rebuilt_binaries_timestamp: self.request.rebuilt_binaries_timestamp,
-            };
-            if vdb_meta.excluded.is_some()
-                || !vdb_meta
-                    .vdb_disposition
-                    .is_only_speculative_for(&beats_query)
-                || cur_meta.cpv != vdb_meta.cpv
-                || !cur_meta.slot.same_effective(&vdb_meta.slot)
-            {
-                continue;
-            }
-            let any_bound_broken = self.vdb_bindings_by_idx.get(&vdb_idx).is_some_and(|idxs| {
-                idxs.iter()
-                    .any(|&bi| self.subslot_bindings[bi].is_broken(&solved_subslots))
-            });
-            if !any_bound_broken {
-                to_pin.push((name_id, vdb_sid));
-            }
-        }
-
-        to_pin
-            .into_iter()
-            .map(|(name, vdb_sid)| {
-                st.arena.intern_vs(VersionSetKey::PinBranches {
-                    name,
-                    allowed: vec![vdb_sid],
-                })
-            })
-            .collect()
-    }
-}
-
-pub(super) fn strip_built_slot_operator_deps(expr: &mut DepExpr<DepAtom>) {
-    match expr {
-        DepExpr::Item(atom) => {
-            if matches!(atom.slot, Some(SlotDep::SlotSubslotEqual(..))) {
-                atom.slot = None;
-            }
-        }
-        DepExpr::AllOf(items) | DepExpr::AnyOf(items) | DepExpr::UseCond { body: items, .. } => {
-            items.iter_mut().for_each(strip_built_slot_operator_deps);
-        }
-    }
 }
 
 fn exprs_block_meta(exprs: &[GroundedExpr], target: &CandidateMeta) -> bool {
@@ -863,40 +777,4 @@ fn exprs_block_meta(exprs: &[GroundedExpr], target: &CandidateMeta) -> bool {
         GroundedExpr::AllOf(v) => exprs_block_meta(v, target),
         GroundedExpr::AnyOf(_) => false,
     })
-}
-
-/// Collects installed `virtual/libc` provider `Cpn`s from VDB `RDEPEND`
-/// (matching Portage `find_libc_deps(vartree.dbapi, realized=False)`).
-pub(super) fn collect_installed_libc_cpns(vdb: &VdbIndex, updates: &ScopedUpdates) -> HashSet<Cpn> {
-    let mut out = HashSet::new();
-    let Ok(virt_libc) = "virtual/libc".parse::<Cpn>() else {
-        return out;
-    };
-    let Some(idxs) = vdb.by_cpn.get(&virt_libc) else {
-        return out;
-    };
-    for &vi in idxs {
-        let pkg = &vdb.packages[vi];
-        let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
-        if let Ok(mut expr) = parse_dep_expr(&pkg.rdepend) {
-            rewrite_dep_expr(updates.for_repo(pkg_repo), &mut expr);
-            let grounded = ground_dep_expr(&expr, &pkg.use_enabled);
-            collect_non_blocker_cpns(&grounded, &mut out);
-        }
-    }
-    out
-}
-
-fn collect_non_blocker_cpns(exprs: &[GroundedExpr], out: &mut HashSet<Cpn>) {
-    for expr in exprs {
-        match expr {
-            GroundedExpr::Atom(a) if !a.blocker.is_blocker() => {
-                out.insert(a.cpn.clone());
-            }
-            GroundedExpr::AllOf(v) | GroundedExpr::AnyOf(v) => {
-                collect_non_blocker_cpns(v, out);
-            }
-            GroundedExpr::Atom(_) => {}
-        }
-    }
 }

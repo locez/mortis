@@ -11,8 +11,8 @@ use crate::config::{PortageConfig, ProfileNode, RepoProfileRules};
 use super::ProfileDefaults;
 use super::rules::{
     RepoUseTables, RuleTable, UseModifiers, append_repo_if_missing, apply_simple_incremental,
-    expand_colon_syntax, insert_atom_rules_with_options, insert_pair_rules_with_options,
-    stack_atom_lists,
+    apply_strict_use_flags, expand_colon_syntax, insert_atom_rules_with_options,
+    insert_pair_rules_with_options, stack_atom_lists,
 };
 use super::updates::RuleUpdates;
 
@@ -795,4 +795,39 @@ pub(super) fn compile_package_licenses(
         table.push(pat, vals);
     }
     (table, star_global.unwrap_or_default())
+}
+
+/// Computes Portage's profile-level EAPI < 5 implicit `IUSE` set
+/// (`portage/package/ebuild/config.py::_get_implicit_iuse`):
+/// `ARCH` ∪ `PORTAGE_ARCHLIST` ∪ `USE_EXPAND_HIDDEN` values ∪ profile
+/// `use.force` ∪ profile `use.mask` ∪ `{"build", "bootstrap"}`.
+pub(super) fn calc_eapi_pre5_iuse_implicit(
+    arch: Option<&str>,
+    arch_list: &[String],
+    use_expand_hidden_values: &BTreeSet<String>,
+    profile_mods: &[UseModifiers],
+) -> BTreeSet<String> {
+    let mut profile_force = BTreeSet::new();
+    let mut profile_mask = BTreeSet::new();
+    for prof in profile_mods {
+        apply_strict_use_flags(
+            &mut profile_force,
+            prof.force.global.iter().map(String::as_str),
+        );
+        apply_strict_use_flags(
+            &mut profile_mask,
+            prof.mask.global.iter().map(String::as_str),
+        );
+    }
+    let mut out = BTreeSet::new();
+    if let Some(a) = arch {
+        out.insert(a.to_owned());
+    }
+    out.extend(arch_list.iter().cloned());
+    out.extend(use_expand_hidden_values.iter().cloned());
+    out.extend(profile_force);
+    out.extend(profile_mask);
+    out.insert("build".to_owned());
+    out.insert("bootstrap".to_owned());
+    out
 }

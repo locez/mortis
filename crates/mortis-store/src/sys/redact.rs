@@ -18,14 +18,24 @@ pub fn redact_url_credentials(url: &str) -> String {
     format!("{scheme}://{hostport}{}", &rest[auth_end..])
 }
 
+/// Maximum nested-URL recursion depth when scrubbing query/fragment values.
+const MAX_REDACT_DEPTH: usize = 8;
+
 /// Sanitizes `url` for snapshot persistence: strips `userinfo@` credentials AND
-/// redacts sensitive query and fragment parameter values (case-insensitive).
+/// redacts sensitive query and fragment parameter values (case-insensitive),
+/// recursively scrubbing nested `scheme://...` URLs inside non-sensitive values.
 ///
 /// Sensitive parameter names include `token`, `key`, `api_key`, `apikey`,
-/// `secret`, `pass`, `password`, `passwd`, `auth`, `sig`, `signature`,
-/// `access_token`, `private_token`, `session`, `credential`, `x-amz-*`, and
-/// compound names ending with those secret suffixes.
+/// `secret`, `pass`, `password`, `passwd`, `passphrase`, `pwd`, `auth`,
+/// `authtoken`, `authorization`, `cookie`, `sig`, `signature`,
+/// `access_token`, `private_token`, `session`, `credential`,
+/// `awsaccesskeyid`, `x-amz-*`, `x-goog-*`, and compound names ending with
+/// those secret suffixes.
 pub fn sanitize_url_for_snapshot(url: &str) -> String {
+    sanitize_url_for_snapshot_depth(url, 0)
+}
+
+fn sanitize_url_for_snapshot_depth(url: &str, depth: usize) -> String {
     let stripped = redact_url_credentials(url);
     let (before_frag, frag) = match stripped.split_once('#') {
         Some((b, f)) => (b, Some(f)),
@@ -37,19 +47,32 @@ pub fn sanitize_url_for_snapshot(url: &str) -> String {
     };
 
     let mut out = String::with_capacity(stripped.len());
-    out.push_str(base);
+    // Scrub any nested `scheme://...` URLs embedded inside the path portion of
+    // `base` (after authority, e.g. `https://proxy/fetch/https://u:p@corp/`).
+    if depth < MAX_REDACT_DEPTH
+        && let Some((scheme, rest)) = base.split_once("://")
+        && let Some(path_rel) = rest.find('/')
+        && rest[path_rel..].contains("://")
+    {
+        out.push_str(scheme);
+        out.push_str("://");
+        out.push_str(&rest[..path_rel]);
+        out.push_str(&scrub_embedded_urls_depth(&rest[path_rel..], depth + 1));
+    } else {
+        out.push_str(base);
+    }
     if let Some(q) = query {
         out.push('?');
-        redact_kv_segment(q, &mut out);
+        redact_kv_segment(q, &mut out, depth);
     }
     if let Some(f) = frag {
         out.push('#');
         if let Some((frag_prefix, frag_query)) = f.split_once('?') {
-            redact_kv_segment(frag_prefix, &mut out);
+            redact_kv_segment(frag_prefix, &mut out, depth);
             out.push('?');
-            redact_kv_segment(frag_query, &mut out);
+            redact_kv_segment(frag_query, &mut out, depth);
         } else {
-            redact_kv_segment(f, &mut out);
+            redact_kv_segment(f, &mut out, depth);
         }
     }
     out
@@ -58,6 +81,10 @@ pub fn sanitize_url_for_snapshot(url: &str) -> String {
 /// Scans free-form text for embedded `scheme://...` URLs and applies
 /// [`sanitize_url_for_snapshot`] to each occurrence.
 pub fn scrub_embedded_urls(text: &str) -> String {
+    scrub_embedded_urls_depth(text, 0)
+}
+
+fn scrub_embedded_urls_depth(text: &str, depth: usize) -> String {
     if !text.contains("://") {
         return text.to_owned();
     }
@@ -77,6 +104,10 @@ pub fn scrub_embedded_urls(text: &str) -> String {
                 break;
             }
         }
+        // Narrow forward past leading non-alphabetic scheme chars (e.g. `1.https://`, `-https://`).
+        while scheme_start < sep_idx && !bytes[scheme_start].is_ascii_alphabetic() {
+            scheme_start += 1;
+        }
         let valid_scheme = scheme_start < sep_idx && bytes[scheme_start].is_ascii_alphabetic();
         if !valid_scheme {
             out.push_str(&text[cursor..sep_idx + 3]);
@@ -85,8 +116,12 @@ pub fn scrub_embedded_urls(text: &str) -> String {
         }
 
         // Advance forward until whitespace or common surrounding delimiters.
-        // Semicolons inside query/fragment segments (`?a=1;token=xyz`) remain
-        // part of the URL unless followed by whitespace or end-of-string.
+        // Only break on `=` outside query/fragment when the RHS immediately
+        // starts a new `scheme://` (e.g. Git `url.<from>.insteadOf=<to>`),
+        // preserving base64 `=` in passwords and `k=v` path segments.
+        // Only break on `;` when it terminates the URL (end-of-string,
+        // whitespace, or closing delimiter), preserving RFC 3986 path
+        // parameters (`cgit;a=snapshot?api_key=...`) and `;`-separated queries.
         let mut url_end = sep_idx + 3;
         let mut in_query_or_frag = false;
         while url_end < bytes.len() {
@@ -99,11 +134,12 @@ pub fn scrub_embedded_urls(text: &str) -> String {
                     b,
                     b'"' | b'\'' | b'<' | b'>' | b')' | b'(' | b']' | b'[' | b','
                 )
+                || (b == b'=' && !in_query_or_frag && starts_with_scheme_sep(&text[url_end + 1..]))
                 || (b == b';'
-                    && (!in_query_or_frag
-                        || bytes
-                            .get(url_end + 1)
-                            .is_none_or(|nb| nb.is_ascii_whitespace())))
+                    && bytes.get(url_end + 1).is_none_or(|nb| {
+                        nb.is_ascii_whitespace()
+                            || matches!(nb, b'"' | b'\'' | b'>' | b')' | b']' | b',')
+                    }))
             {
                 break;
             }
@@ -111,7 +147,10 @@ pub fn scrub_embedded_urls(text: &str) -> String {
         }
 
         out.push_str(&text[cursor..scheme_start]);
-        out.push_str(&sanitize_url_for_snapshot(&text[scheme_start..url_end]));
+        out.push_str(&sanitize_url_for_snapshot_depth(
+            &text[scheme_start..url_end],
+            depth,
+        ));
         cursor = url_end;
     }
 
@@ -119,26 +158,48 @@ pub fn scrub_embedded_urls(text: &str) -> String {
     out
 }
 
-fn redact_kv_segment(segment: &str, out: &mut String) {
+fn starts_with_scheme_sep(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes[0].is_ascii_alphabetic() {
+        return false;
+    }
+    let mut i = 1usize;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'+' | b'-' | b'.'))
+    {
+        i += 1;
+    }
+    bytes.get(i..i + 3) == Some(b"://")
+}
+
+fn redact_kv_segment(segment: &str, out: &mut String, depth: usize) {
     let mut start = 0usize;
     for (idx, ch) in segment.char_indices() {
         if ch == '&' || ch == ';' {
-            redact_single_kv(&segment[start..idx], out);
+            redact_single_kv(&segment[start..idx], out, depth);
             out.push(ch);
             start = idx + ch.len_utf8();
         }
     }
-    redact_single_kv(&segment[start..], out);
+    redact_single_kv(&segment[start..], out, depth);
 }
 
-fn redact_single_kv(part: &str, out: &mut String) {
-    if let Some((k, _v)) = part.split_once('=') {
+fn redact_single_kv(part: &str, out: &mut String, depth: usize) {
+    if let Some((k, v)) = part.split_once('=')
+        && !k.contains("://")
+    {
         if is_sensitive_param_name(k) {
             out.push_str(k);
             out.push_str("=REDACTED");
+        } else if depth < MAX_REDACT_DEPTH && v.contains("://") {
+            out.push_str(k);
+            out.push('=');
+            out.push_str(&scrub_embedded_urls_depth(v, depth + 1));
         } else {
             out.push_str(part);
         }
+    } else if depth < MAX_REDACT_DEPTH && part.contains("://") {
+        out.push_str(&scrub_embedded_urls_depth(part, depth + 1));
     } else {
         out.push_str(part);
     }
@@ -160,19 +221,49 @@ fn is_sensitive_param_name(raw_key: &str) -> bool {
             | "apikey"
             | "api-key"
             | "secret"
+            | "secretkey"
+            | "accesskey"
+            | "privatekey"
+            | "clientsecret"
+            | "signingkey"
+            | "sessionkey"
+            | "awsaccesskeyid"
+            | "aws_access_key_id"
+            | "aws-access-key-id"
+            | "accesskeyid"
+            | "access_key_id"
+            | "access-key-id"
             | "pass"
             | "password"
             | "passwd"
+            | "passphrase"
+            | "pass_phrase"
+            | "pass-phrase"
+            | "pwd"
             | "auth"
+            | "authtoken"
             | "authorization"
+            | "cookie"
+            | "cookies"
             | "sig"
             | "signature"
             | "access_token"
             | "access-token"
+            | "accesstoken"
             | "private_token"
             | "private-token"
+            | "privatetoken"
             | "refresh_token"
+            | "refresh-token"
+            | "refreshtoken"
             | "id_token"
+            | "id-token"
+            | "idtoken"
+            | "apitoken"
+            | "bearertoken"
+            | "csrftoken"
+            | "xsrftoken"
+            | "sessiontoken"
             | "session"
             | "session_id"
             | "sessionid"
@@ -196,8 +287,14 @@ fn is_sensitive_param_name(raw_key: &str) -> bool {
         "-password",
         "_passwd",
         "-passwd",
+        "_passphrase",
+        "-passphrase",
+        "_pwd",
+        "-pwd",
         "_auth",
         "-auth",
+        "_cookie",
+        "-cookie",
         "_sig",
         "-sig",
         "_signature",
@@ -281,5 +378,85 @@ mod tests {
         assert!(!scrubbed.contains("cred"));
         assert!(!scrubbed.contains("semi_secret"));
         assert!(!scrubbed.contains("frag_secret"));
+    }
+
+    #[test]
+    fn scrub_embedded_urls_handles_prefixed_schemes_nested_urls_git_insteadof_and_extra_params() {
+        // Digit/punctuation-prefixed schemes (`1.https://`, `-https://`).
+        assert_eq!(
+            scrub_embedded_urls(
+                "1.https://alice:pw@m.example/a \"-https://bob:s3@m2.example/b?token=t1\""
+            ),
+            "1.https://m.example/a \"-https://m2.example/b?token=REDACTED\""
+        );
+
+        // Git `-c url.<from>.insteadOf=<to>` stops first URL at `=` outside query/fragment.
+        let git_opt = "-c url.https://github.com/.insteadOf=https://alice:ghp_secret@corp.example/git?authtoken=at1";
+        let scrubbed_git = scrub_embedded_urls(git_opt);
+        assert_eq!(
+            scrubbed_git,
+            "-c url.https://github.com/.insteadOf=https://corp.example/git?authtoken=REDACTED"
+        );
+        assert!(!scrubbed_git.contains("ghp_secret"));
+        assert!(!scrubbed_git.contains("at1"));
+
+        // Nested URL inside non-sensitive query param (`?next=https://...`).
+        let nested =
+            "https://u1:p1@outer.example/login?next=https://alice:pw@corp.example/cb?token=t1&ok=1";
+        let scrubbed_nested = sanitize_url_for_snapshot(nested);
+        assert_eq!(
+            scrubbed_nested,
+            "https://outer.example/login?next=https://corp.example/cb?token=REDACTED&ok=1"
+        );
+        assert!(!scrubbed_nested.contains("u1:p1"));
+        assert!(!scrubbed_nested.contains("alice:pw"));
+        assert!(!scrubbed_nested.contains("t1"));
+
+        // Expanded sensitive param names (no-underscore & AWS S3 v2 variants).
+        let params = "https://cdn.example/f?AWSAccessKeyId=AKIA123&authtoken=at&passphrase=pp&cookie=ck&pwd=pw&accesstoken=acc&secretkey=sk&safe=yes";
+        assert_eq!(
+            sanitize_url_for_snapshot(params),
+            "https://cdn.example/f?AWSAccessKeyId=REDACTED&authtoken=REDACTED&passphrase=REDACTED&cookie=REDACTED&pwd=REDACTED&accesstoken=REDACTED&secretkey=REDACTED&safe=yes"
+        );
+
+        // Red-team Blocker 1: base64 `=` in password, `=` in path, `;` in path.
+        assert_eq!(
+            scrub_embedded_urls("https://oauth2:dG9rZW4=@gitlab.corp.example/gentoo.git"),
+            "https://gitlab.corp.example/gentoo.git"
+        );
+        assert_eq!(
+            scrub_embedded_urls("https://cdn.example/bucket/env=prod/pkg.tar.xz?token=supersecret"),
+            "https://cdn.example/bucket/env=prod/pkg.tar.xz?token=REDACTED"
+        );
+        assert_eq!(
+            scrub_embedded_urls("https://git.example/cgit;a=snapshot?api_key=k123"),
+            "https://git.example/cgit;a=snapshot?api_key=REDACTED"
+        );
+
+        // Red-team SF 3: nested URLs in base path, unkeyed query, unkeyed query with `?token`, and fragment.
+        assert_eq!(
+            sanitize_url_for_snapshot(
+                "https://proxy.example/fetch/https://alice:secret@internal.corp/pkg.tar.xz?token=t1"
+            ),
+            "https://proxy.example/fetch/https://internal.corp/pkg.tar.xz?token=REDACTED"
+        );
+        assert_eq!(
+            sanitize_url_for_snapshot(
+                "https://outer.example/go?https://alice:secret@corp.example/a"
+            ),
+            "https://outer.example/go?https://corp.example/a"
+        );
+        assert_eq!(
+            sanitize_url_for_snapshot(
+                "https://outer.example/go?https://alice:secret@corp.example/a?token=t1"
+            ),
+            "https://outer.example/go?https://corp.example/a?token=REDACTED"
+        );
+        assert_eq!(
+            sanitize_url_for_snapshot(
+                "https://outer.example/go#https://alice:secret@corp.example/a?token=t1"
+            ),
+            "https://outer.example/go#https://corp.example/a?token=REDACTED"
+        );
     }
 }

@@ -170,6 +170,7 @@ impl PortageProvider<'_> {
                 deep_active: false,
                 in_complete_graph: false,
                 full_complete_graph: false,
+                removal_action: false,
             })
             .is_target_root()
             {
@@ -310,7 +311,7 @@ pub(super) fn collect_vdb_reverse_blockers(
         // Fast path: blockers never carry `:=` slot-op bindings, so reading the
         // live ebuild's runtime dep fields directly avoids full 5-field `DepExpr`
         // parsing/rewriting in `substitute_live_pkg_deps` across all installed VDB pkgs.
-        let (rdepend, idepend, pdepend) = if dynamic_deps {
+        let (rdepend, idepend, pdepend) = if dynamic_deps && vdb_repo.is_some() {
             let (eff_cpv, _) = universe.effective_vdb_cpv_slot(vdb_idx);
             match universe.repos.find(&eff_cpv, vdb_repo) {
                 Some(live) if eapi_is_supported(&vdb.eapi) && eapi_is_supported(&live.eapi) => (

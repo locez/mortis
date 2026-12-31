@@ -707,7 +707,10 @@ fn diagnose_broot_deps(
     pkg: &mortis_store::cache::RepoPkg,
     enabled: &BTreeSet<String>,
 ) -> Option<SkipDiagnosis> {
-    let broot = provider.broot()?;
+    if !provider.is_cross_root() {
+        return None;
+    }
+    let broot = provider.broot();
     let pkg_updates = provider.updates().for_repo(Some(&pkg.repo));
     // EAPI 0–6 `DEPEND` targets host `BROOT` under cross-root (no `BDEPEND`).
     let depend = if provider.depend_targets_broot(&pkg.eapi) {
@@ -728,19 +731,27 @@ fn diagnose_broot_deps(
         };
         rewrite_dep_expr(pkg_updates, &mut expr);
         let grounded = ground_dep_expr_for_eapi(&expr, enabled, &pkg.eapi);
-        if let Some(missing) = broot.first_unsatisfied(
-            &grounded,
-            provider.universe().config,
-            provider.updates(),
-            provider.evaluator(),
-        ) {
+        let missing = match broot {
+            Some(b) => b.first_unsatisfied(&grounded, provider.updates(), provider.evaluator()),
+            None => grounded.first().map(crate::model::format_grounded_expr),
+        };
+        if let Some(missing) = missing {
+            let broot_path = broot.map_or_else(
+                || provider.universe().config.broot_eroot(),
+                |b| b.broot_path().to_path_buf(),
+            );
+            let detail = if broot.is_some() {
+                format!("not installed in BROOT {}", broot_path.display())
+            } else {
+                format!(
+                    "host BROOT VDB {} unavailable in snapshot",
+                    broot_path.display()
+                )
+            };
             return Some(SkipDiagnosis {
                 reason: format!("unsatisfied host BROOT {dep_class}"),
                 required_atom: Some(missing),
-                candidates: vec![format!(
-                    "not installed in BROOT {}",
-                    broot.broot_path().display()
-                )],
+                candidates: vec![detail],
             });
         }
     }

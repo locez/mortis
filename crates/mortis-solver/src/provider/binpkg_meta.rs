@@ -297,8 +297,7 @@ impl PortageProvider<'_> {
             } else {
                 Vec::new()
             };
-            let deps_differ = self.binpkg_changed_deps_enabled()
-                && self.binpkg_deps_differ(pkg, eb, &bm.eff_use.enabled);
+            let check_deps_differ = || self.binpkg_deps_differ(pkg, eb, &bm.eff_use.enabled);
             let vis_ctx = self.visibility_ctx();
             if !eval_visibility(
                 &vis_ctx,
@@ -313,7 +312,7 @@ impl PortageProvider<'_> {
                     user_patches_exclusion: None,
                     live_ebuild_slot: Some(&eb.slot),
                     use_diff,
-                    deps_differ,
+                    deps_differ: &check_deps_differ,
                 }),
                 VisibilityMode::BinpkgProactive,
             )
@@ -360,9 +359,7 @@ impl PortageProvider<'_> {
         if !respect_user_patches {
             return None;
         }
-        let expected = self
-            .universe
-            .user_patch_digest(binpkg_idx, eff_cpv, eff_slot);
+        let expected = self.universe.user_patch_digest(eff_cpv, eff_slot)?;
         let recorded = self.universe.binpkgs.user_patches(binpkg_idx).trim();
         if recorded.eq_ignore_ascii_case(expected) {
             return None;
@@ -387,7 +384,6 @@ impl PortageProvider<'_> {
         let (eff_cpv, eff_slot) = self.universe.updates.effective_binpkg_cpv_slot(pkg);
         let eff_cpn = eff_cpv.cpn();
         let built = compute_built_use_sets(
-            self.universe.config,
             &self.universe.evaluator,
             parse_eapi_num(&pkg.eapi),
             &pkg.iuse,
@@ -444,8 +440,8 @@ impl PortageProvider<'_> {
             &eff_slot.slot,
             self.request.binpkg_respect_user_patches.unwrap_or(true),
         );
-        let deps_differ = check_changed_deps
-            && live_ebuild.is_some_and(|eb| self.binpkg_deps_differ(pkg, eb, &built.enabled));
+        let check_deps_differ =
+            || live_ebuild.is_some_and(|eb| self.binpkg_deps_differ(pkg, eb, &built.enabled));
         let vis_ctx = self.visibility_ctx();
         let (excluded, _) = eval_visibility(
             &vis_ctx,
@@ -460,7 +456,7 @@ impl PortageProvider<'_> {
                 user_patches_exclusion,
                 live_ebuild_slot: live_ebuild.map(|eb| &eb.slot),
                 use_diff,
-                deps_differ,
+                deps_differ: &check_deps_differ,
             }),
             VisibilityMode::Sat,
         )

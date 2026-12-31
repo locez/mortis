@@ -147,7 +147,13 @@ pub(crate) fn classify_candidate_bucket(
         return CandidateBucket::Preferred;
     };
     match disp {
-        VdbDisposition::ForceExclude(_) => CandidateBucket::Preferred,
+        VdbDisposition::ForceExclude(_) => {
+            if is_vdb {
+                CandidateBucket::Excluded
+            } else {
+                CandidateBucket::Preferred
+            }
+        }
         VdbDisposition::Keep => {
             if is_vdb {
                 CandidateBucket::Preferred

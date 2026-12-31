@@ -852,3 +852,196 @@ fn readonly_queries_never_write_repo_cache() {
         "read-only queries must create ZERO files under var/cache/mortis"
     );
 }
+
+#[test]
+fn replay_cross_root_broot_elf_depclean_and_conflict_filter_warnings() {
+    use mortis_plan::DepcleanRequest;
+    use mortis_store::elf::NeededEntry;
+    use mortis_store::snapshot::{ElfLinkageSnapshot, PkgElfSnapshot};
+
+    let out_dir = TempDir::new("cross-elf-replay");
+
+    // 1. Direct `serde_json` round-trip of `SolveIntent` variants.
+    let intent_r = SolveIntent::Resolve(ResolveRequest {
+        targets: vec!["app-misc/demo".into()],
+        update: true,
+        ..Default::default()
+    });
+    let intent_d = SolveIntent::Depclean(DepcleanRequest {
+        dynamic_deps: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        serde_json::from_str::<SolveIntent>(&serde_json::to_string(&intent_r).unwrap()).unwrap(),
+        intent_r
+    );
+    assert_eq!(
+        serde_json::from_str::<SolveIntent>(&serde_json::to_string(&intent_d).unwrap()).unwrap(),
+        intent_d
+    );
+
+    // 2. Cross-root + ELF `depclean` snapshot replay (host dirs deleted before replay).
+    let fx = ReplayFixture::new("cross-elf");
+    let broot_dir = fx.root.join("host-broot");
+    let target_dir = fx.root.join("target-root");
+    fs::create_dir_all(broot_dir.join("var/db/pkg")).unwrap();
+    fs::create_dir_all(target_dir.join("var/db/pkg")).unwrap();
+    fs::create_dir_all(target_dir.join("var/lib/portage")).unwrap();
+    fs::write(
+        target_dir.join("var/lib/portage/world"),
+        "app-misc/elf-app\n",
+    )
+    .unwrap();
+    for (cat, pf) in [
+        ("app-misc", "elf-app-1.0"),
+        ("dev-libs", "kept-elf-lib-1.0"),
+        ("app-misc", "orphan-1.0"),
+    ] {
+        let dir = target_dir.join("var/db/pkg").join(cat).join(pf);
+        fs::create_dir_all(&dir).unwrap();
+        for (k, v) in [
+            ("EAPI", "8\n"),
+            ("SLOT", "0\n"),
+            ("repository", "gentoo\n"),
+            ("LICENSE", "MIT\n"),
+            ("KEYWORDS", "amd64\n"),
+            ("USE", "amd64\n"),
+            ("CONTENTS", ""),
+        ] {
+            fs::write(dir.join(k), v).unwrap();
+        }
+    }
+    let mut cfg = PortageConfig::load(&LoadOptions {
+        config_root: fx.root.clone(),
+        root: target_dir.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    cfg.broot = Some(broot_dir);
+    cfg.features.remove("preserve-libs");
+    let vdb = mortis_store::vdb::load_vdb(&cfg.eroot()).unwrap();
+    let idx_of = |name: &str| {
+        vdb.packages
+            .iter()
+            .position(|p| p.cpv.package == name)
+            .unwrap()
+    };
+    let mut pkg_elfs = vec![PkgElfSnapshot::default(); vdb.packages.len()];
+    pkg_elfs[idx_of("elf-app")]
+        .needed_entries
+        .push(NeededEntry {
+            arch: "X86_64".into(),
+            filename: "/usr/bin/elf-app".into(),
+            soname: String::new(),
+            runpaths: Vec::new(),
+            needed: vec!["libkept.so.1".into()],
+            multilib_category: Some("x86_64".into()),
+        });
+    pkg_elfs[idx_of("kept-elf-lib")]
+        .needed_entries
+        .push(NeededEntry {
+            arch: "X86_64".into(),
+            filename: "/usr/lib64/libkept.so.1".into(),
+            soname: "libkept.so.1".into(),
+            runpaths: Vec::new(),
+            needed: Vec::new(),
+            multilib_category: Some("x86_64".into()),
+        });
+    let mut dc_snap = ResolveSnapshot::new(
+        cfg.clone(),
+        mortis_store::cache::RepoIndex::default(),
+        vdb,
+        None,
+        BinpkgIndex::default(),
+    );
+    dc_snap.elf_linkage = Some(ElfLinkageSnapshot {
+        packages: pkg_elfs,
+        default_lib_dirs: vec!["/usr/lib64".into()],
+        canonical_dirs: Default::default(),
+        preserved_libs: Vec::new(),
+        preserved_obj_paths: Default::default(),
+    });
+    let dc_bundle = out_dir.path().join("cross-elf-dc.json.zst");
+    write_snapshot_bundle(
+        &dc_bundle,
+        &dc_snap,
+        &SolveIntent::Depclean(DepcleanRequest::default()),
+        &SnapshotSanitizeOptions::default(),
+    )
+    .unwrap();
+
+    // 3. Conflict replay preserves `warnings` (including `filter_warnings` from
+    //    `ResolveOutcome::Conflict`).
+    let mut conflict_cfg = cfg;
+    conflict_cfg
+        .warnings
+        .push("snapshot-conflict-warning".into());
+    let conflict_snap = ResolveSnapshot::new(
+        conflict_cfg,
+        mortis_store::cache::RepoIndex::default(),
+        VdbIndex::default(),
+        None,
+        BinpkgIndex::default(),
+    );
+    let conflict_bundle = out_dir.path().join("conflict-warn.json.zst");
+    write_snapshot_bundle(
+        &conflict_bundle,
+        &conflict_snap,
+        &SolveIntent::Resolve(ResolveRequest {
+            targets: vec!["app-misc/nonexistent".into()],
+            usepkg_exclude: vec!["app-misc/foo".into()],
+            usepkg_include: vec!["app-misc/foo".into()],
+            ..Default::default()
+        }),
+        &SnapshotSanitizeOptions::default(),
+    )
+    .unwrap();
+
+    fx.delete_fixture();
+
+    let dc_out = run_mortis(
+        &["replay", "--json", dc_bundle.to_str().unwrap()],
+        &[],
+        None,
+    );
+    assert_eq!(
+        dc_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&dc_out.stderr)
+    );
+    let dc_doc: Value = serde_json::from_slice(&dc_out.stdout).unwrap();
+    let removed: Vec<&str> = dc_doc["remove"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["cpv"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        removed,
+        ["app-misc/orphan-1.0"],
+        "ELF replay must protect dev-libs/kept-elf-lib-1.0 and remove only orphan-1.0"
+    );
+
+    let c_out = run_mortis(
+        &["replay", "--json", conflict_bundle.to_str().unwrap()],
+        &[],
+        None,
+    );
+    assert_eq!(c_out.status.code(), Some(1));
+    let c_doc: Value = serde_json::from_slice(&c_out.stdout).unwrap();
+    let c_warnings = c_doc["warnings"].as_array().unwrap();
+    assert!(
+        c_warnings
+            .iter()
+            .any(|w| w.as_str() == Some("snapshot-conflict-warning")),
+        "conflict replay must preserve config warnings: {c_doc}"
+    );
+    assert!(
+        c_warnings.iter().any(|w| {
+            w.as_str()
+                .is_some_and(|s| s.contains("--usepkg-exclude") && s.contains("--usepkg-include"))
+        }),
+        "conflict replay must preserve filter_warnings: {c_doc}"
+    );
+}

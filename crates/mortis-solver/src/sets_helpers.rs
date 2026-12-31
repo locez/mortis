@@ -198,6 +198,38 @@ pub(super) fn push_preserved_consumer_indices(
     }
 }
 
+pub(super) fn merge_preserved_rebuild_sub_out(
+    updates: &ScopedUpdates,
+    vdb: &VdbIndex,
+    sub_out: ExpandedSet,
+    out: &mut ExpandedSet,
+) {
+    for w in sub_out.warnings {
+        out.push_warning(w);
+    }
+    out.preserved_slots.extend(sub_out.preserved_slots);
+    for atom in sub_out.atoms {
+        if let Some(slot) = atom.slot.as_ref().and_then(|s| s.slot()) {
+            out.preserved_slots
+                .insert((atom.cpn.clone(), slot.to_owned()));
+        } else {
+            for cpn in updates.reverse_move_aliases(&atom.cpn) {
+                for pkg in vdb.get(&cpn) {
+                    let (eff_cpv, eff_slot) = updates.effective_vdb_cpv_slot(pkg);
+                    if atom.matches_pkg(
+                        &eff_cpv,
+                        Some(&eff_slot),
+                        (!pkg.repo.is_empty()).then_some(pkg.repo.as_str()),
+                    ) {
+                        out.preserved_slots.insert((eff_cpv.cpn(), eff_slot.slot));
+                    }
+                }
+            }
+        }
+        out.push_atom(atom);
+    }
+}
+
 /// Expands all currently installed slots matching `atom` for `StaticFileSet`
 /// `greedy = true`, emitting `<cp>:<slot>` per matching VDB package via
 /// `vdb.by_cpn` + move aliases and canonical `PROJ-03` built USE flags.
@@ -223,7 +255,7 @@ pub(super) fn push_greedy_vdb_slots(
                 continue;
             }
             if let Some(g) = &grounded
-                && !vdb_matches_use_deps(config, evaluator.as_ref().unwrap(), pkg, g)
+                && !vdb_matches_use_deps(evaluator.as_ref().unwrap(), pkg, g)
             {
                 continue;
             }
@@ -234,14 +266,8 @@ pub(super) fn push_greedy_vdb_slots(
     }
 }
 
-fn vdb_matches_use_deps(
-    config: &PortageConfig,
-    evaluator: &UseEvaluator,
-    pkg: &VdbPkg,
-    atom: &GroundedAtom,
-) -> bool {
+fn vdb_matches_use_deps(evaluator: &UseEvaluator, pkg: &VdbPkg, atom: &GroundedAtom) -> bool {
     let built = compute_built_use_sets(
-        config,
         evaluator,
         parse_eapi_num(&pkg.eapi),
         &pkg.iuse,

@@ -6,12 +6,10 @@
 //! without mutating any on-disk user configuration files (`docs/COMPATIBILITY.md` §1).
 
 use std::collections::{BTreeSet, HashMap};
-use std::fs;
-use std::path::PathBuf;
 
 use mortis_pms::{Cpn, DepAtom, PackagePattern, Slot, SlotDep};
 
-use crate::config::{PortageConfig, ProfileNode, UpdateEntry, join_under};
+use crate::config::{PortageConfig, ProfileNode, UpdateEntry};
 
 /// CPN-indexed view over chronological [`UpdateEntry`] references, enabling
 /// O(1) fast-path skip for unaffected atoms and O(chain) sequential rewriting
@@ -104,7 +102,6 @@ pub(super) struct RuleUpdates<'a> {
     by_repo: HashMap<&'a str, usize>,
     repo_tables: Vec<IndexedRuleUpdates<'a>>,
     scoped_active: bool,
-    user_profile_paths: Vec<PathBuf>,
 }
 
 impl<'a> RuleUpdates<'a> {
@@ -154,29 +151,11 @@ impl<'a> RuleUpdates<'a> {
             }
         }
 
-        // Only probe `/etc/portage/profile` on disk if updates exist AND a
-        // non-repo profile node has an explicit `eapi` file (`!user_config`).
-        let mut user_profile_paths = Vec::new();
-        let has_explicit_eapi_candidate = config
-            .profiles
-            .iter()
-            .any(|n| !n.user_config && n.repo.is_none() && !n.path.as_os_str().is_empty());
-        if has_explicit_eapi_candidate {
-            let raw = join_under(&config.config_root, "etc/portage/profile");
-            if let Ok(canon) = fs::canonicalize(&raw)
-                && canon != raw
-            {
-                user_profile_paths.push(canon);
-            }
-            user_profile_paths.push(raw);
-        }
-
         Self {
             global,
             by_repo,
             repo_tables,
             scoped_active,
-            user_profile_paths,
         }
     }
 
@@ -187,14 +166,7 @@ impl<'a> RuleUpdates<'a> {
     /// Returns `true` when `node` represents `/etc/portage/profile` (with or
     /// without an explicit `eapi` file) rather than a repository profile.
     pub(super) fn is_user_profile_node(&self, node: &ProfileNode) -> bool {
-        if node.user_config {
-            return true;
-        }
-        if node.repo.is_some() || node.path.as_os_str().is_empty() {
-            return false;
-        }
-        self.user_profile_paths.iter().any(|p| p == &node.path)
-            || node.path.ends_with("etc/portage/profile")
+        node.is_user_profile || node.user_config
     }
 
     /// Returns `Some(rewritten)` when `pat` is a non-wildcard atom modified by

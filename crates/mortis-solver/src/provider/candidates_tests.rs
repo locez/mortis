@@ -616,3 +616,69 @@ fn rebuilt_binaries_timestamp_gates_replacement() {
     assert_eq!(run(260, Some(260)).len(), 1);
     assert_eq!(run(300, Some(260)).len(), 1);
 }
+
+#[test]
+fn preferred_visible_subslot_picks_beats_vdb_rebuilt_binpkg_under_newrepo() {
+    // Regression: VDB `liba-1.0::ovl` (`0/1`, bt=100), ebuild `liba-1.0::ovl`
+    // (`0/1`, prio=100), rebuilt binpkg `liba-1.0::gentoo` (`0/2`, bt=200,
+    // prio=0) under `--newrepo --usepkg --rebuilt-binaries`.
+    // `best_opt` is `1.0::ovl` (`0/1`), `repo_change == false`, `has_rebuilt == true`.
+    // `preferred_visible_subslot` must return the `beats_vdb`-winning binpkg's
+    // subslot (`"2"`), matching `build_pkg_slot_candidates`!
+    let mut cfg = base_config();
+    cfg.repos.push(mortis_store::config::RepoConfig {
+        name: "ovl".into(),
+        location: std::path::PathBuf::from("/nonexistent/ovl"),
+        priority: 100,
+        ..Default::default()
+    });
+    let mut vdb = make_vdb("dev-libs/liba-1.0", "ovl");
+    vdb.slot = "0/1".parse().unwrap();
+    vdb.build_time = 100;
+    let mut eb_ovl = make_repo("dev-libs/liba-1.0", "ovl");
+    eb_ovl.slot = "0/1".parse().unwrap();
+    let mut bin_gentoo = make_binpkg("dev-libs/liba-1.0", 2, 200, "", &["amd64"]);
+    bin_gentoo.slot = "0/2".parse().unwrap();
+    bin_gentoo.repo = "gentoo".into();
+
+    let mut vdb_consumer = make_vdb("app-misc/consumer-1.0", "gentoo");
+    vdb_consumer.rdepend = "dev-libs/liba:0/1=".into();
+    let mut eb_consumer = make_repo("app-misc/consumer-1.0", "gentoo");
+    eb_consumer.rdepend = "dev-libs/liba:=".into();
+
+    let repos = RepoIndex::from_packages(vec![eb_ovl, eb_consumer]);
+    let vdb_idx = VdbIndex::from_packages(vec![vdb, vdb_consumer]);
+    let binpkgs = BinpkgIndex::from_packages(vec![bin_gentoo]);
+    let req = ResolveRequest {
+        targets: vec!["dev-libs/liba".into()],
+        newrepo: true,
+        usepkg: true,
+        rebuilt_binaries: Some(true),
+        ..Default::default()
+    };
+    let uni = crate::universe::PortageUniverse::from_parts(
+        &cfg,
+        &repos,
+        &vdb_idx,
+        None,
+        &binpkgs,
+        None,
+        None,
+        crate::universe::UniverseOptions::default(),
+    );
+    let (filters, _) = crate::provider::exclude::ResolveFilters::from_request(&req).unwrap();
+    let mut set_cache = SetExpansionCache::new(&PortageSetExpander);
+    let mut provider = PortageProvider::new(&uni, &req, filters, &mut set_cache);
+    provider.build_root_requirements(&mut set_cache).unwrap();
+
+    let cpn: mortis_pms::Cpn = "dev-libs/liba".parse().unwrap();
+    assert_eq!(
+        provider.preferred_visible_subslot(&cpn, "0").as_deref(),
+        Some("2"),
+        "preferred_visible_subslot must return the beats_vdb-winning binpkg subslot"
+    );
+    assert!(
+        provider.vdb_has_pending_subslot_upgrade(1),
+        "consumer-1.0 must see pending subslot upgrade 1 -> 2 from rebuilt binpkg"
+    );
+}

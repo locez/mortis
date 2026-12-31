@@ -11,10 +11,12 @@ mod env;
 mod git;
 mod git_fastpath;
 mod git_verify;
+mod plan;
 mod postsync;
 mod proc;
 mod rsync;
 mod rsync_stage;
+mod warm;
 
 #[cfg(test)]
 mod tests;

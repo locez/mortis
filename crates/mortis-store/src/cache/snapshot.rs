@@ -21,6 +21,7 @@ use mortis_pms::Cpn;
 use crate::StoreError;
 use crate::config::RepoConfig;
 use crate::hooks::{normalize_abs_path, verify_root_safe_dir};
+use crate::lock::is_path_writable;
 use crate::sys::safe_fs::is_effective_root;
 
 use super::RepoPkg;
@@ -578,7 +579,7 @@ fn can_write_cache_dir(cache_dir: &Path, enforce_root_safety: bool) -> bool {
             return false;
         }
     }
-    true
+    is_path_writable(cache_dir)
 }
 
 fn ensure_writable_cache_dir(cache_dir: &Path) -> bool {

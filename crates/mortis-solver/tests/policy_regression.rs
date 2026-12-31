@@ -256,13 +256,9 @@ fn cross_root_bdepend_blocker_does_not_suppress_subslot_rebuild() {
     // (`ROOT != /`), a `BDEPEND` blocker on `dev-libs/liba-2.0` targets host
     // `BROOT`, NOT target `ROOT`, so it must NOT suppress `app-misc/consumer`'s
     // bound `:=` sub-slot rebuild when `liba` upgrades `0/1` -> `0/2`.
-    let tmp = std::env::temp_dir().join(format!(
-        "mortis-pol-cross-subslot-blk-{}",
-        std::process::id()
-    ));
+    let tmp = temp_dir("cross-subslot-blk");
     let broot = tmp.join("broot");
     let target_root = tmp.join("target");
-    let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(broot.join("var/db/pkg")).unwrap();
     std::fs::create_dir_all(target_root.join("var/db/pkg")).unwrap();
 
@@ -298,11 +294,9 @@ fn cross_root_vdb_dynamic_deps_uses_effective_eapi_for_depend_routing() {
     // to EAPI 8 with `DEPEND="dev-libs/target-hdr"` (which targets `ROOT`).
     // Under `--dynamic-deps=y --with-bdeps=y -uD`, effective EAPI 8 must pull
     // `dev-libs/target-hdr` onto target `ROOT`.
-    let tmp =
-        std::env::temp_dir().join(format!("mortis-pol-cross-eff-eapi-{}", std::process::id()));
+    let tmp = temp_dir("cross-eff-eapi");
     let broot = tmp.join("broot");
     let target_root = tmp.join("target");
-    let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(broot.join("var/db/pkg")).unwrap();
     std::fs::create_dir_all(target_root.join("var/db/pkg")).unwrap();
 
@@ -369,5 +363,475 @@ fn speculative_rebuild_pruning_checks_highest_visible_ebuild_for_rebuilt_binpkg(
         plan.actions.is_empty(),
         "unneeded speculative rebuild of consumer-1.0 must be pruned when 1.0 < highest_visible_ebuild 2.0, got: {:?}",
         plan.actions
+    );
+}
+
+#[test]
+fn blocker1_cross_root_eapi6_depclean_protects_and_orders_target_depend() {
+    use mortis_plan::DepcleanRequest;
+    use mortis_solver::Engine;
+
+    let tmp = temp_dir("cross-eapi6-dc");
+    let broot = tmp.join("broot");
+    let target_root = tmp.join("target");
+    fs::create_dir_all(broot.join("var/db/pkg")).unwrap();
+    fs::create_dir_all(target_root.join("var/db/pkg")).unwrap();
+
+    // Part A: Cross-root EAPI 6 @world package protects its target-root DEPEND,
+    // while EAPI 8 @world package does NOT protect host-only BDEPEND on target root.
+    // Part B: Two removable EAPI 6 orphans (`orphan-app` DEPENDing on `orphan-hdr`)
+    // MUST be removed in reverse-DEPEND order (`orphan-app` BEFORE `orphan-hdr`)
+    // with explicit `deps` edge.
+    let mut eco = EcoBuilder::new();
+    eco.config.root = target_root;
+    eco.config.broot = Some(broot);
+    eco.config.features.insert("preserve-libs".into());
+
+    eco.vdb("app-misc/e6-world-1.0")
+        .eapi("6")
+        .depend("dev-libs/e6-kept-hdr");
+    eco.vdb("dev-libs/e6-kept-hdr-1.0").eapi("6");
+    eco.vdb("app-misc/e8-world-1.0")
+        .eapi("8")
+        .bdepend("dev-build/e8-host-tool");
+    eco.vdb("dev-build/e8-host-tool-1.0").eapi("8");
+    eco.vdb("app-misc/e6-orphan-app-1.0")
+        .eapi("6")
+        .depend("dev-libs/e6-orphan-hdr");
+    eco.vdb("dev-libs/e6-orphan-hdr-1.0").eapi("6");
+    eco.world(&["app-misc/e6-world", "app-misc/e8-world"]);
+    let data = eco.build();
+
+    let dc = Engine::depclean_loaded(&data.config, &data.vdb, &DepcleanRequest::default()).unwrap();
+    let rem_cpvs: Vec<&str> = dc.remove.iter().map(|e| e.cpv.as_str()).collect();
+    assert!(
+        !rem_cpvs.contains(&"dev-libs/e6-kept-hdr-1.0"),
+        "cross-root EAPI 6 depclean must keep target-root DEPEND protected: {rem_cpvs:?}"
+    );
+    assert!(
+        rem_cpvs.contains(&"dev-build/e8-host-tool-1.0"),
+        "cross-root EAPI 8 BDEPEND remains removable from target root: {rem_cpvs:?}"
+    );
+    let pos_app = rem_cpvs
+        .iter()
+        .position(|&c| c == "app-misc/e6-orphan-app-1.0")
+        .expect("e6-orphan-app removed");
+    let pos_hdr = rem_cpvs
+        .iter()
+        .position(|&c| c == "dev-libs/e6-orphan-hdr-1.0")
+        .expect("e6-orphan-hdr removed");
+    assert!(
+        pos_app < pos_hdr,
+        "cross-root EAPI 6 depclean_order must remove dependent before DEPEND: {rem_cpvs:?}"
+    );
+    assert!(
+        dc.remove[pos_hdr]
+            .deps
+            .as_ref()
+            .is_some_and(|d| d.contains(&pos_app)),
+        "e6-orphan-hdr removal deps must reference e6-orphan-app: {:?}",
+        dc.remove[pos_hdr].deps
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn sf8_newrepo_plus_rebuilt_binaries_falls_back_to_rebuilt_binpkg_over_vdb() {
+    // Under `--newrepo + --rebuilt-binaries`, higher-priority `ovl` source
+    // ebuild (`foo-1.0::ovl`, `iuse="-feat"`) is `top_replacement` in slot 0
+    // (`top_meta.is_binpkg == false`), ahead of rebuilt `foo-1.0::gentoo`
+    // binpkg (`bt=200`). When constrained to `::gentoo` or `[feat]` (both
+    // matching `foo-1.0::gentoo` origin), `rebuilt_binpkg` MUST still be active
+    // and let the rebuilt `foo-1.0::gentoo` binpkg beat VDB `foo-1.0::gentoo`
+    // (`bt=100`).
+    let mut eco = EcoBuilder::new();
+    eco.add_repo_cfg("ovl", PathBuf::from("/nonexistent/ovl"), 100);
+    eco.vdb("app-misc/foo-1.0")
+        .repo_name("gentoo")
+        .iuse("+feat")
+        .use_flags(&["feat"])
+        .build_time(100);
+    eco.repo("app-misc/foo-1.0").repo_name("ovl").iuse("-feat");
+    eco.repo("app-misc/foo-1.0")
+        .repo_name("gentoo")
+        .iuse("+feat");
+    eco.binpkg("app-misc/foo-1.0", 2)
+        .repo_name("gentoo")
+        .iuse("+feat")
+        .use_flags(&["feat"])
+        .build_time(200);
+    eco.vdb("app-misc/parent-1.0")
+        .repo_name("gentoo")
+        .rdepend("app-misc/foo[feat]");
+    eco.repo("app-misc/parent-1.0")
+        .repo_name("gentoo")
+        .rdepend("app-misc/foo[feat]");
+    let data = eco.build();
+
+    for (target, deep) in [("app-misc/foo::gentoo", false), ("app-misc/parent", true)] {
+        let mut r = req(&[target]);
+        r.newrepo = true;
+        r.deep = deep;
+        r.usepkg = true;
+        r.rebuilt_binaries = Some(true);
+        let plan = Engine::resolve_loaded(&data, &r);
+        assert!(plan.is_resolved(), "{target}: {:?}", plan.conflict);
+        assert_eq!(cpvs(&plan), ["app-misc/foo-1.0"], "{target}");
+        assert_eq!(plan.actions[0].kind, ActionKind::Binpkg, "{target}");
+        assert_eq!(plan.actions[0].repo.as_deref(), Some("gentoo"), "{target}");
+    }
+}
+
+#[test]
+fn sf8_speculative_pruning_respects_active_positive_atoms_and_reverts_cross_version() {
+    // Part A: Active positive atom `<app-misc/consumer-2.0` filters out ebuild
+    // `consumer-2.0`, so rebuilt binpkg `consumer-1.0` (bt=200 > vdb bt=100)
+    // IS the highest matching candidate and must NOT be wrongly reverted back
+    // to VDB even when `liba` stays at `0/1`.
+    let mut eco_a = EcoBuilder::new();
+    eco_a.vdb("dev-libs/liba-1.0").slot("0/1");
+    eco_a
+        .vdb("app-misc/pin-1.0")
+        .rdepend("=dev-libs/liba-1.0 <app-misc/consumer-2.0");
+    eco_a
+        .vdb("app-misc/consumer-1.0")
+        .build_time(100)
+        .rdepend("dev-libs/liba:0/1=");
+    eco_a.repo("dev-libs/liba-1.0").slot("0/1");
+    eco_a.repo("dev-libs/liba-2.0").slot("0/2");
+    eco_a
+        .repo("app-misc/pin-1.0")
+        .rdepend("=dev-libs/liba-1.0 <app-misc/consumer-2.0");
+    eco_a
+        .repo("app-misc/consumer-1.0")
+        .rdepend("dev-libs/liba:=");
+    eco_a
+        .repo("app-misc/consumer-2.0")
+        .rdepend("dev-libs/liba:=");
+    eco_a
+        .binpkg("app-misc/consumer-1.0", 2)
+        .build_time(200)
+        .rdepend("dev-libs/liba:0/1=");
+    eco_a.world(&["app-misc/pin", "app-misc/consumer"]);
+    let data_a = eco_a.build();
+
+    let mut r_a = req(&["@world"]);
+    r_a.update = true;
+    r_a.deep = true;
+    r_a.usepkg = true;
+    r_a.rebuilt_binaries = Some(true);
+    let plan_a = Engine::resolve_loaded(&data_a, &r_a);
+    assert!(plan_a.is_resolved(), "{:?}", plan_a.conflict);
+    assert_eq!(
+        cpvs(&plan_a),
+        ["app-misc/consumer-1.0"],
+        "rebuilt binpkg 1.0 must NOT be reverted when 2.0 is excluded by active <consumer-2.0"
+    );
+    assert_eq!(plan_a.actions[0].kind, ActionKind::Binpkg);
+
+    // Part B: Cross-version speculative rebuild revert — targeting ONLY
+    // `dev-libs/liba` (without `-u` on non-root `consumer`), `consumer` has
+    // newer ebuild `2.0` speculatively preferred only because `liba` looked like
+    // upgrading `0/1 -> 0/2`. When `app-misc/pin` holds `liba` at `0/1`,
+    // `consumer-2.0` MUST be reverted back to VDB `consumer-1.0`!
+    let mut eco_b = EcoBuilder::new();
+    eco_b.vdb("dev-libs/liba-1.0").slot("0/1");
+    eco_b.vdb("app-misc/pin-1.0").rdepend("=dev-libs/liba-1.0");
+    eco_b
+        .vdb("app-misc/consumer-1.0")
+        .rdepend("dev-libs/liba:0/1=");
+    eco_b.repo("dev-libs/liba-1.0").slot("0/1");
+    eco_b.repo("dev-libs/liba-2.0").slot("0/2");
+    eco_b.repo("app-misc/pin-1.0").rdepend("=dev-libs/liba-1.0");
+    eco_b
+        .repo("app-misc/consumer-1.0")
+        .rdepend("dev-libs/liba:=");
+    eco_b
+        .repo("app-misc/consumer-2.0")
+        .rdepend("dev-libs/liba:=");
+    eco_b.world(&["app-misc/pin"]);
+    let data_b = eco_b.build();
+
+    let mut r_b = req(&["dev-libs/liba", "app-misc/pin"]);
+    r_b.update = true;
+    // Note: `consumer` is NOT in targets and `deep = false`, so its ONLY trigger
+    // is `speculative_subslot` (preferring `2.0` over VDB `1.0`).
+    let plan_b = Engine::resolve_loaded(&data_b, &r_b);
+    assert!(plan_b.is_resolved(), "{:?}", plan_b.conflict);
+    assert!(
+        plan_b.actions.is_empty(),
+        "unneeded cross-version speculative rebuild consumer-2.0 must revert to VDB 1.0: {:?}",
+        plan_b.actions
+    );
+}
+
+#[test]
+fn sf8_uncollected_user_patch_digests_preserve_cycle_binpkg_hints_and_move_skips_old_patches() {
+    use mortis_store::config::UpdateEntry;
+
+    // Part A: When `!binpkgs_on`, `dag/graph.rs` cycle-hint probing MUST still
+    // recommend `-k/-g` for a local binpkg that carries recorded `USER_PATCHES`
+    // (because `user_patch_digests` is `None`, not an empty map).
+    let mut eco_a = EcoBuilder::new();
+    eco_a.repo("app-misc/ca-1.0").depend("app-misc/cb");
+    eco_a.repo("app-misc/cb-1.0").depend("app-misc/ca");
+    eco_a.binpkg("app-misc/ca-1.0", 1);
+    let mut data_a = eco_a.build();
+    data_a.binpkgs.set_user_patches(0, "deadbeef".repeat(8));
+
+    let plan_a = Engine::resolve_loaded(&data_a, &req(&["app-misc/ca"]));
+    assert!(!plan_a.is_resolved(), "cycle must be UNSAT without -k");
+    let hints = &plan_a.conflict.as_ref().unwrap().hints;
+    assert!(
+        hints
+            .iter()
+            .any(|h| h.contains("app-misc/ca-1.0") && h.contains("-k/-g")),
+        "uncollected user_patch_digests must preserve -k/-g cycle hint: {hints:?}"
+    );
+
+    // Part B: After `move dev-util/oldpkg dev-build/newpkg`, residual patches
+    // under `etc/portage/patches/dev-util/oldpkg` MUST NOT exclude a clean
+    // binpkg for `dev-build/newpkg`.
+    let tmp = temp_dir("move-user-patches");
+    let old_patch_dir = tmp.join("etc/portage/patches/dev-util/oldpkg");
+    fs::create_dir_all(&old_patch_dir).unwrap();
+    fs::write(old_patch_dir.join("01-legacy.patch"), b"--- a\n+++ b\n").unwrap();
+
+    let mut eco_b = EcoBuilder::new();
+    eco_b.config.config_root = tmp.clone();
+    eco_b.config.updates.entries.push(UpdateEntry::Move {
+        old: "dev-util/oldpkg".parse().unwrap(),
+        new: "dev-build/newpkg".parse().unwrap(),
+    });
+    eco_b.repo("dev-build/newpkg-1.0");
+    eco_b.binpkg("dev-util/oldpkg-1.0", 1);
+    let data_b = eco_b.build();
+
+    let mut r_b = req(&["dev-build/newpkg"]);
+    r_b.usepkg = true;
+    r_b.binpkg_respect_user_patches = Some(true);
+    let plan_b = Engine::resolve_loaded(&data_b, &r_b);
+    assert!(plan_b.is_resolved(), "{:?}", plan_b.conflict);
+    assert_eq!(cpvs(&plan_b), ["dev-build/newpkg-1.0"]);
+    assert_eq!(
+        plan_b.actions[0].kind,
+        ActionKind::Binpkg,
+        "residual pre-move patches must not exclude moved binpkg"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn sf7_subslot_bindings_use_dynamic_deps_and_blocker_safety_filters_eapi4_use() {
+    // Part A1 (SF 6 corrupt VDB healing): targeting `app-misc/app` directly
+    // with a corrupt VDB RDEPEND (`"dev-libs/liba:0/1= ("`) MUST heal cleanly
+    // via live `--dynamic-deps=y` repo dep instead of failing InvalidMetadata
+    // or forcing a spurious rebuild.
+    let mut eco_a1 = EcoBuilder::new();
+    eco_a1.vdb("dev-libs/liba-1.0").slot("0/1");
+    eco_a1.vdb("app-misc/app-1.0").rdepend("dev-libs/liba:0/1=");
+    eco_a1.repo("dev-libs/liba-1.0").slot("0/1");
+    eco_a1.repo("app-misc/app-1.0").rdepend("dev-libs/liba:=");
+    let mut data_a1 = eco_a1.build();
+    data_a1.vdb.packages[1].rdepend = "dev-libs/liba:0/1= (".into();
+    let mut r_a1 = req(&["app-misc/app"]);
+    r_a1.update = true;
+    r_a1.dynamic_deps = true;
+    let plan_a1 = Engine::resolve_loaded(&data_a1, &r_a1);
+    assert!(
+        plan_a1.is_resolved(),
+        "live repo dep must heal corrupt VDB dep under --dynamic-deps=y: {:?}",
+        plan_a1.conflict
+    );
+    assert!(
+        plan_a1.actions.is_empty(),
+        "healed VDB app-1.0 must stay kept without InvalidMetadata rebuild: {:?}",
+        plan_a1.actions
+    );
+
+    // Part A2 (SF 7 `collect_subslot_bindings` dynamic EAPI + dep projection):
+    // Under cross-root (`ROOT != /`), installed VDB `app-misc/app-1.0` has
+    // EAPI 6 (`DEPEND` routed to host BROOT / dropped on target root), while
+    // its live repo ebuild bumped to EAPI 8 (`DEPEND="dev-libs/liba:="`, target
+    // root with `--with-bdeps=y`). Upgrading `dev-libs/liba` 0/1 -> 0/2 MUST
+    // rebuild `app-misc/app-1.0` via `vdb_effective_eapi` + `vdb_effective_dep`!
+    let tmp = temp_dir("sf7-dyn-eapi-subslot");
+    let broot = tmp.join("broot");
+    let target_root = tmp.join("target");
+    fs::create_dir_all(broot.join("var/db/pkg")).unwrap();
+    fs::create_dir_all(target_root.join("var/db/pkg")).unwrap();
+    let mut eco_a2 = EcoBuilder::new();
+    eco_a2.config.root = target_root;
+    eco_a2.config.broot = Some(broot);
+    eco_a2.vdb("dev-libs/liba-1.0").eapi("8").slot("0/1");
+    eco_a2
+        .vdb("app-misc/app-1.0")
+        .eapi("6")
+        .depend("dev-libs/liba:0/1=");
+    eco_a2.repo("dev-libs/liba-1.0").eapi("8").slot("0/1");
+    eco_a2.repo("dev-libs/liba-2.0").eapi("8").slot("0/2");
+    eco_a2
+        .repo("app-misc/app-1.0")
+        .eapi("8")
+        .depend("dev-libs/liba:=");
+    let data_a2 = eco_a2.build();
+    let mut r_a2 = req(&["dev-libs/liba"]);
+    r_a2.update = true;
+    r_a2.dynamic_deps = true;
+    r_a2.with_bdeps = Some(true);
+    let plan_a2 = Engine::resolve_loaded(&data_a2, &r_a2);
+    assert!(plan_a2.is_resolved(), "{:?}", plan_a2.conflict);
+    assert_eq!(
+        cpvs(&plan_a2),
+        ["dev-libs/liba-2.0", "app-misc/app-1.0"],
+        "collect_subslot_bindings must project live EAPI 8 + preserved DEPEND := binding"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+
+    // Part B: `blocker_safety` uses `universe.effective_vdb_use(kept_idx)` so
+    // an EAPI 4 kept VDB with an undeclared `stale_flag` in `use_enabled` does
+    // NOT falsely block soft-blocker auto-uninstall of `dev-libs/oldblk`.
+    let mut eco_b = EcoBuilder::new();
+    eco_b
+        .vdb("app-misc/kept-1.0")
+        .eapi("4")
+        .iuse("ssl")
+        .use_flags(&["amd64", "stale_flag"])
+        .rdepend("stale_flag? ( dev-libs/oldblk )");
+    eco_b.vdb("dev-libs/oldblk-1.0");
+    eco_b
+        .repo("app-misc/newpkg-1.0")
+        .rdepend("!dev-libs/oldblk");
+    eco_b.world(&["app-misc/kept"]);
+    let data_b = eco_b.build();
+
+    let plan_b = Engine::resolve_loaded(&data_b, &req(&["app-misc/newpkg"]));
+    assert!(
+        plan_b.is_resolved(),
+        "filtered EAPI 4 effective_vdb_use must ignore undeclared stale_flag in blocker safety: {:?}",
+        plan_b.conflict
+    );
+}
+
+#[test]
+fn sf8_speculative_pruning_preserves_anyof_upgrade_and_recovers_on_batch_unsat() {
+    // Counterexample A: `app-1.0` has `RDEPEND="|| ( >=app-misc/consumer-2.0 app-misc/fallback )"`.
+    // Even though `consumer` has `want_check == false` + `speculative_subslot`
+    // and `liba` is pinned at `0/1`, active positive atom `>=app-misc/consumer-2.0`
+    // does NOT match VDB `consumer-1.0`, so speculative pruning MUST keep
+    // `consumer-2.0` and MUST NOT flip `app` to branch 1 (`app-misc/fallback`)!
+    let mut eco_a = EcoBuilder::new();
+    eco_a.vdb("dev-libs/liba-1.0").slot("0/1");
+    eco_a.vdb("app-misc/pin-1.0").rdepend("=dev-libs/liba-1.0");
+    eco_a
+        .vdb("app-misc/consumer-1.0")
+        .rdepend("dev-libs/liba:0/1=");
+    eco_a.repo("dev-libs/liba-1.0").slot("0/1");
+    eco_a.repo("dev-libs/liba-2.0").slot("0/2");
+    eco_a.repo("app-misc/pin-1.0").rdepend("=dev-libs/liba-1.0");
+    eco_a
+        .repo("app-misc/consumer-1.0")
+        .rdepend("dev-libs/liba:=");
+    eco_a
+        .repo("app-misc/consumer-2.0")
+        .rdepend("dev-libs/liba:=");
+    eco_a.repo("app-misc/fallback-1.0");
+    eco_a
+        .repo("app-misc/app-1.0")
+        .rdepend("|| ( >=app-misc/consumer-2.0 app-misc/fallback )");
+    let data_a = eco_a.build();
+
+    let mut r_a = req(&["dev-libs/liba", "app-misc/pin", "app-misc/app"]);
+    r_a.update = true;
+    let plan_a = Engine::resolve_loaded(&data_a, &r_a);
+    assert!(plan_a.is_resolved(), "{:?}", plan_a.conflict);
+    let cpvs_a = cpvs(&plan_a);
+    assert!(
+        cpvs_a.contains(&"app-misc/consumer-2.0") && !cpvs_a.contains(&"app-misc/fallback-1.0"),
+        "speculative pruning must not break || ( >=consumer-2.0 fallback ) precedence: {cpvs_a:?}"
+    );
+
+    // Counterexample B1: unconditional `RDEPEND=">=app-misc/consumer-2.0"` plus
+    // a second genuinely unneeded speculative rebuild `app-misc/other-1.0`.
+    // `consumer-2.0` stays required AND `other` MUST still revert to VDB!
+    let mut eco_b1 = EcoBuilder::new();
+    eco_b1.vdb("dev-libs/liba-1.0").slot("0/1");
+    eco_b1.vdb("app-misc/pin-1.0").rdepend("=dev-libs/liba-1.0");
+    eco_b1
+        .vdb("app-misc/consumer-1.0")
+        .rdepend("dev-libs/liba:0/1=");
+    eco_b1
+        .vdb("app-misc/other-1.0")
+        .rdepend("dev-libs/liba:0/1=");
+    eco_b1.repo("dev-libs/liba-1.0").slot("0/1");
+    eco_b1.repo("dev-libs/liba-2.0").slot("0/2");
+    eco_b1
+        .repo("app-misc/pin-1.0")
+        .rdepend("=dev-libs/liba-1.0");
+    eco_b1
+        .repo("app-misc/consumer-1.0")
+        .rdepend("dev-libs/liba:=");
+    eco_b1
+        .repo("app-misc/consumer-2.0")
+        .rdepend("dev-libs/liba:=");
+    eco_b1.repo("app-misc/other-1.0").rdepend("dev-libs/liba:=");
+    eco_b1.repo("app-misc/other-2.0").rdepend("dev-libs/liba:=");
+    eco_b1
+        .repo("app-misc/app-1.0")
+        .rdepend(">=app-misc/consumer-2.0");
+    let data_b1 = eco_b1.build();
+
+    let mut r_b1 = req(&["dev-libs/liba", "app-misc/pin", "app-misc/app"]);
+    r_b1.update = true;
+    let plan_b1 = Engine::resolve_loaded(&data_b1, &r_b1);
+    assert!(plan_b1.is_resolved(), "{:?}", plan_b1.conflict);
+    let cpvs_b1 = cpvs(&plan_b1);
+    assert!(
+        cpvs_b1.contains(&"app-misc/consumer-2.0") && !cpvs_b1.contains(&"app-misc/other-2.0"),
+        "required consumer-2.0 must stay while unneeded other-2.0 reverts to VDB: {cpvs_b1:?}"
+    );
+
+    // Counterexample B2 (batch UNSAT per-pin fallback in `prune_speculative_rebuilds`):
+    // `consumer-1.0` VDB hard-blocks `app-misc/newpkg` (`!!app-misc/newpkg`),
+    // whereas `consumer-2.0` drops that blocker. `app-1.0` pulls unversioned
+    // `app-misc/consumer` + `app-misc/newpkg`, so `slot_atoms` matches both
+    // `1.0` and `2.0` and BOTH `consumer` and `other` enter `revert_pins`.
+    // Batch `[consumer->1.0, other->1.0]` hits UNSAT due to `consumer-1.0`'s
+    // hard blocker, and per-pin fallback MUST still revert `other` back to VDB!
+    let mut eco_b2 = EcoBuilder::new();
+    eco_b2.vdb("dev-libs/liba-1.0").slot("0/1");
+    eco_b2.vdb("app-misc/pin-1.0").rdepend("=dev-libs/liba-1.0");
+    eco_b2
+        .vdb("app-misc/consumer-1.0")
+        .rdepend("dev-libs/liba:0/1= !!app-misc/newpkg");
+    eco_b2
+        .vdb("app-misc/other-1.0")
+        .rdepend("dev-libs/liba:0/1=");
+    eco_b2.repo("dev-libs/liba-1.0").slot("0/1");
+    eco_b2.repo("dev-libs/liba-2.0").slot("0/2");
+    eco_b2
+        .repo("app-misc/pin-1.0")
+        .rdepend("=dev-libs/liba-1.0");
+    eco_b2
+        .repo("app-misc/consumer-2.0")
+        .rdepend("dev-libs/liba:=");
+    eco_b2.repo("app-misc/other-1.0").rdepend("dev-libs/liba:=");
+    eco_b2.repo("app-misc/other-2.0").rdepend("dev-libs/liba:=");
+    eco_b2.repo("app-misc/newpkg-1.0");
+    eco_b2
+        .repo("app-misc/app-1.0")
+        .rdepend("app-misc/consumer app-misc/newpkg");
+    let data_b2 = eco_b2.build();
+
+    let mut r_b2 = req(&["dev-libs/liba", "app-misc/pin", "app-misc/app"]);
+    r_b2.update = true;
+    let plan_b2 = Engine::resolve_loaded(&data_b2, &r_b2);
+    assert!(plan_b2.is_resolved(), "{:?}", plan_b2.conflict);
+    let cpvs_b2 = cpvs(&plan_b2);
+    assert!(
+        cpvs_b2.contains(&"app-misc/consumer-2.0")
+            && cpvs_b2.contains(&"app-misc/newpkg-1.0")
+            && !cpvs_b2.contains(&"app-misc/other-2.0"),
+        "per-pin fallback on batch UNSAT must revert other-2.0 while keeping consumer-2.0: {cpvs_b2:?}"
     );
 }

@@ -10,7 +10,7 @@ use mortis_plan::{BlockerKind, ConflictReason, ConflictReport};
 use mortis_pms::{Cpn, Cpv, Slot, parse_dep_expr};
 use resolvo::SolvableId;
 
-use super::{ActionNode, vdb_effective_iuse};
+use super::ActionNode;
 use crate::intern::SolvableEntry;
 use crate::model::{GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::provider::{CandidateMeta, PortageProvider};
@@ -57,9 +57,15 @@ pub(super) fn validate_blocker_uninstall(
         {
             continue;
         }
-        let other_iuse = vdb_effective_iuse(provider, other);
+        let other_use = data.effective_vdb_use(other_vi);
         let orepo = (!other.repo.is_empty()).then_some(other.repo.as_str());
-        if atom.matches_full(&ocpv, &oslot, orepo, &other_iuse, &other.use_enabled) {
+        if atom.matches_full(
+            &ocpv,
+            &oslot,
+            orepo,
+            &other_use.iuse_effective,
+            &other_use.enabled,
+        ) {
             continue;
         }
         survivors.push((ocpv, oslot, orepo.map(str::to_owned)));
@@ -173,13 +179,7 @@ pub(super) fn verify_no_kept_vdb_broken(
         if !mentions_any {
             continue;
         }
-        let eff_iuse = vdb_effective_iuse(provider, kept);
-        let enabled: BTreeSet<String> = kept
-            .use_enabled
-            .iter()
-            .filter(|f| eff_iuse.contains(*f))
-            .cloned()
-            .collect();
+        let kept_use = data.effective_vdb_use(kept_idx);
         for raw in [rdepend, idep, pdepend] {
             if raw.trim().is_empty() {
                 continue;
@@ -188,7 +188,7 @@ pub(super) fn verify_no_kept_vdb_broken(
                 continue;
             };
             rewrite_dep_expr(kept_updates, &mut expr);
-            let grounded = ground_dep_expr(&expr, &enabled);
+            let grounded = ground_dep_expr(&expr, &kept_use.enabled);
             for g in &grounded {
                 if expr_needs_uninstalled_vdb(
                     provider,
@@ -281,13 +281,13 @@ fn expr_satisfied_post_plan(
                 if slot_to_node.contains_key(&(eff_cpv.cpn(), eff_slot.slot.clone())) {
                     return false;
                 }
-                let eff_iuse = vdb_effective_iuse(provider, v);
+                let v_use = data.effective_vdb_use(vi);
                 atom.matches_full(
                     &eff_cpv,
                     &eff_slot,
                     (!v.repo.is_empty()).then_some(v.repo.as_str()),
-                    &eff_iuse,
-                    &v.use_enabled,
+                    &v_use.iuse_effective,
+                    &v_use.enabled,
                 )
             })
         }
@@ -321,13 +321,13 @@ fn find_uninstalled_vdb_in_expr(
                     }
                     let v = &data.vdb.packages[vi];
                     let (eff_cpv, eff_slot) = provider.updates().effective_vdb_cpv_slot(v);
-                    let eff_iuse = vdb_effective_iuse(provider, v);
+                    let v_use = data.effective_vdb_use(vi);
                     atom.matches_full(
                         &eff_cpv,
                         &eff_slot,
                         (!v.repo.is_empty()).then_some(v.repo.as_str()),
-                        &eff_iuse,
-                        &v.use_enabled,
+                        &v_use.iuse_effective,
+                        &v_use.enabled,
                     )
                 })
         }

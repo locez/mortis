@@ -34,9 +34,9 @@ mod multiset;
 
 pub(crate) use self::helpers::selected_only_atoms;
 use self::helpers::{
-    builtin_default_configured_set, parse_set_bool, plugin_expand_error, push_greedy_vdb_slots,
-    push_preserved_consumer_indices, push_raw_atoms, resolve_static_file_path,
-    selected_package_atoms, set_error, substitute_repo_vars,
+    builtin_default_configured_set, merge_preserved_rebuild_sub_out, parse_set_bool,
+    plugin_expand_error, push_greedy_vdb_slots, push_preserved_consumer_indices, push_raw_atoms,
+    resolve_static_file_path, selected_package_atoms, set_error, substitute_repo_vars,
 };
 use crate::sets_var::{eval_variable_set, vdb_slot_atom};
 use crate::target::{TargetError, format_set_did_you_mean_with_disk};
@@ -104,6 +104,8 @@ pub(crate) struct SetExpansionCache<'a> {
     pure_snapshot: bool,
     pre_expanded: Option<&'a BTreeMap<String, Vec<String>>>,
     elf_linkage: Option<&'a ElfLinkageSnapshot>,
+    configured_categories: Option<&'a BTreeSet<String>>,
+    set_errors: HashMap<String, TargetError>,
     plugin_results: HashMap<String, Result<Vec<String>, String>>,
     owner_results: HashMap<(Vec<String>, Vec<String>), Vec<DepAtom>>,
 }
@@ -116,45 +118,50 @@ impl<'a> SetExpansionCache<'a> {
             pure_snapshot: false,
             pre_expanded: None,
             elf_linkage: None,
+            configured_categories: None,
+            set_errors: HashMap::new(),
             plugin_results: HashMap::new(),
             owner_results: HashMap::new(),
         }
     }
 
     /// Creates a pure Phase-1 cache backed strictly by pre-expanded snapshot
-    /// sets and optional [`ElfLinkageSnapshot`] (zero disk/subprocess I/O).
+    /// sets, optional [`ElfLinkageSnapshot`], and optional Phase-0
+    /// `configured_categories` (zero disk/subprocess I/O).
     pub(crate) fn from_snapshot(
         expanded_sets: &'a BTreeMap<String, Vec<String>>,
         elf_linkage: Option<&'a ElfLinkageSnapshot>,
+        configured_categories: Option<&'a BTreeSet<String>>,
     ) -> Self {
         Self {
             expander: None,
             pure_snapshot: true,
             pre_expanded: Some(expanded_sets),
             elf_linkage,
+            configured_categories,
+            set_errors: HashMap::new(),
             plugin_results: HashMap::new(),
             owner_results: HashMap::new(),
         }
     }
 
-    /// Like [`Self::from_snapshot`], seeding captured Phase-0 plugin error
-    /// details so live `Engine` callers preserve exact diagnostics without
-    /// spawning subprocesses in Phase 1.
+    /// Like [`Self::from_snapshot`], seeding captured Phase-0 set expansion
+    /// [`TargetError`]s so live `Engine` callers preserve exact diagnostics
+    /// without spawning subprocesses or touching disk in Phase 1.
     pub(crate) fn from_snapshot_with_errors(
         expanded_sets: &'a BTreeMap<String, Vec<String>>,
         elf_linkage: Option<&'a ElfLinkageSnapshot>,
-        plugin_errors: HashMap<String, String>,
+        configured_categories: Option<&'a BTreeSet<String>>,
+        set_errors: HashMap<String, TargetError>,
     ) -> Self {
-        let plugin_results = plugin_errors
-            .into_iter()
-            .map(|(k, v)| (k, Err(v)))
-            .collect();
         Self {
             expander: None,
             pure_snapshot: true,
             pre_expanded: Some(expanded_sets),
             elf_linkage,
-            plugin_results,
+            configured_categories,
+            set_errors,
+            plugin_results: HashMap::new(),
             owner_results: HashMap::new(),
         }
     }
@@ -195,9 +202,7 @@ impl<'a> SetExpansionCache<'a> {
         includes: Vec<String>,
         excludes: Vec<String>,
     ) -> Vec<DepAtom> {
-        if self.pure_snapshot {
-            return Vec::new();
-        }
+        debug_assert!(!self.pure_snapshot);
         let key = (includes, excludes);
         if let Some(cached) = self.owner_results.get(&key) {
             return cached.clone();
@@ -237,6 +242,7 @@ pub(crate) fn set_reinstalls_when_unselective(name: &str) -> bool {
 /// `"did you mean: @...?"` diagnostics.
 pub(crate) fn known_set_names_with_disk(
     config: &PortageConfig,
+    configured_categories: Option<&BTreeSet<String>>,
     allow_disk: bool,
 ) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
@@ -252,7 +258,7 @@ pub(crate) fn known_set_names_with_disk(
     for s in config.sets.custom.keys() {
         names.insert(s.clone());
     }
-    collect_multiset_known_names(config, allow_disk, &mut names);
+    collect_multiset_known_names(config, configured_categories, allow_disk, &mut names);
     names
 }
 
@@ -309,6 +315,9 @@ fn expand_set_inner(
     }
     if !visited.insert(name.to_owned()) {
         return Ok(());
+    }
+    if let Some(err) = cache.set_errors.get(name) {
+        return Err(err.clone());
     }
 
     let sets = &config.sets;
@@ -382,6 +391,10 @@ fn expand_set_inner(
             if let Some(elf) = cache.elf_linkage {
                 push_preserved_consumer_indices(updates, vdb, elf, out);
             } else if let Some(pre) = cache.pre_expanded("preserved-rebuild") {
+                // Expand into a fresh buffer so prior unrelated atoms in `out.atoms`
+                // are never marked for forced rebuild while overlapping preserved
+                // atoms are still recorded.
+                let mut sub_out = ExpandedSet::default();
                 expand_raw_entries(
                     config,
                     updates,
@@ -392,27 +405,9 @@ fn expand_set_inner(
                     cache,
                     strict,
                     false,
-                    out,
+                    &mut sub_out,
                 )?;
-                for atom in &out.atoms {
-                    if let Some(slot) = atom.slot.as_ref().and_then(|s| s.slot()) {
-                        out.preserved_slots
-                            .insert((atom.cpn.clone(), slot.to_owned()));
-                    } else {
-                        for cpn in updates.reverse_move_aliases(&atom.cpn) {
-                            for pkg in vdb.get(&cpn) {
-                                let (eff_cpv, eff_slot) = updates.effective_vdb_cpv_slot(pkg);
-                                if atom.matches_pkg(
-                                    &eff_cpv,
-                                    Some(&eff_slot),
-                                    (!pkg.repo.is_empty()).then_some(pkg.repo.as_str()),
-                                ) {
-                                    out.preserved_slots.insert((eff_cpv.cpn(), eff_slot.slot));
-                                }
-                            }
-                        }
-                    }
-                }
+                merge_preserved_rebuild_sub_out(updates, vdb, sub_out, out);
             } else if !cache.pure_snapshot && !sets.preserved_rebuild.is_empty() {
                 let elf = collect_elf_linkage(config, vdb);
                 push_preserved_consumer_indices(updates, vdb, &elf, out);
@@ -469,7 +464,15 @@ fn expand_set_inner(
         );
     }
 
-    match try_expand_native_multiset(config, updates, vdb, name, !cache.pure_snapshot, out)? {
+    match try_expand_native_multiset(
+        config,
+        updates,
+        vdb,
+        name,
+        cache.configured_categories,
+        !cache.pure_snapshot,
+        out,
+    )? {
         MultisetMatch::Expanded => return Ok(()),
         MultisetMatch::DelegatePlugin { class } => {
             return expand_via_plugin(
@@ -515,7 +518,12 @@ fn expand_set_inner(
     }
 
     let mut hints = Vec::new();
-    if let Some(dym) = format_set_did_you_mean_with_disk(config, name, !cache.pure_snapshot) {
+    if let Some(dym) = format_set_did_you_mean_with_disk(
+        config,
+        name,
+        cache.configured_categories,
+        !cache.pure_snapshot,
+    ) {
         hints.push(dym);
     }
     Err(TargetError {
@@ -569,6 +577,11 @@ fn expand_configured_set(
     let canonical_class = canonical_set_class(&cfg.class);
     match canonical_class {
         "dbapi.OwnerSet" => {
+            if cache.pure_snapshot {
+                return Err(set_error(format!(
+                    "package set '@{name}' (OwnerSet) requires Phase-0 pre-expansion in ResolveSnapshot::expanded_sets"
+                )));
+            }
             if let Some(files_raw) = cfg.fields.get("files") {
                 let includes = split_shell_words(files_raw);
                 let excludes = cfg
@@ -597,6 +610,7 @@ fn expand_configured_set(
                 vdb,
                 name,
                 cfg,
+                cache.configured_categories,
                 !cache.pure_snapshot,
                 out,
             )? {
@@ -638,23 +652,31 @@ fn expand_configured_set(
             {
                 let raw_filename = raw_filename.trim();
                 if !raw_filename.is_empty() && !raw_filename.contains('%') {
+                    let (substituted, has_repo_var) =
+                        substitute_repo_vars(raw_filename, config, name)?;
                     if cache.pure_snapshot {
-                        owned_lines = Vec::new();
-                        Some(&owned_lines)
-                    } else {
-                        let (substituted, has_repo_var) =
-                            substitute_repo_vars(raw_filename, config, name)?;
-                        let resolved = if has_repo_var {
-                            PathBuf::from(substituted)
-                        } else {
-                            resolve_static_file_path(config, Path::new(&substituted))
-                        };
-                        owned_lines = read_grab_lines(&resolved);
-                        Some(&owned_lines)
+                        return Err(set_error(format!(
+                            "package set '@{name}' (StaticFileSet) requires Phase-0 pre-expansion in ResolveSnapshot::expanded_sets"
+                        )));
                     }
+                    let resolved = if has_repo_var {
+                        PathBuf::from(substituted)
+                    } else {
+                        resolve_static_file_path(config, Path::new(&substituted))
+                    };
+                    owned_lines = read_grab_lines(&resolved);
+                    Some(&owned_lines)
+                } else if cache.pure_snapshot {
+                    return Err(set_error(format!(
+                        "package set '@{name}' (StaticFileSet) requires Phase-0 pre-expansion in ResolveSnapshot::expanded_sets"
+                    )));
                 } else {
                     None
                 }
+            } else if cache.pure_snapshot {
+                return Err(set_error(format!(
+                    "package set '@{name}' (StaticFileSet) requires Phase-0 pre-expansion in ResolveSnapshot::expanded_sets"
+                )));
             } else {
                 config.sets.custom.get(name).map(Vec::as_slice)
             };
@@ -820,6 +842,7 @@ pub(crate) fn pre_expand_set_for_snapshot(
                     vdb,
                     name,
                     &cfg,
+                    None,
                     true,
                     &mut expanded,
                 )? {
@@ -880,7 +903,7 @@ pub(crate) fn pre_expand_set_for_snapshot(
     }
 
     let mut expanded = ExpandedSet::default();
-    match try_expand_native_multiset(config, updates, vdb, name, true, &mut expanded)? {
+    match try_expand_native_multiset(config, updates, vdb, name, None, true, &mut expanded)? {
         MultisetMatch::Expanded => {
             return Ok(Some(
                 expanded.atoms.into_iter().map(|a| a.to_string()).collect(),

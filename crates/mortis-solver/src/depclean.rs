@@ -20,7 +20,6 @@ use crate::model::{DepClass, GroundedAtom, GroundedExpr, ground_dep_expr};
 use crate::policy::routing::{
     DepRouteCtx, DepRouting, SolvableKind, parse_eapi_num, route_dep_class,
 };
-use crate::provider::broot::is_cross_root;
 use crate::provider::exclude::FilterPattern;
 use crate::sets::{ExpandedSet, SetExpansionCache, expand_set_with_updates, selected_only_atoms};
 use crate::target::{VdbTargetResult, format_did_you_mean, resolve_vdb_target};
@@ -80,7 +79,7 @@ pub(crate) fn compute_depclean_on_universe(
     set_cache: &mut SetExpansionCache<'_>,
 ) -> Result<DepcleanPlan, PlanError> {
     let t0 = Instant::now();
-    let config = universe.config;
+    let config: &PortageConfig = &universe.config;
     let vdb = universe.vdb;
     if config.sets.system.is_empty()
         && config.sets.profile.is_empty()
@@ -330,7 +329,7 @@ impl<'a> DepcleanCtx<'a> {
             pending_any_of: Vec::new(),
             unsatisfied_deps: BTreeSet::new(),
             with_bdeps,
-            cross_root: is_cross_root(universe.config),
+            cross_root: universe.is_cross_root(),
         }
     }
 
@@ -751,6 +750,7 @@ impl<'a> DepcleanCtx<'a> {
                 deep_active: true,
                 in_complete_graph: false,
                 full_complete_graph: false,
+                removal_action: true,
             });
             if !routing.is_target_root() {
                 continue;

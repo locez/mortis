@@ -29,7 +29,10 @@ pub struct ProfileNodeDto {
     /// Whether build-ID atoms are permitted.
     #[serde(default, skip_serializing_if = "is_false")]
     pub allow_build_id: bool,
-    /// Whether this node is `/etc/portage/profile` user config.
+    /// Whether this node was loaded from `/etc/portage/profile` (even with an explicit `eapi`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_user_profile: bool,
+    /// Whether this node is `/etc/portage/profile` without explicit `eapi` (`USE_EXPAND:` syntax).
     #[serde(default, skip_serializing_if = "is_false")]
     pub user_config: bool,
     /// Filtered `make.defaults` variables.
@@ -158,6 +161,7 @@ impl ProfileNodeDto {
             profile_formats: n.profile_formats.clone(),
             allow_repo_deps: n.allow_repo_deps,
             allow_build_id: n.allow_build_id,
+            is_user_profile: n.is_user_profile,
             user_config: n.user_config,
             make_defaults: n.make_defaults.clone(),
             packages: n.packages.clone(),
@@ -189,6 +193,7 @@ impl ProfileNodeDto {
             profile_formats: self.profile_formats,
             allow_repo_deps: self.allow_repo_deps,
             allow_build_id: self.allow_build_id,
+            is_user_profile: self.is_user_profile,
             user_config: self.user_config,
             make_defaults: self.make_defaults,
             packages: self.packages,

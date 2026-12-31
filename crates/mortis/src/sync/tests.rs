@@ -17,10 +17,6 @@ use super::dash::{
     SyncDashState, SyncVerboseNotes, clear_sync_dashboard, draw_sync_dashboard,
     format_sync_summary, sync_dashboard_lines, write_sync_json,
 };
-use super::engine::{
-    build_dry_run_report, check_repo_writable_path, describe_planned_backend,
-    first_unwritable_repo_path, select_repos,
-};
 use super::git::{
     build_git_clone_args, build_git_fetch_args, effective_fetch_depth, resolve_effective_volatile,
 };
@@ -28,6 +24,10 @@ use super::git_fastpath::is_transient_git_error;
 use super::git_verify::{
     GIT_SECURITY_CONFIG, build_git_ceiling_directories, build_git_repo_prefix,
     build_git_verify_commit_args, should_pass_safe_directory,
+};
+use super::plan::{
+    build_dry_run_report, check_repo_writable_path, describe_planned_backend,
+    first_unwritable_repo_path, select_repos,
 };
 use super::proc::{
     ActiveProcessRegistry, SyncCtx, SyncUserSpec, TempDirGuard, ToolEnv, apply_sync_user_drop,

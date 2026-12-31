@@ -324,6 +324,17 @@ fn pattern_has_slot(pat: &PackagePattern) -> bool {
     }
 }
 
+/// Static Portage `ordered_by_atom_specificity` sort key (ascending =
+/// least-specific first, most-specific last).
+pub(crate) fn pattern_static_specificity_key(pat: &PackagePattern) -> (i8, u8, bool, bool) {
+    (
+        specificity_tier(pat),
+        wildcard_specificity(pat),
+        pattern_has_repo(pat),
+        pattern_has_slot(pat),
+    )
+}
+
 /// For tier-2 unslotted range atoms (`>`, `<`, `>=`, `<=`), returns `Some(Greater)`
 /// when `cand_ver` is strictly closer to `pkg_ver` than `best_ver`, `Some(Less)`
 /// when `best_ver` is strictly closer, and `None` when equal or incomparable

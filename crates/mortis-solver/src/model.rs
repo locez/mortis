@@ -307,6 +307,21 @@ pub(crate) enum GroundedExpr {
     AnyOf(Vec<Self>),
 }
 
+/// Formats a grounded dependency expression back into canonical PMS syntax.
+pub(crate) fn format_grounded_expr(expr: &GroundedExpr) -> String {
+    match expr {
+        GroundedExpr::Atom(atom) => atom.to_string(),
+        GroundedExpr::AllOf(items) => {
+            let parts: Vec<String> = items.iter().map(format_grounded_expr).collect();
+            format!("( {} )", parts.join(" "))
+        }
+        GroundedExpr::AnyOf(branches) => {
+            let parts: Vec<String> = branches.iter().map(format_grounded_expr).collect();
+            format!("|| ( {} )", parts.join(" "))
+        }
+    }
+}
+
 /// Evaluates `UseCond` nodes in `expr` against `parent_enabled` and flattens
 /// trivial wrappers into a canonical conjunction list (empty `|| ( )` ignored).
 pub(crate) fn ground_dep_expr(

@@ -27,8 +27,9 @@ use crate::output::Style;
 /// `Verbosity::Normal` before truncating with a `-v` hint.
 pub(crate) const NORMAL_DIFF_ROW_LIMIT: usize = 15;
 
-/// Verbose note text recorded by `sync_one_repo` when `warm_repo_snapshot`
-/// writes or refreshes a repository's snapshot.
+/// Verbose note text recorded by `warm_updated_repo_caches` when
+/// `mortis_store::cache::warm_repo_caches_for` writes or refreshes a
+/// repository's snapshot.
 pub(crate) const WARMED_SNAPSHOT_NOTE: &str = "warmed md5-cache snapshot";
 
 /// Parsed `@world` atom matcher indexed by `category/package`.

@@ -932,6 +932,9 @@ fn help_and_version() {
                 let mut argv = vec![OsString::from(subcmd)];
                 if flag.long == "skipfirst" {
                     argv.push(OsString::from("--resume"));
+                } else if flag.long == "raw-paths" {
+                    argv.push(OsString::from("--dump-snapshot"));
+                    argv.push(OsString::from("snap.json.zst"));
                 }
                 argv.push(OsString::from(&tok));
                 if let Some(val) = dummy_value(flag.value_kind) {
@@ -1140,4 +1143,28 @@ fn verbose_conflicts_and_backtrack_flags_parse_validate_and_scope_strictly() {
         assert!(!h.contains("--verbose-conflicts"), "{topic:?}: {h}");
         assert!(!h.contains("--backtrack"), "{topic:?}: {h}");
     }
+}
+
+#[test]
+fn raw_paths_requires_dump_snapshot() {
+    for bad in [
+        "resolve --raw-paths @world",
+        "prune --raw-paths",
+        "prune -p --raw-paths",
+        "-pc --raw-paths",
+    ] {
+        let err = parse_line(bad).unwrap_err();
+        assert!(
+            err.contains("--raw-paths requires --dump-snapshot"),
+            "{bad:?}: unexpected error: {err}"
+        );
+    }
+
+    let ok_res = resolve("resolve --raw-paths --dump-snapshot /tmp/out.zst @world").unwrap();
+    assert_eq!(ok_res.dump_snapshot, Some(PathBuf::from("/tmp/out.zst")));
+    assert!(ok_res.raw_paths);
+
+    let ok_prune = prune("prune --raw-paths --dump-snapshot=/tmp/dep.zst").unwrap();
+    assert_eq!(ok_prune.dump_snapshot, Some(PathBuf::from("/tmp/dep.zst")));
+    assert!(ok_prune.raw_paths);
 }

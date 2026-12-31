@@ -13,7 +13,6 @@ use mortis_pms::{
     parse_license, parse_restrict_or_properties, parse_src_uri,
 };
 use mortis_store::cache::RepoPkg;
-use mortis_store::config::PortageConfig;
 use mortis_store::packages::BinpkgEntry;
 use mortis_store::use_eval::{PkgMeta, UseEvaluator};
 
@@ -82,7 +81,6 @@ pub(crate) enum VisibilityMode {
 
 /// Read-only environment context for [`eval_visibility`].
 pub(crate) struct VisibilityCtx<'a> {
-    pub(crate) config: &'a PortageConfig,
     pub(crate) evaluator: &'a UseEvaluator,
     pub(crate) filters: Option<&'a ResolveFilters>,
     pub(crate) accept_chosts: &'a [String],
@@ -116,8 +114,10 @@ pub(crate) struct BinpkgVisibilityInput<'a> {
     pub(crate) live_ebuild_slot: Option<&'a Slot>,
     /// Precomputed `_reinstall_for_flags` diff for `--binpkg-respect-use` (`VIS-08`).
     pub(crate) use_diff: Vec<String>,
-    /// Whether built-vs-live deps differ under `--binpkg-changed-deps` (`VIS-08`).
-    pub(crate) deps_differ: bool,
+    /// Lazy predicate checking whether built-vs-live deps differ under
+    /// `--binpkg-changed-deps` (`VIS-08`); evaluated only after cheap visibility
+    /// checks pass.
+    pub(crate) deps_differ: &'a dyn Fn() -> bool,
 }
 
 /// Installed-VDB candidate inputs for [`eval_visibility`].
@@ -198,7 +198,6 @@ fn eval_ebuild_visibility(
 
     // VIS-07: lazy PMS syntax, EAPI atom rules, and IUSE_EFFECTIVE checks on *DEPEND & SRC_URI.
     if let Some(tag) = validate_dep_fields(
-        ctx.config,
         ctx.evaluator,
         &pkg.eapi,
         eapi_num,
@@ -215,7 +214,6 @@ fn eval_ebuild_visibility(
         return VisibilityOutcome::Excluded(tag);
     }
     if let Some(tag) = validate_src_uri(
-        ctx.config,
         ctx.evaluator,
         &pkg.src_uri,
         &pkg.eapi,
@@ -233,7 +231,6 @@ fn eval_ebuild_visibility(
         match pkg.parse_required_use() {
             Ok(req_expr) => {
                 if let Some(tag) = validate_required_use_expr(
-                    ctx.config,
                     ctx.evaluator,
                     &req_expr,
                     &pkg.eapi,
@@ -324,9 +321,9 @@ fn eval_binpkg_visibility(
         });
     }
 
-    // VIS-08: --changed-slot slot drift vs live equivalent ebuild (SAT mode).
-    if mode == VisibilityMode::Sat
-        && ctx.changed_slot
+    // VIS-08: --changed-slot slot drift vs live equivalent ebuild (both SAT
+    // and BinpkgProactive so drifted binpkgs never suppress proactive rebuilds).
+    if ctx.changed_slot
         && let Some(eb_slot) = input.live_ebuild_slot
         && !eb_slot.same_effective(input.eff_slot)
     {
@@ -353,7 +350,6 @@ fn eval_binpkg_visibility(
 
     // VIS-07: lazy PMS syntax & IUSE_EFFECTIVE validation on *DEPEND.
     if let Some(tag) = validate_dep_fields(
-        ctx.config,
         ctx.evaluator,
         &pkg.eapi,
         eapi_num,
@@ -370,13 +366,13 @@ fn eval_binpkg_visibility(
         return VisibilityOutcome::Excluded(tag);
     }
 
-    // VIS-08: --binpkg-respect-use & --binpkg-changed-deps.
+    // VIS-08: --binpkg-respect-use & lazy --binpkg-changed-deps.
     if ctx.check_binpkg_use && !input.use_diff.is_empty() {
         return VisibilityOutcome::Excluded(ExclusionTag::BinpkgUseMismatch {
             flags: input.use_diff,
         });
     }
-    if ctx.check_binpkg_changed_deps && input.deps_differ {
+    if ctx.check_binpkg_changed_deps && (input.deps_differ)() {
         return VisibilityOutcome::Excluded(ExclusionTag::BinpkgChangedDeps);
     }
 
@@ -408,7 +404,6 @@ fn check_common_masks_and_misc(
         });
     }
     if let Some(tag) = validate_misc_exprs(
-        ctx.config,
         ctx.evaluator,
         eapi_num,
         iuse_effective,
@@ -513,43 +508,6 @@ pub(crate) fn chost_is_accepted(accept_chosts: &[String], chost: &str) -> bool {
             .any(|pat| chost_matches_pattern(chost, pat))
 }
 
-/// Returns `true` when `flag` is an implicit pre-EAPI-5 flag (`ARCH`,
-/// `USE_EXPAND` prefix, `USE_EXPAND_UNPREFIXED`, `build`, `bootstrap`, `test`,
-/// or profile `IUSE_EFFECTIVE`) (`PROJ-03`, `VIS-07`).
-pub(crate) fn eapi_pre5_implicit_flag(
-    config: &PortageConfig,
-    evaluator: &UseEvaluator,
-    flag: &str,
-) -> bool {
-    if evaluator.profile_iuse_effective().contains(flag)
-        || matches!(flag, "build" | "bootstrap" | "test")
-        || config.var("ARCH").is_some_and(|a| a.trim() == flag)
-    {
-        return true;
-    }
-    for expand_key in ["USE_EXPAND", "USE_EXPAND_HIDDEN"] {
-        if let Some(expand) = config.var(expand_key)
-            && expand.split_whitespace().any(|var| {
-                flag.len() > var.len() + 1
-                    && flag.as_bytes()[var.len()] == b'_'
-                    && flag[..var.len()].eq_ignore_ascii_case(var)
-            })
-        {
-            return true;
-        }
-    }
-    if let Some(unpref) = config.var("USE_EXPAND_UNPREFIXED")
-        && unpref.split_whitespace().any(|var| {
-            config
-                .var(var)
-                .is_some_and(|vals| vals.split_whitespace().any(|v| v == flag))
-        })
-    {
-        return true;
-    }
-    false
-}
-
 fn check_eapi_exclusion(eapi: &str) -> Option<ExclusionTag> {
     if !eapi_is_supported(eapi) {
         return Some(ExclusionTag::InvalidMetadata {
@@ -569,7 +527,6 @@ fn check_iuse_defaults_eapi(eapi: &str, iuse: &[IuseEntry]) -> Option<ExclusionT
 }
 
 fn validate_misc_exprs(
-    config: &PortageConfig,
     evaluator: &UseEvaluator,
     eapi_num: u32,
     iuse_effective: &BTreeSet<String>,
@@ -579,7 +536,7 @@ fn validate_misc_exprs(
 ) -> Option<ExclusionTag> {
     let valid = |flag: &str| {
         iuse_effective.contains(flag)
-            || (eapi_num < 5 && eapi_pre5_implicit_flag(config, evaluator, flag))
+            || (eapi_num < 5 && evaluator.is_eapi_pre5_iuse_implicit(flag))
     };
     for (field, raw, allow_any_of) in [
         ("LICENSE", license, true),
@@ -615,7 +572,6 @@ fn validate_misc_exprs(
 }
 
 fn validate_dep_fields(
-    config: &PortageConfig,
     evaluator: &UseEvaluator,
     eapi: &str,
     eapi_num: u32,
@@ -625,7 +581,7 @@ fn validate_dep_fields(
 ) -> Option<ExclusionTag> {
     let valid = |flag: &str| {
         iuse_effective.contains(flag)
-            || (eapi_num < 5 && eapi_pre5_implicit_flag(config, evaluator, flag))
+            || (eapi_num < 5 && evaluator.is_eapi_pre5_iuse_implicit(flag))
     };
     for (field, raw) in fields {
         if raw.trim().is_empty() {
@@ -652,7 +608,6 @@ fn validate_dep_fields(
 }
 
 fn validate_required_use_expr(
-    config: &PortageConfig,
     evaluator: &UseEvaluator,
     expr: &RequiredUseExpr,
     eapi: &str,
@@ -666,7 +621,7 @@ fn validate_required_use_expr(
     }
     let valid = |flag: &str| {
         iuse_effective.contains(flag)
-            || (eapi_num < 5 && eapi_pre5_implicit_flag(config, evaluator, flag))
+            || (eapi_num < 5 && evaluator.is_eapi_pre5_iuse_implicit(flag))
     };
     let mut stack = vec![expr];
     while let Some(node) = stack.pop() {
@@ -696,7 +651,6 @@ fn validate_required_use_expr(
 }
 
 fn validate_src_uri(
-    config: &PortageConfig,
     evaluator: &UseEvaluator,
     raw: &str,
     eapi: &str,
@@ -708,7 +662,7 @@ fn validate_src_uri(
     }
     let valid = |flag: &str| {
         iuse_effective.contains(flag)
-            || (eapi_num < 5 && eapi_pre5_implicit_flag(config, evaluator, flag))
+            || (eapi_num < 5 && evaluator.is_eapi_pre5_iuse_implicit(flag))
     };
     if fast_src_uri_ok(raw, eapi_num, &valid) {
         return None;

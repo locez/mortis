@@ -839,7 +839,7 @@ fn prune_speculative_rebuilds(
             break;
         }
         let mut trial = pinned_constraints.clone();
-        trial.extend(revert_pins);
+        trial.extend(revert_pins.iter().copied());
         if let Ok(pruned) = solver.solve(
             Problem::new()
                 .requirements(reqs.to_vec())
@@ -848,7 +848,28 @@ fn prune_speculative_rebuilds(
         ) {
             *pinned_constraints = trial;
             *solution = pruned;
-        } else {
+            continue;
+        }
+        // Batch UNSAT fallback: try pins individually so one un-revertible pin
+        // cannot poison unrelated genuinely unneeded speculative reverts.
+        let mut any_reverted = false;
+        if revert_pins.len() > 1 {
+            for pin in revert_pins {
+                let mut single = pinned_constraints.clone();
+                single.push(pin);
+                if let Ok(pruned) = solver.solve(
+                    Problem::new()
+                        .requirements(reqs.to_vec())
+                        .constraints(single.clone())
+                        .soft_requirements(soft_reqs.to_vec()),
+                ) {
+                    *pinned_constraints = single;
+                    *solution = pruned;
+                    any_reverted = true;
+                }
+            }
+        }
+        if !any_reverted {
             break;
         }
     }
