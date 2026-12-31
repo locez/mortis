@@ -547,7 +547,10 @@ fn greedy_static_set_honors_moves_and_end_to_end_multi_slot_solve() {
 
     let req = ResolveRequest {
         targets: vec!["@py-greedy".into()],
-        update: true,
+        upgrade: mortis_plan::UpgradePolicy {
+            update: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let plan = Engine::resolve_loaded(&data, &req);
@@ -570,7 +573,10 @@ fn greedy_static_set_honors_moves_and_end_to_end_multi_slot_solve() {
         &bad_data,
         &ResolveRequest {
             targets: vec!["@world".into()],
-            update: true,
+            upgrade: mortis_plan::UpgradePolicy {
+                update: true,
+                ..Default::default()
+            },
             ..Default::default()
         },
     );

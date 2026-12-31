@@ -141,7 +141,10 @@ fn h2_higher_priority_overlay_beats_installed_repo_affinity() {
     // Upgrade `-u`: selects foo-2.0::ovl (priority 50 > -1000).
     let req_u = ResolveRequest {
         targets: vec!["app-misc/foo".into()],
-        update: true,
+        upgrade: mortis_plan::UpgradePolicy {
+            update: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let plan_u = Engine::resolve_loaded(&data, &req_u);
@@ -185,9 +188,12 @@ fn m1_newuse_and_changed_use_ignore_implicit_profile_flag_toggles() {
     for (newuse, changed_use) in [(true, false), (false, true)] {
         let req = ResolveRequest {
             targets: vec!["app-misc/foo".into()],
-            update: true,
-            newuse,
-            changed_use,
+            upgrade: mortis_plan::UpgradePolicy {
+                update: true,
+                newuse,
+                changed_use,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let plan = Engine::resolve_loaded(&data, &req);
@@ -215,8 +221,11 @@ fn m3_usepkgonly_ranks_newest_build_time_ahead_of_use_mismatch() {
     };
     let req = ResolveRequest {
         targets: vec!["app-misc/foo".into()],
-        usepkg: true,
-        usepkgonly: true,
+        binpkg: mortis_plan::BinpkgPolicy {
+            usepkg: true,
+            usepkgonly: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let plan = Engine::resolve_loaded(&data, &req);
@@ -338,8 +347,14 @@ fn changed_slot_checks_equiv_ebuild_not_stale_binpkg() {
     };
     let req = ResolveRequest {
         targets: vec!["app-misc/foo".into()],
-        usepkg: true,
-        changed_slot: true,
+        binpkg: mortis_plan::BinpkgPolicy {
+            usepkg: true,
+            ..Default::default()
+        },
+        upgrade: mortis_plan::UpgradePolicy {
+            changed_slot: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let plan = Engine::resolve_loaded(&data, &req);
@@ -378,9 +393,15 @@ fn m21_and_m6_usepkgonly_downgrades_chost_and_dynamic_keyword_mismatched_vdb() {
     // M21: VDB CHOST mismatch downgrades to matching binpkg under `-u -K`.
     let req_chost = ResolveRequest {
         targets: vec!["app-misc/bar".into()],
-        update: true,
-        usepkg: true,
-        usepkgonly: true,
+        upgrade: mortis_plan::UpgradePolicy {
+            update: true,
+            ..Default::default()
+        },
+        binpkg: mortis_plan::BinpkgPolicy {
+            usepkg: true,
+            usepkgonly: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let plan_chost = Engine::resolve_loaded(&data, &req_chost);
@@ -393,10 +414,19 @@ fn m21_and_m6_usepkgonly_downgrades_chost_and_dynamic_keyword_mismatched_vdb() {
     // M6: dynamic-deps=y sees live ~amd64 keyword drop and downgrades to baz-1.0.
     let req_dyn_y = ResolveRequest {
         targets: vec!["app-misc/baz".into()],
-        update: true,
-        usepkg: true,
-        usepkgonly: true,
-        dynamic_deps: true,
+        upgrade: mortis_plan::UpgradePolicy {
+            update: true,
+            ..Default::default()
+        },
+        binpkg: mortis_plan::BinpkgPolicy {
+            usepkg: true,
+            usepkgonly: true,
+            ..Default::default()
+        },
+        graph: mortis_plan::GraphPolicy {
+            dynamic_deps: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let plan_dyn_y = Engine::resolve_loaded(&data, &req_dyn_y);
@@ -407,7 +437,10 @@ fn m21_and_m6_usepkgonly_downgrades_chost_and_dynamic_keyword_mismatched_vdb() {
 
     // M6: dynamic-deps=n keeps installed baz-2.0 (VDB still has amd64).
     let req_dyn_n = ResolveRequest {
-        dynamic_deps: false,
+        graph: mortis_plan::GraphPolicy {
+            dynamic_deps: false,
+            ..Default::default()
+        },
         ..req_dyn_y
     };
     let plan_dyn_n = Engine::resolve_loaded(&data, &req_dyn_n);
@@ -430,7 +463,10 @@ fn m10_buildpkg_proactive_schedules_rebuild_only_when_current_binpkg_missing() {
 
     let req_u = ResolveRequest {
         targets: vec!["app-misc/foo".into()],
-        update: true,
+        upgrade: mortis_plan::UpgradePolicy {
+            update: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
 
@@ -451,7 +487,10 @@ fn m10_buildpkg_proactive_schedules_rebuild_only_when_current_binpkg_missing() {
         &data_none,
         &ResolveRequest {
             targets: vec!["app-misc/foo".into()],
-            noreplace: true,
+            selection: mortis_plan::SelectionPolicy {
+                noreplace: true,
+                ..Default::default()
+            },
             ..Default::default()
         },
     );
@@ -461,7 +500,10 @@ fn m10_buildpkg_proactive_schedules_rebuild_only_when_current_binpkg_missing() {
     let plan_excl = Engine::resolve_loaded(
         &data_none,
         &ResolveRequest {
-            buildpkg_exclude: vec!["app-misc/foo".into()],
+            selection: mortis_plan::SelectionPolicy {
+                buildpkg_exclude: vec!["app-misc/foo".into()],
+                ..Default::default()
+            },
             ..req_u.clone()
         },
     );
@@ -480,7 +522,10 @@ fn m10_buildpkg_proactive_schedules_rebuild_only_when_current_binpkg_missing() {
     let plan_ok = Engine::resolve_loaded(
         &data_ok,
         &ResolveRequest {
-            usepkg_exclude: vec!["app-misc/foo".into()],
+            selection: mortis_plan::SelectionPolicy {
+                usepkg_exclude: vec!["app-misc/foo".into()],
+                ..Default::default()
+            },
             ..req_u.clone()
         },
     );
@@ -511,8 +556,11 @@ fn m10_buildpkg_proactive_schedules_rebuild_only_when_current_binpkg_missing() {
         Engine::resolve_loaded(
             &data_remote,
             &ResolveRequest {
-                getbinpkg: true,
-                usepkg: true,
+                binpkg: mortis_plan::BinpkgPolicy {
+                    getbinpkg: true,
+                    usepkg: true,
+                    ..Default::default()
+                },
                 ..req_u.clone()
             },
         )
@@ -546,7 +594,10 @@ fn m10_buildpkg_proactive_schedules_rebuild_only_when_current_binpkg_missing() {
         &data_sys,
         &ResolveRequest {
             targets: vec!["app-misc/sys".into(), "app-misc/nonsys".into()],
-            update: true,
+            upgrade: mortis_plan::UpgradePolicy {
+                update: true,
+                ..Default::default()
+            },
             ..Default::default()
         },
     );
@@ -561,7 +612,10 @@ fn m10_buildpkg_proactive_schedules_rebuild_only_when_current_binpkg_missing() {
     };
     let req_live = ResolveRequest {
         targets: vec!["app-misc/live".into()],
-        update: true,
+        upgrade: mortis_plan::UpgradePolicy {
+            update: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     assert!(
@@ -597,12 +651,18 @@ fn rebuilt_binaries_timestamp_gates_replacement() {
         };
         let req = ResolveRequest {
             targets: vec!["app-misc/foo".into()],
-            update: true,
-            deep: true,
-            usepkg: true,
-            usepkgonly: true,
-            rebuilt_binaries: Some(true),
-            rebuilt_binaries_timestamp: ts,
+            upgrade: mortis_plan::UpgradePolicy {
+                update: true,
+                deep: true,
+                ..Default::default()
+            },
+            binpkg: mortis_plan::BinpkgPolicy {
+                usepkg: true,
+                usepkgonly: true,
+                rebuilt_binaries: Some(true),
+                rebuilt_binaries_timestamp: ts,
+                ..Default::default()
+            },
             ..Default::default()
         };
         Engine::resolve_loaded(&data, &req).actions
@@ -653,9 +713,15 @@ fn preferred_visible_subslot_picks_beats_vdb_rebuilt_binpkg_under_newrepo() {
     let binpkgs = BinpkgIndex::from_packages(vec![bin_gentoo]);
     let req = ResolveRequest {
         targets: vec!["dev-libs/liba".into()],
-        newrepo: true,
-        usepkg: true,
-        rebuilt_binaries: Some(true),
+        upgrade: mortis_plan::UpgradePolicy {
+            newrepo: true,
+            ..Default::default()
+        },
+        binpkg: mortis_plan::BinpkgPolicy {
+            usepkg: true,
+            rebuilt_binaries: Some(true),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let uni = crate::universe::PortageUniverse::from_parts(

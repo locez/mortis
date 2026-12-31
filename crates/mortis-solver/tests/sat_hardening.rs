@@ -185,8 +185,8 @@ fn sat_2_non_deep_protects_kept_vdb_version_ceiling_and_use_deps() {
     let data = eco.build();
 
     let mut r_u1 = req(&["dev-libs/libfoo"]);
-    r_u1.update = true;
-    r_u1.oneshot = true;
+    r_u1.upgrade.update = true;
+    r_u1.selection.oneshot = true;
     let p_u1 = Engine::resolve_loaded(&data, &r_u1);
     assert!(p_u1.is_resolved(), "{:?}", p_u1.conflict);
     assert!(
@@ -198,7 +198,7 @@ fn sat_2_non_deep_protects_kept_vdb_version_ceiling_and_use_deps() {
     // (b) Explicit `-1 =dev-libs/libfoo-2.0` without a compatible app-2.0 must
     //     return UNSAT rather than silently breaking installed app-1.0.
     let mut r_pin = req(&["=dev-libs/libfoo-2.0"]);
-    r_pin.oneshot = true;
+    r_pin.selection.oneshot = true;
     let p_pin = Engine::resolve_loaded(&data, &r_pin);
     assert_eq!(p_pin.status, ResolveStatus::Unsat);
 
@@ -220,7 +220,7 @@ fn sat_2_non_deep_protects_kept_vdb_version_ceiling_and_use_deps() {
     let data_co = eco_co.build();
 
     let mut r_co = req(&["=dev-libs/libfoo-2.0"]);
-    r_co.oneshot = true;
+    r_co.selection.oneshot = true;
     let p_co = Engine::resolve_loaded(&data_co, &r_co);
     assert!(p_co.is_resolved(), "{:?}", p_co.conflict);
     let mut got_co = cpvs(&p_co);
@@ -245,7 +245,7 @@ fn sat_2_non_deep_protects_kept_vdb_version_ceiling_and_use_deps() {
     let data_use = eco_use.build();
 
     let mut r_use = req(&["dev-libs/libfoo"]);
-    r_use.oneshot = true;
+    r_use.selection.oneshot = true;
     let p_use = Engine::resolve_loaded(&data_use, &r_use);
     assert_eq!(p_use.status, ResolveStatus::Unsat);
     assert_eq!(
@@ -271,15 +271,15 @@ fn sat_3_binpkg_chost_validation_and_non_autounmaskable() {
 
     // Under `-k`, incompatible CHOST binpkg is rejected and falls back to Ebuild.
     let mut rk = req(&["app-misc/foo"]);
-    rk.usepkg = true;
+    rk.binpkg.usepkg = true;
     let pk = Engine::resolve_loaded(&data, &rk);
     assert!(pk.is_resolved(), "{:?}", pk.conflict);
     assert_eq!(pk.actions[0].kind, ActionKind::Ebuild);
 
     // Under `-K` (usepkgonly), incompatible CHOST is UNSAT & non-autounmaskable.
     let mut rko = req(&["app-misc/foo"]);
-    rko.usepkg = true;
-    rko.usepkgonly = true;
+    rko.binpkg.usepkg = true;
+    rko.binpkg.usepkgonly = true;
     let pko = Engine::resolve_loaded(&data, &rko);
     assert_eq!(pko.status, ResolveStatus::Unsat);
     let conf = pko.conflict.as_ref().expect("conflict report");
@@ -299,15 +299,15 @@ fn sat_3_binpkg_chost_validation_and_non_autounmaskable() {
     let data2 = eco2.build();
 
     let mut r_ok = req(&["app-misc/ok32"]);
-    r_ok.usepkg = true;
-    r_ok.usepkgonly = true;
+    r_ok.binpkg.usepkg = true;
+    r_ok.binpkg.usepkgonly = true;
     let p_ok = Engine::resolve_loaded(&data2, &r_ok);
     assert!(p_ok.is_resolved(), "{:?}", p_ok.conflict);
     assert_eq!(p_ok.actions[0].kind, ActionKind::Binpkg);
 
     let mut r_bad = req(&["app-misc/musl"]);
-    r_bad.usepkg = true;
-    r_bad.usepkgonly = true;
+    r_bad.binpkg.usepkg = true;
+    r_bad.binpkg.usepkgonly = true;
     assert_eq!(
         Engine::resolve_loaded(&data2, &r_bad).status,
         ResolveStatus::Unsat
@@ -424,8 +424,8 @@ fn sat_5_slotmove_implicit_subslot_versioned_guard_and_binpkg_updates() {
 
     // `-uD @world`: zero spurious rebuilds for `app-1.0`, `foo-1.0`, or `bar-1.0`!
     let mut r_world = req(&["@world"]);
-    r_world.update = true;
-    r_world.deep = true;
+    r_world.upgrade.update = true;
+    r_world.upgrade.deep = true;
     let p_world = Engine::resolve_loaded(&data, &r_world);
     assert!(p_world.is_resolved(), "{:?}", p_world.conflict);
     assert!(
@@ -436,8 +436,8 @@ fn sat_5_slotmove_implicit_subslot_versioned_guard_and_binpkg_updates() {
 
     // Installing moved `dev-libs/new` under `-K` finds the moved `dev-libs/old-1.0` binpkg!
     let mut r_bin = req(&["dev-libs/new"]);
-    r_bin.usepkg = true;
-    r_bin.usepkgonly = true;
+    r_bin.binpkg.usepkg = true;
+    r_bin.binpkg.usepkgonly = true;
     let p_bin = Engine::resolve_loaded(&data, &r_bin);
     assert!(p_bin.is_resolved(), "{:?}", p_bin.conflict);
     assert_eq!(cpvs(&p_bin), ["dev-libs/new-1.0"]);
@@ -476,7 +476,7 @@ fn sat_6_cycle_breaking_relaxes_pdepend_before_vdb_satisfied_depend() {
     let data = eco.build();
 
     let mut r = req(&["@world"]);
-    r.update = true;
+    r.upgrade.update = true;
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     assert_eq!(
@@ -505,7 +505,7 @@ fn sat_7_rdepend_slot_op_emits_depend_for_ebuild_and_rdepend_for_binpkg() {
 
     // Source Ebuild: RDEPEND(:=) must emit DepEdgeKind::Depend.
     let mut r_src = req(&["@world"]);
-    r_src.update = true;
+    r_src.upgrade.update = true;
     let p_src = Engine::resolve_loaded(&data, &r_src);
     assert!(p_src.is_resolved(), "{:?}", p_src.conflict);
     assert_eq!(cpvs(&p_src), ["dev-libs/liba-2.0", "app-misc/app-1.0"]);
@@ -520,8 +520,8 @@ fn sat_7_rdepend_slot_op_emits_depend_for_ebuild_and_rdepend_for_binpkg() {
 
     // Binpkg: RDEPEND(:=) stays DepEdgeKind::Rdepend (no build phase).
     let mut r_bin = req(&["@world"]);
-    r_bin.update = true;
-    r_bin.usepkg = true;
+    r_bin.upgrade.update = true;
+    r_bin.binpkg.usepkg = true;
     let p_bin = Engine::resolve_loaded(&data, &r_bin);
     assert!(p_bin.is_resolved(), "{:?}", p_bin.conflict);
     assert_eq!(cpvs(&p_bin), ["dev-libs/liba-2.0", "app-misc/app-1.0"]);
@@ -553,7 +553,7 @@ fn sat_8_multi_slot_world_installs_new_slot_and_unblocks_obsolete_slot() {
     let data = eco.build();
 
     let mut r = req(&["@world"]);
-    r.update = true;
+    r.upgrade.update = true;
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     let mut got = cpvs(&plan);
@@ -630,7 +630,7 @@ fn sat_9_no_silent_downgrade_under_newuse_or_speculative_subslot() {
     let data = eco.build();
 
     let mut r_n = req(&["@world"]);
-    r_n.newuse = true;
+    r_n.upgrade.newuse = true;
     let p_n = Engine::resolve_loaded(&data, &r_n);
     assert!(p_n.is_resolved(), "{:?}", p_n.conflict);
     assert!(
@@ -640,7 +640,7 @@ fn sat_9_no_silent_downgrade_under_newuse_or_speculative_subslot() {
     );
 
     let mut r_un = r_n.clone();
-    r_un.update = true;
+    r_un.upgrade.update = true;
     let p_un = Engine::resolve_loaded(&data, &r_un);
     assert!(p_un.is_resolved(), "{:?}", p_un.conflict);
     assert_eq!(cpvs(&p_un), ["app-misc/foo-1.0"]);
@@ -660,8 +660,8 @@ fn sat_9_no_silent_downgrade_under_newuse_or_speculative_subslot() {
     let data2 = eco2.build();
 
     let mut r_d = req(&["@world"]);
-    r_d.deep = true;
-    r_d.noreplace = true;
+    r_d.upgrade.deep = true;
+    r_d.selection.noreplace = true;
     let p_d = Engine::resolve_loaded(&data2, &r_d);
     assert!(p_d.is_resolved(), "{:?}", p_d.conflict);
     assert!(
@@ -686,8 +686,8 @@ fn sat_10_changed_slot_binpkg_no_loop_and_equiv_ebuild_visible() {
     let data = eco.build();
 
     let mut r_cs = req(&["@world"]);
-    r_cs.usepkg = true;
-    r_cs.changed_slot = true;
+    r_cs.binpkg.usepkg = true;
+    r_cs.upgrade.changed_slot = true;
     let p_cs = Engine::resolve_loaded(&data, &r_cs);
     assert!(p_cs.is_resolved(), "{:?}", p_cs.conflict);
     assert_eq!(cpvs(&p_cs), ["app-misc/foo-1.0"]);
@@ -713,53 +713,53 @@ fn sat_10_changed_slot_binpkg_no_loop_and_equiv_ebuild_visible() {
     let data2 = eco2.build();
 
     let mut rk_dem_bare = req(&["app-misc/demoted"]);
-    rk_dem_bare.usepkg = true;
+    rk_dem_bare.binpkg.usepkg = true;
     let p_dem_bare = Engine::resolve_loaded(&data2, &rk_dem_bare);
     assert!(p_dem_bare.is_resolved(), "{:?}", p_dem_bare.conflict);
     assert_eq!(cpvs(&p_dem_bare), ["app-misc/demoted-0.9"]);
     assert_eq!(p_dem_bare.actions[0].kind, ActionKind::Ebuild);
 
     let mut rk_dem_exact = req(&["=app-misc/demoted-1.0"]);
-    rk_dem_exact.usepkg = true;
+    rk_dem_exact.binpkg.usepkg = true;
     let p_dem_exact = Engine::resolve_loaded(&data2, &rk_dem_exact);
     assert!(p_dem_exact.is_resolved(), "{:?}", p_dem_exact.conflict);
     assert_eq!(cpvs(&p_dem_exact), ["app-misc/demoted-1.0"]);
     assert_eq!(p_dem_exact.actions[0].kind, ActionKind::Binpkg);
 
     let mut rko_dem = rk_dem_exact.clone();
-    rko_dem.usepkgonly = true;
+    rko_dem.binpkg.usepkgonly = true;
     assert!(Engine::resolve_loaded(&data2, &rko_dem).is_resolved());
 
     let mut rk_tc_bare = req(&["app-misc/treecleaned"]);
-    rk_tc_bare.usepkg = true;
+    rk_tc_bare.binpkg.usepkg = true;
     let p_tc_bare = Engine::resolve_loaded(&data2, &rk_tc_bare);
     assert!(p_tc_bare.is_resolved(), "{:?}", p_tc_bare.conflict);
     assert_eq!(cpvs(&p_tc_bare), ["app-misc/treecleaned-2.0"]);
     assert_eq!(p_tc_bare.actions[0].kind, ActionKind::Ebuild);
 
     let mut rk_tc_exact = req(&["=app-misc/treecleaned-1.0"]);
-    rk_tc_exact.usepkg = true;
+    rk_tc_exact.binpkg.usepkg = true;
     let p_tc_exact = Engine::resolve_loaded(&data2, &rk_tc_exact);
     assert!(p_tc_exact.is_resolved(), "{:?}", p_tc_exact.conflict);
     assert_eq!(cpvs(&p_tc_exact), ["app-misc/treecleaned-1.0"]);
     assert_eq!(p_tc_exact.actions[0].kind, ActionKind::Binpkg);
 
     let mut rk_ahead_bare = req(&["app-misc/ahead"]);
-    rk_ahead_bare.usepkg = true;
+    rk_ahead_bare.binpkg.usepkg = true;
     let p_ahead_bare = Engine::resolve_loaded(&data2, &rk_ahead_bare);
     assert!(p_ahead_bare.is_resolved(), "{:?}", p_ahead_bare.conflict);
     assert_eq!(cpvs(&p_ahead_bare), ["app-misc/ahead-1.0"]);
     assert_eq!(p_ahead_bare.actions[0].kind, ActionKind::Ebuild);
 
     let mut rk_ahead_ge2 = req(&[">=app-misc/ahead-2.0"]);
-    rk_ahead_ge2.usepkg = true;
+    rk_ahead_ge2.binpkg.usepkg = true;
     let p_ahead_ge2 = Engine::resolve_loaded(&data2, &rk_ahead_ge2);
     assert!(p_ahead_ge2.is_resolved(), "{:?}", p_ahead_ge2.conflict);
     assert_eq!(cpvs(&p_ahead_ge2), ["app-misc/ahead-2.0"]);
     assert_eq!(p_ahead_ge2.actions[0].kind, ActionKind::Binpkg);
 
     let mut rk_bo = req(&["app-misc/binonly"]);
-    rk_bo.usepkg = true;
+    rk_bo.binpkg.usepkg = true;
     let p_bo = Engine::resolve_loaded(&data2, &rk_bo);
     assert!(p_bo.is_resolved(), "{:?}", p_bo.conflict);
     assert_eq!(p_bo.actions[0].kind, ActionKind::Binpkg);
@@ -799,14 +799,14 @@ fn sat_12_subslot_blocker_suppression_and_with_bdeps_gating() {
     let data2 = eco2.build();
 
     let mut r_no_bdeps = req(&["dev-libs/liba"]);
-    r_no_bdeps.update = true;
-    r_no_bdeps.with_bdeps = Some(false);
+    r_no_bdeps.upgrade.update = true;
+    r_no_bdeps.graph.with_bdeps = Some(false);
     let p_no = Engine::resolve_loaded(&data2, &r_no_bdeps);
     assert!(p_no.is_resolved(), "{:?}", p_no.conflict);
     assert_eq!(cpvs(&p_no), ["dev-libs/liba-2.0"]);
 
     let mut r_yes_bdeps = r_no_bdeps;
-    r_yes_bdeps.with_bdeps = Some(true);
+    r_yes_bdeps.graph.with_bdeps = Some(true);
     let p_yes = Engine::resolve_loaded(&data2, &r_yes_bdeps);
     assert!(p_yes.is_resolved(), "{:?}", p_yes.conflict);
     assert_eq!(
@@ -957,8 +957,8 @@ fn rdep_guard_detects_broken_kept_vdb_referencing_moved_source_name() {
 
     let data = eco.build();
     let mut r = req(&["dev-libs/newlib"]);
-    r.update = true;
-    r.oneshot = true;
+    r.upgrade.update = true;
+    r.selection.oneshot = true;
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     let planned = cpvs(&plan);

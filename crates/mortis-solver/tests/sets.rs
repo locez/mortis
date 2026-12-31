@@ -247,7 +247,7 @@ fn owner_set_module_rebuild_and_portage_conf_x11_module_rebuild() {
 
     // `-1` (`--oneshot`) still reinstalls both kernel module packages.
     let mut r_one = req(&["@module-rebuild"]);
-    r_one.oneshot = true;
+    r_one.selection.oneshot = true;
     let plan_one = engine.resolve_with_hydration(&mut data, &r_one, 0);
     assert_eq!(
         cpvs(&plan_one),
@@ -256,9 +256,9 @@ fn owner_set_module_rebuild_and_portage_conf_x11_module_rebuild() {
 
     // Selective `-uDN` / `-n` suppresses same-version reinstalls (matching `emerge -pvuDN`).
     let mut r_udn = req(&["@module-rebuild"]);
-    r_udn.update = true;
-    r_udn.deep = true;
-    r_udn.newuse = true;
+    r_udn.upgrade.update = true;
+    r_udn.upgrade.deep = true;
+    r_udn.upgrade.newuse = true;
     assert!(
         engine
             .resolve_with_hydration(&mut data, &r_udn, 0)
@@ -266,7 +266,7 @@ fn owner_set_module_rebuild_and_portage_conf_x11_module_rebuild() {
             .is_empty()
     );
     let mut r_nr = req(&["@module-rebuild"]);
-    r_nr.noreplace = true;
+    r_nr.selection.noreplace = true;
     assert!(
         engine
             .resolve_with_hydration(&mut data, &r_nr, 0)
@@ -385,9 +385,9 @@ fn variable_set_live_xorg_golang_rust_and_custom_excludes() {
 
     // Selective `-uDN` on `@live-rebuild` produces 0 actions when up to date.
     let mut r_udn = req(&["@live-rebuild"]);
-    r_udn.update = true;
-    r_udn.deep = true;
-    r_udn.newuse = true;
+    r_udn.upgrade.update = true;
+    r_udn.upgrade.deep = true;
+    r_udn.upgrade.newuse = true;
     assert!(
         engine
             .resolve_with_hydration(&mut data, &r_udn, 0)
@@ -429,21 +429,21 @@ fn selected_packages_selected_sets_and_depclean_native_set() {
     let data = eco.build();
 
     let mut r_pkgs = req(&["@selected-packages"]);
-    r_pkgs.update = true;
+    r_pkgs.upgrade.update = true;
     assert_eq!(
         cpvs(&Engine::resolve_loaded(&data, &r_pkgs)),
         ["app-misc/world-pkg-2.0"]
     );
 
     let mut r_sets = req(&["@selected-sets"]);
-    r_sets.update = true;
+    r_sets.upgrade.update = true;
     assert_eq!(
         cpvs(&Engine::resolve_loaded(&data, &r_sets)),
         ["app-misc/set-pkg-2.0"]
     );
 
     let mut r_sel = req(&["@selected"]);
-    r_sel.update = true;
+    r_sel.upgrade.update = true;
     assert_eq!(
         cpvs(&Engine::resolve_loaded(&data, &r_sel)),
         ["app-misc/set-pkg-2.0", "app-misc/world-pkg-2.0"]
@@ -533,7 +533,7 @@ fn plugin_set_hydrates_overlay_caches_once_and_surfaces_errors() {
 
     // 1. Native sets (`@world`) never invoke the plugin expander.
     let mut r_world = req(&["@world"]);
-    r_world.update = true;
+    r_world.upgrade.update = true;
     let p_world = engine.resolve_with_hydration(&mut data, &r_world, 0);
     assert_eq!(p_world.status, ResolveStatus::Resolved);
     assert!(expander.calls().is_empty());

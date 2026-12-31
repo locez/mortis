@@ -231,7 +231,11 @@ fn touched_env_d_triggers_portage_daemon_and_resets_for_next_wave() {
                 .to_owned()
         })
         .collect();
-    assert_eq!(cmds1, vec!["env-update", "finalize-wave", "quit"]);
+    assert_eq!(cmds1, vec!["env-update", "env-update", "quit"]);
+    assert!(
+        log_after_wave1.contains("\"finalize\":true"),
+        "wave 1 finalize must run env-update with finalize=true on native bridge: {log_after_wave1}"
+    );
 
     // Wave 2 on the SAME provider: hookless non-env.d package -> MUST stay pure-Rust!
     let rep2 = run_one_binpkg(
@@ -326,8 +330,8 @@ fn uninitialized_root_without_profile_env_invokes_env_update_once() {
     );
     let log1 = fs::read_to_string(&daemon_log).unwrap();
     assert!(
-        log1.contains("\"cmd\":\"finalize-wave\""),
-        "uninitialized root must trigger env_update via daemon: {log1}"
+        log1.contains("\"cmd\":\"env-update\"") && log1.contains("\"finalize\":true"),
+        "uninitialized root must trigger env_update via native bridge daemon: {log1}"
     );
     assert!(root.join("etc/profile.env").is_file());
     if Path::new("/usr/bin/install-info").exists() {

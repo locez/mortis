@@ -63,6 +63,7 @@ jobs:
         run: |
           python3 -m py_compile \
             crates/mortis-exec/src/merge_helper.py \
+            crates/mortis-exec/src/portage_merge_fallback.py \
             crates/mortis/src/probe.py \
             scripts/*.py
 

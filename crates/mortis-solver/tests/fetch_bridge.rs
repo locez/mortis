@@ -94,7 +94,7 @@ fn native_plan_source_fetch_manifest_parity() {
 
     let data = eco.build();
     let mut r = req(&["app-misc/alpha", "app-misc/hybrid-live"]);
-    r.getbinpkg = true;
+    r.binpkg.getbinpkg = true;
     let manifest = Engine::build_manifest_loaded(&data, &r).unwrap();
 
     // Parity: building a FetchManifest from an already-resolved ResolvePlan via
@@ -272,7 +272,7 @@ fn portage_binhost_pkgdir_allocation_and_collisions() {
     };
 
     let mut r = req(&["dev-libs/delta"]);
-    r.getbinpkg = true;
+    r.binpkg.getbinpkg = true;
 
     // (a) Without binpkg-multi-instance: flat `<cpv>.gpkg.tar`.
     let m_flat = Engine::build_manifest_loaded(&make_data(false), &r).unwrap();
@@ -408,7 +408,7 @@ fn sec7_fetch_bridge_propagates_cross_origin_and_rejects_downgrade_and_par11_ro_
 
     let data = eco.build();
     let mut r_ok = req(&["app-misc/same", "app-misc/cross"]);
-    r_ok.getbinpkg = true;
+    r_ok.binpkg.getbinpkg = true;
     let m = Engine::build_manifest_loaded(&data, &r_ok).unwrap();
     assert_eq!(
         m.settings.ro_distdirs,
@@ -438,7 +438,7 @@ fn sec7_fetch_bridge_propagates_cross_origin_and_rejects_downgrade_and_par11_ro_
 
     // HTTPS -> HTTP downgrade in remote binpkg base_uri fails closed in fetch_bridge.
     let mut r_down = req(&["app-misc/down"]);
-    r_down.getbinpkg = true;
+    r_down.binpkg.getbinpkg = true;
     let err = Engine::build_manifest_loaded(&data, &r_down).unwrap_err();
     assert!(err.to_string().contains("downgrade"), "{err}");
 }

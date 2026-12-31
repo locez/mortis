@@ -23,8 +23,31 @@ use super::PortageMergeConfig;
 use crate::portage_runner::FAILURE_LOG_TAIL_LINES;
 use crate::seam::ExecError;
 
-/// Embedded live Portage merge helper script (supports single-shot & `daemon`).
+/// Embedded slim native Portage lifecycle bridge (`run-phase`, `elog-process`, `env-update`).
 pub(super) const MERGE_HELPER_PY: &str = include_str!("merge_helper.py");
+
+/// Embedded cold-path `--merge=portage` fallback helper
+/// (`merge-ebuild`, `merge-binpkg`, `unmerge`, `finalize-wave`).
+pub(super) const PORTAGE_MERGE_FALLBACK_PY: &str = include_str!("portage_merge_fallback.py");
+
+/// Embedded Python helper script backing a [`MergeWorker`] daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HelperScript {
+    /// Slim native bridge (`merge_helper.py`: `run-phase`, `elog-process`, `env-update`).
+    NativeBridge,
+    /// Cold-path `--merge=portage` backend (`portage_merge_fallback.py`:
+    /// `merge-ebuild`, `merge-binpkg`, `unmerge`, `finalize-wave`).
+    PortageFallback,
+}
+
+impl HelperScript {
+    pub(super) const fn source(self) -> &'static str {
+        match self {
+            Self::NativeBridge => MERGE_HELPER_PY,
+            Self::PortageFallback => PORTAGE_MERGE_FALLBACK_PY,
+        }
+    }
+}
 
 /// Maximum trailing child `stderr` lines retained per request in the ring buffer.
 const STDERR_RING_CAP: usize = 200;
@@ -282,7 +305,7 @@ impl MergeWorker {
         }
     }
 
-    pub(super) fn build_command(config: &PortageMergeConfig) -> Command {
+    pub(super) fn build_command(config: &PortageMergeConfig, script: HelperScript) -> Command {
         let python_bin = if config.python_bin == Path::new("python3") {
             resolve_system_python(&config.eprefix)
         } else {
@@ -301,7 +324,7 @@ impl MergeWorker {
 
         let mut cmd = Command::new(&python_bin);
         scrub_command_env(cmd.as_std_mut(), ScrubProfile::PortageSubprocess);
-        cmd.args(["-I", "-B", "-X", "utf8", "-c", MERGE_HELPER_PY, "daemon"])
+        cmd.args(["-I", "-B", "-X", "utf8", "-c", script.source(), "daemon"])
             .current_dir("/")
             .env("PORTAGE_CONFIGROOT", eff_config_root)
             .env("ROOT", eff_root)
@@ -321,10 +344,11 @@ impl MergeWorker {
 
     pub(super) fn spawn(
         config: &PortageMergeConfig,
+        script: HelperScript,
         subcommand: &str,
         cpv_label: &str,
     ) -> Result<Self, ExecError> {
-        let mut cmd = Self::build_command(config);
+        let mut cmd = Self::build_command(config, script);
 
         let mut child = {
             let mut attempt = 0u8;

@@ -235,7 +235,7 @@ pub(super) fn inspect_repo_pkg_gaps(
 ) -> FixResult {
     let pkg = &provider.universe().repos.packages[repo_idx];
     let cm = provider.cached_repo_meta(repo_idx);
-    if provider.request.usepkgonly
+    if provider.request.binpkg.usepkgonly
         || matches!(
             graph_excl.or(cm.excluded.as_ref()),
             Some(
@@ -624,7 +624,7 @@ pub(super) fn inspect_atom_candidates(
     let use_reason = Some(format!("required by {atom}"));
     let mut order = 0usize;
 
-    if !provider.request.usepkgonly
+    if !provider.request.binpkg.usepkgonly
         && let Some(idxs) = data.repos.by_cpn.get(&atom.cpn)
     {
         for &ri in idxs {
@@ -701,7 +701,7 @@ fn probe_blocker_atom(
         if !protected {
             continue;
         }
-        let has_unblocked_repo = !provider.request.usepkgonly
+        let has_unblocked_repo = !provider.request.binpkg.usepkgonly
             && data.repos.by_cpn.get(&atom.cpn).is_some_and(|idxs| {
                 idxs.iter().any(|&ri| {
                     let p = &data.repos.packages[ri];

@@ -125,29 +125,33 @@ impl PreFilters {
                 *dst = pre;
             }
         }
-        prepend(&mut req.exclude, self.exclude, &mut explicit.exclude);
         prepend(
-            &mut req.usepkg_exclude,
+            &mut req.selection.exclude,
+            self.exclude,
+            &mut explicit.exclude,
+        );
+        prepend(
+            &mut req.selection.usepkg_exclude,
             self.usepkg_exclude,
             &mut explicit.usepkg_exclude,
         );
         prepend(
-            &mut req.usepkg_include,
+            &mut req.selection.usepkg_include,
             self.usepkg_include,
             &mut explicit.usepkg_include,
         );
         prepend(
-            &mut req.getbinpkg_exclude,
+            &mut req.selection.getbinpkg_exclude,
             self.getbinpkg_exclude,
             &mut explicit.getbinpkg_exclude,
         );
         prepend(
-            &mut req.getbinpkg_include,
+            &mut req.selection.getbinpkg_include,
             self.getbinpkg_include,
             &mut explicit.getbinpkg_include,
         );
         if !explicit.usepkg_exclude_live && self.usepkg_exclude_live.is_some() {
-            req.usepkg_exclude_live = self.usepkg_exclude_live;
+            req.selection.usepkg_exclude_live = self.usepkg_exclude_live;
             explicit.usepkg_exclude_live = true;
         }
     }

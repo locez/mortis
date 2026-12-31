@@ -27,8 +27,8 @@ use mortis_solver::{Engine, SolverData};
 
 fn req_ud(targets: &[&str]) -> ResolveRequest {
     let mut r = req(targets);
-    r.update = true;
-    r.deep = true;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
     r
 }
 
@@ -155,8 +155,8 @@ fn solve01_multislot_atom_mode_and_finite_deep_gating() {
     // (2) Finite `--deep=1` on `top`: `mid` is at depth 1 (NOT `< 1`), so its
     //     dep `dev-libs/ms` must NOT emit `MultiSlotAtom` -> keeps `ms-1.0:1`.
     let mut r_d1 = req_ud(&["app-misc/top"]);
-    r_d1.oneshot = true;
-    r_d1.deep_limit = Some(1);
+    r_d1.selection.oneshot = true;
+    r_d1.upgrade.deep_limit = Some(1);
     let p_d1 = Engine::resolve_loaded(&data, &r_d1);
     assert!(p_d1.is_resolved(), "{:?}", p_d1.conflict);
     assert!(
@@ -168,8 +168,8 @@ fn solve01_multislot_atom_mode_and_finite_deep_gating() {
     // (3) Finite `--deep=2` on `top`: `mid` is at depth 1 (`< 2`), so it emits
     //     `MultiSlotAtom` and upgrades to `ms-2.0:2` [NS]!
     let mut r_d2 = req_ud(&["app-misc/top"]);
-    r_d2.oneshot = true;
-    r_d2.deep_limit = Some(2);
+    r_d2.selection.oneshot = true;
+    r_d2.upgrade.deep_limit = Some(2);
     let p_d2 = Engine::resolve_loaded(&data, &r_d2);
     assert!(p_d2.is_resolved(), "{:?}", p_d2.conflict);
     assert_eq!(cpvs(&p_d2), ["dev-libs/ms-2.0"]);
@@ -178,8 +178,8 @@ fn solve01_multislot_atom_mode_and_finite_deep_gating() {
     // (4) `--emptytree` (even with `deep = false`) emits `MultiSlotAtom` and
     //     selects `ms-2.0:2`.
     let mut r_e = req(&["app-misc/top"]);
-    r_e.oneshot = true;
-    r_e.empty_tree = true;
+    r_e.selection.oneshot = true;
+    r_e.upgrade.empty_tree = true;
     let p_e = Engine::resolve_loaded(&data, &r_e);
     assert!(p_e.is_resolved(), "{:?}", p_e.conflict);
     let got_e = cpvs(&p_e);
@@ -192,8 +192,8 @@ fn solve01_multislot_atom_mode_and_finite_deep_gating() {
     //     only `dev-libs/ms:1` leaves `dev-libs/ms:2` visible, yet keeping the
     //     highest matching VDB slot excluded must gate off `MultiSlotAtom`!
     let mut r_excl = req_ud(&["app-misc/top"]);
-    r_excl.oneshot = true;
-    r_excl.exclude = vec!["dev-libs/ms:1".into()];
+    r_excl.selection.oneshot = true;
+    r_excl.selection.exclude = vec!["dev-libs/ms:1".into()];
     let p_excl = Engine::resolve_loaded(&data, &r_excl);
     assert!(p_excl.is_resolved(), "{:?}", p_excl.conflict);
     assert!(
@@ -212,7 +212,7 @@ fn solve01_multislot_atom_mode_and_finite_deep_gating() {
     eco_cs.repo("app-misc/mid-1.0").rdepend("dev-libs/ms:=");
     eco_cs.world(&["app-misc/mid"]);
     let mut r_cs = req_ud(&["@world"]);
-    r_cs.changed_slot = true;
+    r_cs.upgrade.changed_slot = true;
     let p_cs = Engine::resolve_loaded(&eco_cs.build(), &r_cs);
     assert!(p_cs.is_resolved(), "{:?}", p_cs.conflict);
     assert!(
@@ -339,8 +339,8 @@ fn solve01_multislot_rank_demotes_unverified_binpkg_without_equiv_ebuild() {
     eco.repo("app-misc/app-1.0").rdepend("dev-libs/foo");
 
     let mut r = req_ud(&["app-misc/app"]);
-    r.oneshot = true;
-    r.usepkg = true;
+    r.selection.oneshot = true;
+    r.binpkg.usepkg = true;
     let plan = Engine::resolve_loaded(&eco.build(), &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     let got = cpvs(&plan);
@@ -365,7 +365,7 @@ fn solve01_multislot_unsat_renders_atom_never_one_of_and_autounmask_succeeds() {
         .rdepend(">=dev-libs/ms-1.0[ssl]");
 
     let mut r = req_ud(&["app-misc/app"]);
-    r.oneshot = true;
+    r.selection.oneshot = true;
     let mut data = eco.build();
     let plan = Engine::resolve_loaded(&data, &r);
     let conflict = plan.conflict.expect("expected UNSAT on MultiSlotAtom");
@@ -442,7 +442,7 @@ fn solve03_layer3a_and_layer3b_preserve_single_init_warnings_and_autounmask() {
     ]);
 
     let mut r = req_ud(&["@world"]);
-    r.usepkg = true;
+    r.binpkg.usepkg = true;
     let plan = Engine::resolve_loaded(&eco.build(), &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     let got = cpvs(&plan);
@@ -480,7 +480,7 @@ fn solve03_layer3a_and_layer3b_preserve_single_init_warnings_and_autounmask() {
     eco_b.world(&["app-misc/keeper"]);
 
     let mut r_b = req(&["=dev-libs/core-2.0"]);
-    r_b.oneshot = true;
+    r_b.selection.oneshot = true;
     let mut data_b = eco_b.build();
     let p_b = Engine::resolve_loaded(&data_b, &r_b);
     let c_b = p_b
@@ -508,9 +508,9 @@ fn layer3b_partial_emptytree_catches_two_distinct_broken_deps_across_two_rounds(
     // (`empty_tree=true, deep=true`)!
     for deep in [false, true] {
         let mut r = req(&["app-misc/target"]);
-        r.oneshot = true;
-        r.empty_tree = true;
-        r.deep = deep;
+        r.selection.oneshot = true;
+        r.upgrade.empty_tree = true;
+        r.upgrade.deep = deep;
         let plan = Engine::resolve_loaded(&data, &r);
         assert!(plan.is_resolved(), "deep={deep}: {:?}", plan.conflict);
         let got = cpvs(&plan);
@@ -557,7 +557,7 @@ fn d3_complete_if_new_slot_exclusive_chain_and_nonblocking_slot() {
 
     for target in ["@world", "app-misc/top"] {
         let mut r_y = req_ud(&[target]);
-        r_y.oneshot = target != "@world";
+        r_y.selection.oneshot = target != "@world";
         let p_y = Engine::resolve_loaded(&data, &r_y);
         assert!(p_y.is_resolved(), "target={target}: {:?}", p_y.conflict);
         let got_y = cpvs(&p_y);
@@ -574,7 +574,7 @@ fn d3_complete_if_new_slot_exclusive_chain_and_nonblocking_slot() {
         );
 
         let mut r_n = r_y.clone();
-        r_n.rebuild_if_new_slot = Some(false);
+        r_n.upgrade.rebuild_if_new_slot = Some(false);
         let p_n = Engine::resolve_loaded(&data, &r_n);
         assert!(p_n.is_resolved(), "target={target} n: {:?}", p_n.conflict);
         assert!(
@@ -585,7 +585,7 @@ fn d3_complete_if_new_slot_exclusive_chain_and_nonblocking_slot() {
     }
 
     let mut r_direct = req(&["dev-libs/libfoo:2"]);
-    r_direct.oneshot = true;
+    r_direct.selection.oneshot = true;
     let p_direct = Engine::resolve_loaded(&data, &r_direct);
     assert!(
         !p_direct.is_resolved(),
@@ -611,7 +611,7 @@ fn d3_complete_if_new_slot_exclusive_chain_and_nonblocking_slot() {
         .rdepend("dev-libs/libbar:=");
     eco_nb.world(&["app-misc/consumer"]);
     let mut r_nb = req(&["dev-libs/libbar:2"]);
-    r_nb.oneshot = true;
+    r_nb.selection.oneshot = true;
     let p_nb = Engine::resolve_loaded(&eco_nb.build(), &r_nb);
     assert!(p_nb.is_resolved(), "{:?}", p_nb.conflict);
     assert_eq!(cpvs(&p_nb), ["dev-libs/libbar-2.0"]);
@@ -648,7 +648,7 @@ fn d3_complete_if_new_slot_exclusive_chain_and_nonblocking_slot() {
     let data_rg = eco_rg.build();
 
     let mut r_rg_y = req_ud(&["app-misc/top", "dev-libs/libx:2", "app-misc/guard"]);
-    r_rg_y.oneshot = true;
+    r_rg_y.selection.oneshot = true;
     let p_rg_y = Engine::resolve_loaded(&data_rg, &r_rg_y);
     assert!(p_rg_y.is_resolved(), "{:?}", p_rg_y.conflict);
     assert!(
@@ -658,7 +658,7 @@ fn d3_complete_if_new_slot_exclusive_chain_and_nonblocking_slot() {
     );
 
     let mut r_rg_n = r_rg_y;
-    r_rg_n.rebuild_if_new_slot = Some(false);
+    r_rg_n.upgrade.rebuild_if_new_slot = Some(false);
     let p_rg_n = Engine::resolve_loaded(&data_rg, &r_rg_n);
     assert!(
         !p_rg_n.is_resolved(),
@@ -696,8 +696,8 @@ fn d3_complete_if_new_slot_exclusive_chain_and_nonblocking_slot() {
     //     (b) Unslotted `-uD1 dev-libs/libx` with `--rebuild-if-new-slot=n` on
     //         `eco_rg`: must cleanly keep `libx-1.0` instead of crashing in Stage B!
     let mut r_unslotted_n = req_ud(&["app-misc/top", "dev-libs/libx", "app-misc/guard"]);
-    r_unslotted_n.oneshot = true;
-    r_unslotted_n.rebuild_if_new_slot = Some(false);
+    r_unslotted_n.selection.oneshot = true;
+    r_unslotted_n.upgrade.rebuild_if_new_slot = Some(false);
     let p_unslotted_n = Engine::resolve_loaded(&data_rg, &r_unslotted_n);
     assert!(
         p_unslotted_n.is_resolved(),
@@ -727,8 +727,8 @@ fn d4_multislot_root_blocker_lookahead_soft_and_hard() {
     let data_s3 = eco_s3.build();
     for (targets, oneshot) in [(&["@world"][..], false), (&["dev-libs/foo"][..], true)] {
         let mut r = req(targets);
-        r.update = true;
-        r.oneshot = oneshot;
+        r.upgrade.update = true;
+        r.selection.oneshot = oneshot;
         let plan = Engine::resolve_loaded(&data_s3, &r);
         assert!(
             plan.is_resolved(),
@@ -759,7 +759,7 @@ fn d4_multislot_root_blocker_lookahead_soft_and_hard() {
         .slot("2")
         .rdepend("!dev-libs/foo:1");
     let mut r_w = req(&["@world"]);
-    r_w.update = true;
+    r_w.upgrade.update = true;
     let p_s2 = Engine::resolve_loaded(&eco_s2.build(), &r_w);
     assert!(p_s2.is_resolved(), "{:?}", p_s2.conflict);
     assert!(p_s2.actions.iter().any(|a| a.cpv == "dev-libs/foo-2.1"));
@@ -821,7 +821,7 @@ fn d4_multislot_root_blocker_lookahead_soft_and_hard() {
     );
 
     let mut r_hard_exp = req(&["dev-libs/foo:3"]);
-    r_hard_exp.oneshot = true;
+    r_hard_exp.selection.oneshot = true;
     let p_hard_exp = Engine::resolve_loaded(&data_hard, &r_hard_exp);
     assert!(!p_hard_exp.is_resolved());
     assert_eq!(
@@ -843,7 +843,7 @@ fn d1_invalid_use_guard_autounmask_vs_skipped_update_modes() {
         } else {
             req(&["app-misc/consumer"])
         };
-        r.oneshot = true;
+        r.selection.oneshot = true;
 
         // (1) Default `--autounmask=y --autounmask-use=y`: refuses silent
         //     downgrade to `lib-1.0`, emits `ConflictReason::UseConflict` +
@@ -883,7 +883,7 @@ fn d1_invalid_use_guard_autounmask_vs_skipped_update_modes() {
         let mut r_no_au_use = r.clone();
         r_no_au_use.autounmask.allow_use = Some(false);
         let mut r_binpkg_use = r.clone();
-        r_binpkg_use.binpkg_respect_use = Some(true);
+        r_binpkg_use.binpkg.binpkg_respect_use = Some(true);
 
         for (label, req_var) in [
             ("--autounmask=n", r_no_au),
@@ -973,8 +973,8 @@ fn d1_invalid_use_guard_exclusion_matrix() {
         eco.binpkg("app-misc/consumer-1.0", 1)
             .rdepend("dev-libs/lib[ssl]");
         let mut r = req(&["app-misc/consumer"]);
-        r.usepkg = true;
-        r.usepkgonly = true;
+        r.binpkg.usepkg = true;
+        r.binpkg.usepkgonly = true;
         assert_keeps_lib1("usepkgonly", eco, r, true);
     }
 
@@ -1134,7 +1134,7 @@ fn d1_invalid_use_guard_exclusion_matrix() {
             .rdepend("dev-libs/lib[ssl]");
         eco.world(&["app-misc/keeper"]);
         let mut r = req_ud(&["app-misc/consumer"]);
-        r.exclude = vec!["app-misc/keeper".into()];
+        r.selection.exclude = vec!["app-misc/keeper".into()];
         assert_keeps_lib1("excluded-subslot-holdback", eco, r, false);
     }
 
@@ -1153,8 +1153,8 @@ fn d1_invalid_use_guard_exclusion_matrix() {
         eco.repo("app-misc/consumer-1.0")
             .rdepend("dev-libs/lib[ssl]");
         let mut r = req(&["app-misc/consumer"]);
-        r.update = true;
-        r.deep = true;
+        r.upgrade.update = true;
+        r.upgrade.deep = true;
         assert_keeps_lib1("unselected-vdb-use-holdback", eco, r, false);
     }
 
@@ -1170,8 +1170,8 @@ fn d1_invalid_use_guard_exclusion_matrix() {
         eco.repo("app-misc/consumer-1.0")
             .rdepend("dev-libs/lib[ssl]");
         let mut r = req(&["app-misc/consumer"]);
-        r.update = true;
-        r.deep = true;
+        r.upgrade.update = true;
+        r.upgrade.deep = true;
         assert_keeps_lib1("unselected-vdb-anyof-holdback", eco, r, false);
     }
 
@@ -1187,7 +1187,7 @@ fn d1_invalid_use_guard_exclusion_matrix() {
         eco.repo("dev-libs/sub-1.0").iuse("a").required_use("a");
         eco.binpkg("dev-libs/sub-2.0", 1);
         let mut r = req(&["app-misc/consumer"]);
-        r.usepkg = true;
+        r.binpkg.usepkg = true;
         assert_keeps_lib1("unverified-binpkg-direct-dep", eco, r, true);
     }
 
@@ -1491,8 +1491,8 @@ fn w3_blocker2_d1_partial_emptytree_guarded_vdb_holdbacks() {
         eco.world(&["app-misc/keeper", "app-misc/target"]);
 
         let mut r = req(&["app-misc/target"]);
-        r.empty_tree = true;
-        r.oneshot = true;
+        r.upgrade.empty_tree = true;
+        r.selection.oneshot = true;
         let plan = Engine::resolve_loaded(&eco.build(), &r);
         assert!(
             plan.is_resolved(),
@@ -1678,7 +1678,7 @@ fn w3_blocker4_replacement_dropped_dep_with_substring_package_name() {
         eco.world(&["dev-libs/lib"]);
 
         let mut r = req_ud(&["dev-libs/lib:2"]);
-        r.oneshot = true;
+        r.selection.oneshot = true;
         let plan = Engine::resolve_loaded(&eco.build(), &r);
         assert!(
             plan.is_resolved(),
@@ -1805,7 +1805,7 @@ fn w3_blocker5_complete_graph_disabled_unslotted_multislot_root_protects_kept_sl
     eco.world(&["app-misc/foo", "dev-libs/bar"]);
 
     let mut r = req_ud(&["@world"]);
-    r.complete_graph = Some(false);
+    r.graph.complete_graph = Some(false);
     let plan = Engine::resolve_loaded(&eco.build(), &r);
     assert!(
         plan.is_resolved(),
@@ -1893,7 +1893,7 @@ fn w3_nit1_d1_same_version_repo_priority_and_newrepo_gating() {
     //     the fix switches to `lib-1.0::overlay`!
     let mut data_vdb_nr = build_eco(true);
     let mut r_newrepo = req_ud(&["@world"]);
-    r_newrepo.newrepo = true;
+    r_newrepo.upgrade.newrepo = true;
     let c_nr = Engine::resolve_loaded(&data_vdb_nr, &r_newrepo)
         .conflict
         .expect("-uD --newrepo must trigger D1 on installed VDB for higher-priority repo");
@@ -1930,7 +1930,7 @@ fn w3_nit1_d1_same_version_repo_priority_and_newrepo_gating() {
     let data_bp = eco_bp.build();
 
     let mut r_bp = req(&["app-misc/consumer"]);
-    r_bp.usepkg = true;
+    r_bp.binpkg.usepkg = true;
     let p_bp = Engine::resolve_loaded(&data_bp, &r_bp);
     assert!(
         p_bp.is_resolved(),
@@ -1938,7 +1938,7 @@ fn w3_nit1_d1_same_version_repo_priority_and_newrepo_gating() {
         p_bp.conflict
     );
     let mut r_bp_nr = r_bp;
-    r_bp_nr.newrepo = true;
+    r_bp_nr.upgrade.newrepo = true;
     let c_bp_nr = Engine::resolve_loaded(&data_bp, &r_bp_nr)
         .conflict
         .expect("-k --newrepo must trigger D1 for higher-priority same-version ebuild");
@@ -1972,8 +1972,8 @@ fn w3_nit1_d1_same_version_repo_priority_and_newrepo_gating() {
         eco.repo("app-misc/consumer-1.0")
             .rdepend("dev-libs/lib[ssl]");
         let mut r = req(&["app-misc/consumer"]);
-        r.getbinpkg = true;
-        r.newrepo = true;
+        r.binpkg.getbinpkg = true;
+        r.upgrade.newrepo = true;
         let plan = Engine::resolve_loaded(&eco.build(), &r);
         assert!(
             plan.is_resolved(),
@@ -2007,8 +2007,8 @@ fn w3_nit1_d1_same_version_repo_priority_and_newrepo_gating() {
         eco.repo("app-misc/consumer-1.0")
             .rdepend("dev-libs/lib[ssl]");
         let mut r = req(&["app-misc/consumer"]);
-        r.usepkg = true;
-        r.newrepo = true;
+        r.binpkg.usepkg = true;
+        r.upgrade.newrepo = true;
         let c = Engine::resolve_loaded(&eco.build(), &r)
             .conflict
             .expect("local gentoo binpkg must compare source prio (-1000) against overlay (-50)");
@@ -2032,7 +2032,7 @@ fn w3_nit1_d1_same_version_repo_priority_and_newrepo_gating() {
             .rdepend("dev-libs/lib[ssl]");
         eco.world(&["app-misc/consumer"]);
         let mut r = req_ud(&["@world"]);
-        r.newrepo = true;
+        r.upgrade.newrepo = true;
         let c = Engine::resolve_loaded(&eco.build(), &r)
             .conflict
             .expect("deleted-repo VDB must have None priority and trigger D1 under -uD --newrepo");
@@ -2064,9 +2064,9 @@ fn w3_nit1_d1_same_version_repo_priority_and_newrepo_gating() {
         eco.repo("app-misc/consumer-1.0")
             .rdepend("dev-libs/lib[ssl]");
         let mut r = req(&["app-misc/consumer"]);
-        r.usepkg = true;
-        r.newrepo = true;
-        r.empty_tree = empty_tree;
+        r.binpkg.usepkg = true;
+        r.upgrade.newrepo = true;
+        r.upgrade.empty_tree = empty_tree;
         let c = Engine::resolve_loaded(&eco.build(), &r)
             .conflict
             .unwrap_or_else(|| panic!("{label}: expected D1 UseConflict for lib-1.0::overlay"));

@@ -1,54 +1,130 @@
 use super::*;
 
 #[test]
-fn embedded_merge_helper_has_daemon_cleanup_elog_signal_and_binpkg_guards() {
-    assert!(MERGE_HELPER_PY.contains("def _cmd_merge_ebuild"));
-    assert!(MERGE_HELPER_PY.contains("def _cmd_merge_binpkg"));
-    assert!(MERGE_HELPER_PY.contains("def _cmd_unmerge"));
-    assert!(MERGE_HELPER_PY.contains("def _cmd_finalize_wave"));
-    assert!(MERGE_HELPER_PY.contains("def _cmd_run_phase"));
-    assert!(MERGE_HELPER_PY.contains("def _cmd_elog_process"));
-    assert!(MERGE_HELPER_PY.contains("def _setup_posixish_locale"));
-    assert!(MERGE_HELPER_PY.contains("split_LC_ALL"));
-    assert!(MERGE_HELPER_PY.contains("def _reload_portage_settings"));
-    assert!(MERGE_HELPER_PY.contains("def _clear_vardb_cache"));
-    assert!(MERGE_HELPER_PY.contains("def _drain_orphaned_elogs"));
-    assert!(MERGE_HELPER_PY.contains("def _restore_initial_portdir_overlay"));
-    assert!(MERGE_HELPER_PY.contains("def _sanitize_sysroot"));
-    assert!(MERGE_HELPER_PY.contains("\"run-phase\": _cmd_run_phase"));
-    assert!(MERGE_HELPER_PY.contains("\"elog-process\": _cmd_elog_process"));
-    assert!(MERGE_HELPER_PY.contains("os.dup(0)"));
-    assert!(MERGE_HELPER_PY.contains("os.devnull"));
-    assert!(MERGE_HELPER_PY.contains("def _sanitize_json_value"));
-    assert!(MERGE_HELPER_PY.contains("BrokenPipeError"));
-    assert!(MERGE_HELPER_PY.contains("def _rmtree_force"));
-    assert!(MERGE_HELPER_PY.contains("_METADATA_FILE_FIELDS"));
-    assert!(MERGE_HELPER_PY.contains("_read_metadata_file"));
-    assert!(MERGE_HELPER_PY.contains("def _run_daemon"));
-    assert!(MERGE_HELPER_PY.contains("if cmd == \"daemon\":"));
-    assert!(MERGE_HELPER_PY.contains("if cmd == \"quit\":"));
-    assert!(MERGE_HELPER_PY.contains("_bintree_populated"));
-    assert!(MERGE_HELPER_PY.contains("portage.merge("));
-    assert!(MERGE_HELPER_PY.contains("portage.unmerge("));
-    assert!(MERGE_HELPER_PY.contains("portage.env_update("));
-    assert!(MERGE_HELPER_PY.contains("signal.SIG_IGN"));
-    assert!(MERGE_HELPER_PY.contains("portage.elog.elog_process"));
-    assert!(MERGE_HELPER_PY.contains("\"noclean\" not in settings.features"));
-    assert!(MERGE_HELPER_PY.contains("bintree.populate()"));
-    assert!(MERGE_HELPER_PY.contains("allocated_pkg_path=pkg_path"));
-    assert!(MERGE_HELPER_PY.contains("verify_signature"));
-    assert!(MERGE_HELPER_PY.contains("tempfile.mkdtemp"));
-    assert!(MERGE_HELPER_PY.contains("\"mortis-phase\""));
-    assert!(MERGE_HELPER_PY.contains("_rmtree_force(tmp_build_dir"));
-    assert!(!MERGE_HELPER_PY.contains("emerge @preserved-rebuild"));
-    assert!(!MERGE_HELPER_PY.contains("def _find_cfg_updates"));
-    assert!(!MERGE_HELPER_PY.contains("def _resolve_in_root"));
-    assert!(!MERGE_HELPER_PY.contains("display_preserved_libs"));
-    assert!(!MERGE_HELPER_PY.contains("_plib_registry"));
-    assert!(!MERGE_HELPER_PY.contains("_CONSOLIDATED_VDB_FIELDS"));
-    assert!(MERGE_HELPER_PY.contains("\"elogs\""));
-    assert!(MERGE_HELPER_PY.contains("\"config_protect\""));
-    assert!(MERGE_HELPER_PY.contains("\"config_protect_mask\""));
+fn embedded_helpers_split_native_bridge_and_portage_fallback_cleanly() {
+    // 1. Slim native bridge (`merge_helper.py`): ONLY `run-phase`, `elog-process`, `env-update`.
+    for required in [
+        "def _cmd_run_phase",
+        "def _cmd_elog_process",
+        "def _cmd_env_update",
+        "\"run-phase\": _cmd_run_phase",
+        "\"elog-process\": _cmd_elog_process",
+        "\"env-update\": _cmd_env_update",
+        "def _setup_posixish_locale",
+        "split_LC_ALL",
+        "def _reload_portage_settings",
+        "def _clear_vardb_cache",
+        "def _drain_orphaned_elogs",
+        "def _restore_initial_portdir_overlay",
+        "def _sanitize_sysroot",
+        "PYTHONSAFEPATH",
+        "os.dup(0)",
+        "os.devnull",
+        "def _sanitize_json_value",
+        "BrokenPipeError",
+        "_METADATA_FILE_FIELDS",
+        "_read_metadata_file",
+        "def _run_daemon",
+        "== \"daemon\":",
+        "if cmd == \"quit\":",
+        "portage.env_update(",
+        "signal.SIG_IGN",
+        "portage.elog.elog_process",
+        "\"elogs\"",
+        "\"config_protect\"",
+        "\"config_protect_mask\"",
+    ] {
+        assert!(
+            MERGE_HELPER_PY.contains(required),
+            "merge_helper.py missing required symbol/invariant: {required}"
+        );
+    }
+    for forbidden in [
+        "def _cmd_merge_ebuild",
+        "def _cmd_merge_binpkg",
+        "def _cmd_unmerge",
+        "def _cmd_finalize_wave",
+        "def _extract_phase_environment",
+        "def _rmtree_force",
+        "def _write_file_nofollow",
+        "import bz2",
+        "tempfile.mkdtemp",
+        "_bintree_populated",
+        "portage.merge(",
+        "portage.unmerge(",
+        "emerge @preserved-rebuild",
+        "def _find_cfg_updates",
+        "def _resolve_in_root",
+        "display_preserved_libs",
+        "_plib_registry",
+        "_CONSOLIDATED_VDB_FIELDS",
+    ] {
+        assert!(
+            !MERGE_HELPER_PY.contains(forbidden),
+            "slim merge_helper.py must NOT contain {forbidden}"
+        );
+    }
+
+    // 2. Cold-path fallback (`portage_merge_fallback.py`): `merge-ebuild`, `merge-binpkg`,
+    //    `unmerge`, `finalize-wave` with full security & environment invariants and zero dead code.
+    for required in [
+        "def _cmd_merge_ebuild",
+        "def _cmd_merge_binpkg",
+        "def _cmd_unmerge",
+        "def _cmd_finalize_wave",
+        "def _setup_posixish_locale",
+        "split_LC_ALL",
+        "def _reload_portage_settings",
+        "def _clear_vardb_cache",
+        "def _drain_orphaned_elogs",
+        "def _restore_initial_portdir_overlay",
+        "def _sanitize_sysroot",
+        "PYTHONSAFEPATH",
+        "os.dup(0)",
+        "os.devnull",
+        "def _sanitize_json_value",
+        "BrokenPipeError",
+        "def _rmtree_force",
+        "def _write_file_nofollow",
+        "def _run_daemon",
+        "if cmd == \"daemon\":",
+        "if cmd == \"quit\":",
+        "_bintree_populated",
+        "portage.merge(",
+        "portage.unmerge(",
+        "portage.env_update(",
+        "signal.SIG_IGN",
+        "portage.elog.elog_process",
+        "\"noclean\" not in settings.features",
+        "bintree.populate()",
+        "allocated_pkg_path=pkg_path",
+        "verify_signature",
+        "\"elogs\"",
+        "\"config_protect\"",
+        "\"config_protect_mask\"",
+    ] {
+        assert!(
+            PORTAGE_MERGE_FALLBACK_PY.contains(required),
+            "portage_merge_fallback.py missing required symbol/invariant: {required}"
+        );
+    }
+    for forbidden in [
+        "def _cmd_run_phase",
+        "def _cmd_elog_process",
+        "def _extract_phase_environment",
+        "import bz2",
+        "tempfile.mkdtemp",
+        "emerge @preserved-rebuild",
+        "def _find_cfg_updates",
+        "def _resolve_in_root",
+        "display_preserved_libs",
+        "_plib_registry",
+    ] {
+        assert!(
+            !PORTAGE_MERGE_FALLBACK_PY.contains(forbidden),
+            "portage_merge_fallback.py must NOT contain dead code: {forbidden}"
+        );
+    }
 }
 
 #[test]
@@ -93,58 +169,68 @@ fn parse_helper_response_reads_structured_world_arrays_without_parsing_notices()
 }
 
 #[test]
-fn merge_worker_build_command_wires_scrub_profile_and_root_env() {
+fn merge_worker_build_command_wires_scrub_profile_root_env_and_both_scripts() {
     use std::ffi::OsStr;
 
-    let cmd = MergeWorker::build_command(&PortageMergeConfig::default());
-    let std_cmd = cmd.as_std();
-    let args: Vec<&OsStr> = std_cmd.get_args().collect();
-    assert_eq!(
-        &args[..5],
-        &[
-            OsStr::new("-I"),
-            OsStr::new("-B"),
-            OsStr::new("-X"),
-            OsStr::new("utf8"),
-            OsStr::new("-c"),
-        ]
-    );
-    assert_eq!(std_cmd.get_current_dir(), Some(Path::new("/")));
-    let envs: BTreeMap<String, Option<String>> = std_cmd
-        .get_envs()
-        .map(|(k, v)| {
-            (
-                k.to_string_lossy().into_owned(),
-                v.map(|s| s.to_string_lossy().into_owned()),
-            )
-        })
-        .collect();
-    for expected in [
-        "PYTHONPATH",
-        "PYTHONSAFEPATH",
-        "SANDBOX_ACTIVE",
-        "BASH_ENV",
-        "MAKEFLAGS",
+    for (script, expected_src) in [
+        (HelperScript::NativeBridge, MERGE_HELPER_PY),
+        (HelperScript::PortageFallback, PORTAGE_MERGE_FALLBACK_PY),
     ] {
+        let cmd = MergeWorker::build_command(&PortageMergeConfig::default(), script);
+        let std_cmd = cmd.as_std();
+        let args: Vec<&OsStr> = std_cmd.get_args().collect();
         assert_eq!(
-            envs.get(expected),
-            Some(&None),
-            "MergeWorker must scrub {expected}"
+            &args[..5],
+            &[
+                OsStr::new("-I"),
+                OsStr::new("-B"),
+                OsStr::new("-X"),
+                OsStr::new("utf8"),
+                OsStr::new("-c"),
+            ]
         );
+        assert_eq!(args[5], OsStr::new(expected_src));
+        assert_eq!(args[6], OsStr::new("daemon"));
+        assert_eq!(std_cmd.get_current_dir(), Some(Path::new("/")));
+        let envs: BTreeMap<String, Option<String>> = std_cmd
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|s| s.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        for expected in [
+            "PYTHONPATH",
+            "PYTHONSAFEPATH",
+            "SANDBOX_ACTIVE",
+            "BASH_ENV",
+            "MAKEFLAGS",
+        ] {
+            assert_eq!(
+                envs.get(expected),
+                Some(&None),
+                "MergeWorker({script:?}) must scrub {expected}"
+            );
+        }
+        assert_eq!(envs.get("PYTHONNOUSERSITE"), Some(&Some("1".into())));
+        assert!(!envs.contains_key("PYTHONDONTWRITEBYTECODE"));
+        assert_eq!(envs.get("PORTAGE_CONFIGROOT"), Some(&Some("/".into())));
+        assert_eq!(envs.get("ROOT"), Some(&Some("/".into())));
+        assert_eq!(envs.get("SYSROOT"), Some(&Some("/".into())));
+        assert_eq!(envs.get("EPREFIX"), Some(&Some(String::new())));
     }
-    assert_eq!(envs.get("PYTHONNOUSERSITE"), Some(&Some("1".into())));
-    assert!(!envs.contains_key("PYTHONDONTWRITEBYTECODE"));
-    assert_eq!(envs.get("PORTAGE_CONFIGROOT"), Some(&Some("/".into())));
-    assert_eq!(envs.get("ROOT"), Some(&Some("/".into())));
-    assert_eq!(envs.get("SYSROOT"), Some(&Some("/".into())));
-    assert_eq!(envs.get("EPREFIX"), Some(&Some(String::new())));
 
-    let cross_cmd = MergeWorker::build_command(&PortageMergeConfig {
-        config_root: PathBuf::from("/mnt/cfg"),
-        root: PathBuf::from("/mnt/sys"),
-        eprefix: "/opt/gentoo".into(),
-        ..PortageMergeConfig::default()
-    });
+    let cross_cmd = MergeWorker::build_command(
+        &PortageMergeConfig {
+            config_root: PathBuf::from("/mnt/cfg"),
+            root: PathBuf::from("/mnt/sys"),
+            eprefix: "/opt/gentoo".into(),
+            ..PortageMergeConfig::default()
+        },
+        HelperScript::NativeBridge,
+    );
     let cross_envs: BTreeMap<String, Option<String>> = cross_cmd
         .as_std()
         .get_envs()

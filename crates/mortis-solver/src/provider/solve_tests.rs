@@ -82,8 +82,14 @@ fn solve01_multislot_rank_demotes_unverified_binpkg_before_layer3a() {
     let vdb = VdbIndex::default();
     let req = ResolveRequest {
         targets: vec!["dev-libs/foo".into()],
-        update: true,
-        usepkg: true,
+        upgrade: mortis_plan::UpgradePolicy {
+            update: true,
+            ..Default::default()
+        },
+        binpkg: mortis_plan::BinpkgPolicy {
+            usepkg: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
@@ -155,8 +161,11 @@ fn solve02_unsat_prefix_len_monotonicity_and_evaded_groups_clear() {
     let binpkgs = BinpkgIndex::default();
     let req = ResolveRequest {
         targets: vec!["app-misc/a".into()],
-        update: true,
-        deep: true,
+        upgrade: mortis_plan::UpgradePolicy {
+            update: true,
+            deep: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();

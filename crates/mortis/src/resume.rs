@@ -576,7 +576,7 @@ fn merge_resumed_myopts(
 ) -> BTreeMap<String, Value> {
     let mut merged = opts::myopts_from_weave_args(&args.request, &args.exec, &args.explicit);
     for (k, v) in original {
-        if !opts::MANAGED_MYOPT_KEYS.contains(&k.as_str()) {
+        if !opts::is_managed_myopt_key(&k) {
             merged.entry(k).or_insert(v);
         } else if opts::is_explicit_false_bool_opt(&k, &v) {
             merged.entry(k).or_insert(Value::String("n".to_owned()));
@@ -668,17 +668,17 @@ fn build_resume_resolve_request(
     skipped_cpvs: &[String],
 ) -> ResolveRequest {
     let mut req = args.request.clone();
-    req.update = false;
-    req.deep = false;
-    req.deep_limit = None;
-    req.newuse = false;
-    req.changed_use = false;
-    req.changed_deps = false;
-    req.empty_tree = false;
-    req.noreplace = false;
+    req.upgrade.update = false;
+    req.upgrade.deep = false;
+    req.upgrade.deep_limit = None;
+    req.upgrade.newuse = false;
+    req.upgrade.changed_use = false;
+    req.upgrade.changed_deps = false;
+    req.upgrade.empty_tree = false;
+    req.selection.noreplace = false;
     // Keep --newrepo ordering for unpinned CPVs, but always replay a
     // pending merge even if the same version is already installed.
-    req.selective = req.newrepo.then_some(false);
+    req.selection.selective = req.upgrade.newrepo.then_some(false);
 
     let mut targets = Vec::with_capacity(entries.len());
     let mut seen = HashSet::with_capacity(entries.len());
@@ -714,40 +714,40 @@ fn build_resume_resolve_request(
 
     // Enable binpkg selection when `Binary` entries exist (unless CLI
     // explicitly negated `--usepkg=n` / `--getbinpkg=n`).
-    let cli_no_usepkg = args.explicit.usepkg && !args.request.usepkg;
-    let cli_no_getbinpkg =
-        args.request.no_getbinpkg || (args.explicit.getbinpkg && !args.request.getbinpkg);
+    let cli_no_usepkg = args.explicit.usepkg && !args.request.binpkg.usepkg;
+    let cli_no_getbinpkg = args.request.binpkg.no_getbinpkg
+        || (args.explicit.getbinpkg && !args.request.binpkg.getbinpkg);
     if has_binary && !cli_no_usepkg {
-        req.usepkg = true;
+        req.binpkg.usepkg = true;
         if has_remote_binary && !cli_no_getbinpkg {
-            req.getbinpkg = true;
+            req.binpkg.getbinpkg = true;
         }
     }
     // Preserve `Ebuild` entries against binpkg substitution when `usepkg` or
     // `getbinpkg` is active (unless the user explicitly passed `-K`/`-G` on CLI).
     let cli_force_binpkg_only =
-        (args.explicit.usepkgonly || args.explicit.getbinpkgonly) && args.request.usepkgonly;
+        (args.explicit.usepkgonly || args.explicit.getbinpkgonly) && args.request.binpkg.usepkgonly;
     if has_ebuild && !cli_force_binpkg_only {
-        req.usepkgonly = false;
-        if req.usepkg || req.getbinpkg {
+        req.binpkg.usepkgonly = false;
+        if req.binpkg.usepkg || req.binpkg.getbinpkg {
             for cpv in &ebuild_cpvs {
                 let exact = format!("={cpv}");
-                if !req.usepkg_exclude.contains(&exact) {
-                    req.usepkg_exclude.push(exact.clone());
+                if !req.selection.usepkg_exclude.contains(&exact) {
+                    req.selection.usepkg_exclude.push(exact.clone());
                 }
-                if !req.getbinpkg_exclude.contains(&exact) {
-                    req.getbinpkg_exclude.push(exact.clone());
+                if !req.selection.getbinpkg_exclude.contains(&exact) {
+                    req.selection.getbinpkg_exclude.push(exact.clone());
                 }
-                remove_exact_filter_token(&mut req.usepkg_include, &exact);
-                remove_exact_filter_token(&mut req.getbinpkg_include, &exact);
+                remove_exact_filter_token(&mut req.selection.usepkg_include, &exact);
+                remove_exact_filter_token(&mut req.selection.getbinpkg_include, &exact);
             }
         }
     }
 
     for cpv in skipped_cpvs {
         let exact = format!("={cpv}");
-        if !req.exclude.contains(&exact) {
-            req.exclude.push(exact);
+        if !req.selection.exclude.contains(&exact) {
+            req.selection.exclude.push(exact);
         }
     }
 

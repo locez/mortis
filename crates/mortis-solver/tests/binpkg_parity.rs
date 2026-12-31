@@ -70,11 +70,11 @@ fn rebuilt_binaries_auto_and_explicit_overrides_match_portage() {
     // (a) `-uDNG @world` (rebuilt_binaries = None -> auto ON):
     //     replaces both newer and older differing BUILD_TIME, skips matching & zero.
     let mut r_udng = req(&["@world"]);
-    r_udng.update = true;
-    r_udng.deep = true;
-    r_udng.newuse = true;
-    r_udng.getbinpkg = true;
-    r_udng.usepkgonly = true;
+    r_udng.upgrade.update = true;
+    r_udng.upgrade.deep = true;
+    r_udng.upgrade.newuse = true;
+    r_udng.binpkg.getbinpkg = true;
+    r_udng.binpkg.usepkgonly = true;
     let p_udng = Engine::resolve_loaded(&data, &r_udng);
     assert!(p_udng.is_resolved(), "{:?}", p_udng.conflict);
     let mut got_udng = cpvs(&p_udng);
@@ -87,21 +87,21 @@ fn rebuilt_binaries_auto_and_explicit_overrides_match_portage() {
 
     // (b) `-uDNG --rebuilt-binaries=n @world`: explicitly disabled -> 0 actions.
     let mut r_udng_n = r_udng.clone();
-    r_udng_n.rebuilt_binaries = Some(false);
+    r_udng_n.binpkg.rebuilt_binaries = Some(false);
     let p_udng_n = Engine::resolve_loaded(&data, &r_udng_n);
     assert!(p_udng_n.is_resolved(), "{:?}", p_udng_n.conflict);
     assert!(p_udng_n.actions.is_empty(), "{:?}", cpvs(&p_udng_n));
 
     // (c) `-uDNg @world` (rebuilt_binaries = None -> auto OFF): 0 actions.
     let mut r_udng_soft = r_udng.clone();
-    r_udng_soft.usepkgonly = false;
+    r_udng_soft.binpkg.usepkgonly = false;
     let p_udng_soft = Engine::resolve_loaded(&data, &r_udng_soft);
     assert!(p_udng_soft.is_resolved(), "{:?}", p_udng_soft.conflict);
     assert!(p_udng_soft.actions.is_empty(), "{:?}", cpvs(&p_udng_soft));
 
     // (d) `-uDNg --rebuilt-binaries=y @world`: explicitly enabled -> replaces both via binpkg.
     let mut r_udng_soft_y = r_udng_soft;
-    r_udng_soft_y.rebuilt_binaries = Some(true);
+    r_udng_soft_y.binpkg.rebuilt_binaries = Some(true);
     let p_udng_soft_y = Engine::resolve_loaded(&data, &r_udng_soft_y);
     assert!(p_udng_soft_y.is_resolved(), "{:?}", p_udng_soft_y.conflict);
     let mut got_y = cpvs(&p_udng_soft_y);
@@ -156,8 +156,8 @@ fn binpkg_changed_deps_auto_explicit_strip_slots_libc_and_bdeps() {
     // Auto under `-k` (both `--dynamic-deps=n` and `--dynamic-deps=y`): drifted binpkg rejected -> Ebuild.
     for dyn_deps in [false, true] {
         let mut rk = req(&["app-misc/drifted"]);
-        rk.usepkg = true;
-        rk.dynamic_deps = dyn_deps;
+        rk.binpkg.usepkg = true;
+        rk.graph.dynamic_deps = dyn_deps;
         let pk = Engine::resolve_loaded(&data, &rk);
         assert!(pk.is_resolved(), "{:?}", pk.conflict);
         assert_eq!(pk.actions[0].kind, ActionKind::Ebuild);
@@ -165,23 +165,23 @@ fn binpkg_changed_deps_auto_explicit_strip_slots_libc_and_bdeps() {
 
     // Explicit `--binpkg-changed-deps=n` under `-k`: drifted binpkg accepted -> Binpkg.
     let mut rk_off = req(&["app-misc/drifted"]);
-    rk_off.usepkg = true;
-    rk_off.binpkg_changed_deps = Some(false);
+    rk_off.binpkg.usepkg = true;
+    rk_off.binpkg.binpkg_changed_deps = Some(false);
     let pk_off = Engine::resolve_loaded(&data, &rk_off);
     assert!(pk_off.is_resolved(), "{:?}", pk_off.conflict);
     assert_eq!(pk_off.actions[0].kind, ActionKind::Binpkg);
 
     // Auto under `-K` (`usepkgonly`): off by default -> drifted binpkg accepted.
     let mut r_only = req(&["app-misc/drifted"]);
-    r_only.usepkg = true;
-    r_only.usepkgonly = true;
+    r_only.binpkg.usepkg = true;
+    r_only.binpkg.usepkgonly = true;
     let p_only = Engine::resolve_loaded(&data, &r_only);
     assert!(p_only.is_resolved(), "{:?}", p_only.conflict);
     assert_eq!(p_only.actions[0].kind, ActionKind::Binpkg);
 
     // Explicit `--binpkg-changed-deps=y` under `-K`: rejected -> Unsat with clear hint.
     let mut r_only_y = r_only;
-    r_only_y.binpkg_changed_deps = Some(true);
+    r_only_y.binpkg.binpkg_changed_deps = Some(true);
     let p_only_y = Engine::resolve_loaded(&data, &r_only_y);
     assert_eq!(p_only_y.status, ResolveStatus::Unsat);
     let conflict = p_only_y.conflict.as_ref().unwrap();
@@ -196,19 +196,19 @@ fn binpkg_changed_deps_auto_explicit_strip_slots_libc_and_bdeps() {
 
     // `strip_slots` + `strip_libc_deps` + inactive conditional USE dep drop -> Binpkg accepted!
     let mut r_norm = req(&["app-misc/normalized"]);
-    r_norm.usepkg = true;
+    r_norm.binpkg.usepkg = true;
     let p_norm = Engine::resolve_loaded(&data, &r_norm);
     assert!(p_norm.is_resolved(), "{:?}", p_norm.conflict);
     assert_eq!(p_norm.actions[0].kind, ActionKind::Binpkg);
 
     // BDEPEND-only drift: accepted when `--with-bdeps` omitted/false, rejected when `--with-bdeps=y`.
     let mut r_bd = req(&["app-misc/bdep-drift"]);
-    r_bd.usepkg = true;
+    r_bd.binpkg.usepkg = true;
     let p_bd_default = Engine::resolve_loaded(&data, &r_bd);
     assert!(p_bd_default.is_resolved(), "{:?}", p_bd_default.conflict);
     assert_eq!(p_bd_default.actions[0].kind, ActionKind::Binpkg);
 
-    r_bd.with_bdeps = Some(true);
+    r_bd.graph.with_bdeps = Some(true);
     let p_bd_y = Engine::resolve_loaded(&data, &r_bd);
     assert!(p_bd_y.is_resolved(), "{:?}", p_bd_y.conflict);
     assert_eq!(p_bd_y.actions[0].kind, ActionKind::Ebuild);
@@ -240,12 +240,12 @@ fn binhost_downgrade_eco(repo_versions: &[&str], binpkg_build_time: u64) -> EcoB
 
 fn udng_request(usepkgonly: bool, rebuilt_binaries: Option<bool>) -> ResolveRequest {
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
-    r.newuse = true;
-    r.getbinpkg = true;
-    r.usepkgonly = usepkgonly;
-    r.rebuilt_binaries = rebuilt_binaries;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
+    r.upgrade.newuse = true;
+    r.binpkg.getbinpkg = true;
+    r.binpkg.usepkgonly = usepkgonly;
+    r.binpkg.rebuilt_binaries = rebuilt_binaries;
     r
 }
 
@@ -329,8 +329,8 @@ fn rebuilt_binaries_fallback_never_downgrades_to_ebuild_or_below_visible_ebuild(
     // neither ebuild 3.0.83-r2 nor lower binpkg 3.0.82 (since visible ebuild 3.0.83-r2 > 3.0.82)
     // may beat installed VDB 3.0.84-r1.
     let mut r_soft = udng_request(false, Some(true));
-    r_soft.update = false;
-    r_soft.binpkg_changed_deps = Some(false);
+    r_soft.upgrade.update = false;
+    r_soft.binpkg.binpkg_changed_deps = Some(false);
     let p_soft = Engine::resolve_loaded(&data, &r_soft);
     assert!(p_soft.is_resolved(), "{:?}", p_soft.conflict);
     assert!(p_soft.actions.is_empty(), "{:?}", cpvs(&p_soft));
@@ -339,7 +339,7 @@ fn rebuilt_binaries_fallback_never_downgrades_to_ebuild_or_below_visible_ebuild(
     // `3.0.84-r1` has no visible equivalent repo ebuild (`_equiv_ebuild_visible == false`),
     // so Portage 3.0.83 downgrades to visible ebuild `3.0.83-r2` (`[ebuild UD]`).
     let mut r_soft_u = udng_request(false, Some(true));
-    r_soft_u.binpkg_changed_deps = Some(false);
+    r_soft_u.binpkg.binpkg_changed_deps = Some(false);
     let p_soft_u = Engine::resolve_loaded(&data, &r_soft_u);
     assert!(p_soft_u.is_resolved(), "{:?}", p_soft_u.conflict);
     assert_eq!(cpvs(&p_soft_u), ["sys-apps/portage-3.0.83-r2"]);
@@ -409,7 +409,7 @@ fn preferred_visible_subslot_respects_vdb_and_noreplace_allows_rebuilt_binaries(
 
     // (3) `--emptytree` still forces both `libx86emu-3.5-r1` and `hwinfo-23.0`.
     let mut r_et = udng_request(true, Some(false));
-    r_et.empty_tree = true;
+    r_et.upgrade.empty_tree = true;
     let p_et = Engine::resolve_loaded(&data, &r_et);
     assert!(p_et.is_resolved(), "{:?}", p_et.conflict);
     assert_eq!(
@@ -420,10 +420,10 @@ fn preferred_visible_subslot_respects_vdb_and_noreplace_allows_rebuilt_binaries(
     // (4) Explicit hard-pin downgrade `=dev-libs/libx86emu-3.5-r1` still rebuilds `hwinfo`
     //     via lazy `NotSubslot` conditional requirement.
     let mut r_pin = req(&["=dev-libs/libx86emu-3.5-r1"]);
-    r_pin.oneshot = true;
-    r_pin.getbinpkg = true;
-    r_pin.usepkgonly = true;
-    r_pin.rebuilt_binaries = Some(false);
+    r_pin.selection.oneshot = true;
+    r_pin.binpkg.getbinpkg = true;
+    r_pin.binpkg.usepkgonly = true;
+    r_pin.binpkg.rebuilt_binaries = Some(false);
     let p_pin = Engine::resolve_loaded(&data, &r_pin);
     assert!(p_pin.is_resolved(), "{:?}", p_pin.conflict);
     assert_eq!(
@@ -435,7 +435,7 @@ fn preferred_visible_subslot_respects_vdb_and_noreplace_allows_rebuilt_binaries(
     let rb_data = rebuilt_binaries_data();
     for (usepkgonly, rb_opt) in [(false, Some(true)), (true, None)] {
         let mut r_nr = udng_request(usepkgonly, rb_opt);
-        r_nr.noreplace = true;
+        r_nr.selection.noreplace = true;
         let p_nr = Engine::resolve_loaded(&rb_data, &r_nr);
         assert!(p_nr.is_resolved(), "{:?}", p_nr.conflict);
         let mut got = cpvs(&p_nr);
@@ -514,8 +514,8 @@ fn binhost_ahead_of_repo_automake_ci_repro_and_atom_scoped_equiv_ebuild() {
         // have zero matching visible repo ebuilds, so both binhost pkgs are accepted
         // (even while installed `automake:1.19` requires `>=automake-wrapper-20260920`).
         let mut r_y = udng_request(false, None);
-        r_y.with_bdeps = Some(true);
-        r_y.dynamic_deps = false;
+        r_y.graph.with_bdeps = Some(true);
+        r_y.graph.dynamic_deps = false;
         let p_y = Engine::resolve_loaded(&data, &r_y);
         assert!(p_y.is_resolved(), "tilde={with_tilde}: {:?}", p_y.conflict);
         assert_eq!(
@@ -533,8 +533,8 @@ fn binhost_ahead_of_repo_automake_ci_repro_and_atom_scoped_equiv_ebuild() {
         // `-uDNg` default (`bdeps=n`) and explicit `--with-bdeps=n`: 0 actions.
         for bdeps in [None, Some(false)] {
             let mut r_off = udng_request(false, None);
-            r_off.with_bdeps = bdeps;
-            r_off.dynamic_deps = false;
+            r_off.graph.with_bdeps = bdeps;
+            r_off.graph.dynamic_deps = false;
             let p_off = Engine::resolve_loaded(&data, &r_off);
             assert!(p_off.is_resolved(), "{:?}", p_off.conflict);
             assert!(
@@ -546,11 +546,11 @@ fn binhost_ahead_of_repo_automake_ci_repro_and_atom_scoped_equiv_ebuild() {
 
         // Non-binhost `-uDN --with-bdeps=y`: 0 actions (no visible repo ebuild for 1.20).
         let mut r_src = req(&["@world"]);
-        r_src.update = true;
-        r_src.deep = true;
-        r_src.newuse = true;
-        r_src.with_bdeps = Some(true);
-        r_src.dynamic_deps = false;
+        r_src.upgrade.update = true;
+        r_src.upgrade.deep = true;
+        r_src.upgrade.newuse = true;
+        r_src.graph.with_bdeps = Some(true);
+        r_src.graph.dynamic_deps = false;
         let p_src = Engine::resolve_loaded(&data, &r_src);
         assert!(p_src.is_resolved(), "{:?}", p_src.conflict);
         assert!(p_src.actions.is_empty(), "{:?}", cpvs(&p_src));
@@ -560,8 +560,8 @@ fn binhost_ahead_of_repo_automake_ci_repro_and_atom_scoped_equiv_ebuild() {
     // `matched_packages` is non-empty, so binhost-only `1.20` MUST NOT be pulled!
     let data_star = automake_ahead_ci_eco(false, &["dev-build/libtool"]).build();
     let mut r_star = udng_request(false, None);
-    r_star.with_bdeps = Some(true);
-    r_star.dynamic_deps = false;
+    r_star.graph.with_bdeps = Some(true);
+    r_star.graph.dynamic_deps = false;
     let p_star = Engine::resolve_loaded(&data_star, &r_star);
     assert!(p_star.is_resolved(), "{:?}", p_star.conflict);
     assert!(
@@ -619,9 +619,9 @@ fn any_of_same_cpn_multislot_upgrade_and_guards() {
         &["app-misc/pkg-rev", "app-misc/am:1"][..],
     ] {
         let mut r = req(&["@world"]);
-        r.update = true;
-        r.deep = true;
-        r.newuse = true;
+        r.upgrade.update = true;
+        r.upgrade.deep = true;
+        r.upgrade.newuse = true;
         let p = Engine::resolve_loaded(&multislot_anyof_eco(world, false).build(), &r);
         assert!(p.is_resolved(), "{world:?}: {:?}", p.conflict);
         assert_eq!(cpvs(&p), ["app-misc/am-2.0"], "{world:?}");
@@ -632,8 +632,8 @@ fn any_of_same_cpn_multislot_upgrade_and_guards() {
     let data = multislot_anyof_eco(&[], false).build();
     for update in [false, true] {
         let mut r = req(&["app-misc/up"]);
-        r.oneshot = true;
-        r.update = update;
+        r.selection.oneshot = true;
+        r.upgrade.update = update;
         let p = Engine::resolve_loaded(&data, &r);
         assert!(p.is_resolved(), "{:?}", p.conflict);
         assert_eq!(cpvs(&p), ["app-misc/up-2.0"], "non-deep update={update}");
@@ -650,10 +650,10 @@ fn any_of_same_cpn_multislot_upgrade_and_guards() {
         (&["app-misc/pkg-fwd"][..], Some("app-misc/am:2")),
     ] {
         let mut r = req(&["@world"]);
-        r.update = true;
-        r.deep = true;
+        r.upgrade.update = true;
+        r.upgrade.deep = true;
         if let Some(ex) = excl {
-            r.exclude.push(ex.into());
+            r.selection.exclude.push(ex.into());
         }
         let p = Engine::resolve_loaded(&multislot_anyof_eco(world, false).build(), &r);
         assert!(p.is_resolved(), "{world:?} excl={excl:?}: {:?}", p.conflict);
@@ -664,9 +664,9 @@ fn any_of_same_cpn_multislot_upgrade_and_guards() {
         );
     }
     let mut r_ex1 = req(&["@world"]);
-    r_ex1.update = true;
-    r_ex1.deep = true;
-    r_ex1.exclude.push("app-misc/am:1".into());
+    r_ex1.upgrade.update = true;
+    r_ex1.upgrade.deep = true;
+    r_ex1.selection.exclude.push("app-misc/am:1".into());
     let p_ex1 = Engine::resolve_loaded(
         &multislot_anyof_eco(&["app-misc/pkg-fwd"], false).build(),
         &r_ex1,
@@ -676,8 +676,8 @@ fn any_of_same_cpn_multislot_upgrade_and_guards() {
 
     // (4) Blocked higher slot (`!app-misc/am:2`) keeps `up-2.0` upgrade and falls back to `am-1.0:1`.
     let mut r_blk = req(&["@world"]);
-    r_blk.update = true;
-    r_blk.deep = true;
+    r_blk.upgrade.update = true;
+    r_blk.upgrade.deep = true;
     let p_blk = Engine::resolve_loaded(
         &multislot_anyof_eco(&["app-misc/up", "app-misc/guard"], true).build(),
         &r_blk,
@@ -705,9 +705,9 @@ fn any_of_same_cpn_multislot_upgrade_and_guards() {
     let data_ig = eco_ig.build();
     for parent in ["app-misc/pfwd", "app-misc/prev", "app-misc/pupg"] {
         let mut r = req(&["app-misc/ingraph", parent]);
-        r.update = true;
-        r.deep = true;
-        r.oneshot = true;
+        r.upgrade.update = true;
+        r.upgrade.deep = true;
+        r.selection.oneshot = true;
         let p = Engine::resolve_loaded(&data_ig, &r);
         assert!(p.is_resolved(), "{parent}: {:?}", p.conflict);
         let mut got = cpvs(&p);
@@ -732,9 +732,9 @@ fn any_of_same_cpn_multislot_upgrade_and_guards() {
         eco_v.repo("app-misc/vpar-1.0").rdepend(dep);
         eco_v.world(&["app-misc/vpar"]);
         let mut r = req(&["@world"]);
-        r.update = true;
-        r.deep = true;
-        r.newuse = true;
+        r.upgrade.update = true;
+        r.upgrade.deep = true;
+        r.upgrade.newuse = true;
         let p = Engine::resolve_loaded(&eco_v.build(), &r);
         assert!(p.is_resolved(), "{dep}: {:?}", p.conflict);
         assert_eq!(cpvs(&p), ["virtual/am-2.0"], "{dep}");
@@ -763,8 +763,8 @@ fn equiv_ebuild_visible_blocks_cdcl_fallback_to_unrequested_binpkg() {
 
     // (1) Same-slot blocked fallback must NOT silently pick unverified foo-2.0 binpkg.
     let mut r_same = req(&["app-misc/foo", "app-misc/blk"]);
-    r_same.oneshot = true;
-    r_same.usepkg = true;
+    r_same.selection.oneshot = true;
+    r_same.binpkg.usepkg = true;
     let p_same = Engine::resolve_loaded(&data, &r_same);
     assert!(
         !p_same.is_resolved(),
@@ -774,8 +774,8 @@ fn equiv_ebuild_visible_blocks_cdcl_fallback_to_unrequested_binpkg() {
 
     // (2) Multi-slot blocked fallback must NOT silently pick unverified ms-2.0:2 binpkg.
     let mut r_ms = req(&["app-misc/ms", "app-misc/msblk"]);
-    r_ms.oneshot = true;
-    r_ms.usepkg = true;
+    r_ms.selection.oneshot = true;
+    r_ms.binpkg.usepkg = true;
     let p_ms = Engine::resolve_loaded(&data, &r_ms);
     assert!(
         !p_ms.is_resolved(),
@@ -786,8 +786,8 @@ fn equiv_ebuild_visible_blocks_cdcl_fallback_to_unrequested_binpkg() {
     // (3) When another active atom has zero visible repo ebuilds (`need2` -> `>=foo-2.0`),
     //     foo-2.0 binpkg IS justified and satisfies the shared slot alongside `foo` & `blk`.
     let mut r_just = req(&["app-misc/foo", "app-misc/need2", "app-misc/blk"]);
-    r_just.oneshot = true;
-    r_just.usepkg = true;
+    r_just.selection.oneshot = true;
+    r_just.binpkg.usepkg = true;
     let p_just = Engine::resolve_loaded(&data, &r_just);
     assert!(p_just.is_resolved(), "{:?}", p_just.conflict);
     let mut got = cpvs(&p_just);
@@ -809,8 +809,8 @@ fn equiv_ebuild_visible_blocks_cdcl_fallback_to_unrequested_binpkg() {
     // (4) In `|| ( app-misc/foo app-misc/alt )` with `blk` blocking `foo-1.0`, banning
     //     unjustified `foo-2.0` lets CDCL backtrack cleanly to `alt-1.0`.
     let mut r_alt = req(&["app-misc/anyof-par", "app-misc/blk"]);
-    r_alt.oneshot = true;
-    r_alt.usepkg = true;
+    r_alt.selection.oneshot = true;
+    r_alt.binpkg.usepkg = true;
     let p_alt = Engine::resolve_loaded(&data, &r_alt);
     assert!(p_alt.is_resolved(), "{:?}", p_alt.conflict);
     let mut alt_got = cpvs(&p_alt);
@@ -859,12 +859,12 @@ fn binpkg_optional_bdeps_under_with_bdeps_y_and_cycle_relaxation() {
     // (1) Default `-uDNk` and `--with-bdeps=n`: binpkg DEPEND/BDEPEND omitted.
     for bdeps in [None, Some(false)] {
         let mut r = req(&["@world"]);
-        r.update = true;
-        r.deep = true;
-        r.newuse = true;
-        r.usepkg = true;
-        r.binpkg_changed_deps = Some(false);
-        r.with_bdeps = bdeps;
+        r.upgrade.update = true;
+        r.upgrade.deep = true;
+        r.upgrade.newuse = true;
+        r.binpkg.usepkg = true;
+        r.binpkg.binpkg_changed_deps = Some(false);
+        r.graph.with_bdeps = bdeps;
         let p = Engine::resolve_loaded(&data, &r);
         assert!(p.is_resolved(), "{:?}", p.conflict);
         assert_eq!(cpvs(&p), ["app-misc/consumer-2.0"], "bdeps={bdeps:?}");
@@ -879,13 +879,13 @@ fn binpkg_optional_bdeps_under_with_bdeps_y_and_cycle_relaxation() {
         (&["app-misc/consumer"][..], false, true),
     ] {
         let mut r = req(targets);
-        r.update = deep;
-        r.deep = deep;
-        r.oneshot = !deep;
-        r.usepkg = true;
-        r.usepkgonly = usepkgonly;
-        r.binpkg_changed_deps = Some(false);
-        r.with_bdeps = Some(true);
+        r.upgrade.update = deep;
+        r.upgrade.deep = deep;
+        r.selection.oneshot = !deep;
+        r.binpkg.usepkg = true;
+        r.binpkg.usepkgonly = usepkgonly;
+        r.binpkg.binpkg_changed_deps = Some(false);
+        r.graph.with_bdeps = Some(true);
         let p = Engine::resolve_loaded(&data, &r);
         assert!(p.is_resolved(), "{:?}", p.conflict);
         let mut got = cpvs(&p);
@@ -904,9 +904,9 @@ fn binpkg_optional_bdeps_under_with_bdeps_y_and_cycle_relaxation() {
 
     // (3) Binpkg optional BDEPEND cycle relaxes cleanly in Stage B.
     let mut r_cyc = req(&["app-misc/cyc-bin"]);
-    r_cyc.oneshot = true;
-    r_cyc.usepkg = true;
-    r_cyc.with_bdeps = Some(true);
+    r_cyc.selection.oneshot = true;
+    r_cyc.binpkg.usepkg = true;
+    r_cyc.graph.with_bdeps = Some(true);
     let p_cyc = Engine::resolve_loaded(&data, &r_cyc);
     assert!(
         p_cyc.is_resolved(),
@@ -934,9 +934,9 @@ fn binpkg_optional_bdeps_under_with_bdeps_y_and_cycle_relaxation() {
         .depend("app-misc/dep-tool")
         .bdepend("app-misc/bdep-tool");
     let mut r_cr = req(&["app-misc/consumer"]);
-    r_cr.oneshot = true;
-    r_cr.usepkg = true;
-    r_cr.with_bdeps = Some(true);
+    r_cr.selection.oneshot = true;
+    r_cr.binpkg.usepkg = true;
+    r_cr.graph.with_bdeps = Some(true);
     let p_cr = Engine::resolve_loaded(&eco_cr.build(), &r_cr);
     assert!(p_cr.is_resolved(), "{:?}", p_cr.conflict);
     let mut cr_got = cpvs(&p_cr);

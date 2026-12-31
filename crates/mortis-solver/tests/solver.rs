@@ -24,8 +24,8 @@ fn subslot_rebuild_cascade_and_orphaned_vdb_holdback() {
     let data = eco.build();
 
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     let names = cpvs(&plan);
@@ -44,7 +44,7 @@ fn subslot_rebuild_cascade_and_orphaned_vdb_holdback() {
 
     // Single-target upgrade of icu also pulls installed reverse sub-slot dep `app-1.0`.
     let mut r2 = req(&["dev-libs/icu"]);
-    r2.update = true;
+    r2.upgrade.update = true;
     let plan2 = Engine::resolve_loaded(&data, &r2);
     assert!(plan2.is_resolved(), "{:?}", plan2.conflict);
     assert!(cpvs(&plan2).contains(&"app-misc/app-1.0"));
@@ -77,7 +77,7 @@ fn subslot_rebuild_cascade_and_orphaned_vdb_holdback() {
     // With `--dynamic-deps=n` (VDB `app-1.0` itself has no BDEPEND), reverting the
     // speculative sub-slot rebuild of `app-1.0` back to VDB must prune `uninstalled-tool`.
     let mut r_hold_static = r.clone();
-    r_hold_static.dynamic_deps = false;
+    r_hold_static.graph.dynamic_deps = false;
     let plan_hold = Engine::resolve_loaded(&data2, &r_hold_static);
     assert!(plan_hold.is_resolved(), "{:?}", plan_hold.conflict);
     assert!(
@@ -204,17 +204,17 @@ fn newuse_vs_changed_use_with_normalized_iuse_effective() {
     let data = eco.build();
 
     let mut req_u = req(&["@world"]);
-    req_u.update = true;
-    req_u.deep = true;
-    req_u.changed_use = true;
+    req_u.upgrade.update = true;
+    req_u.upgrade.deep = true;
+    req_u.upgrade.changed_use = true;
     let plan_u = Engine::resolve_loaded(&data, &req_u);
     assert!(plan_u.is_resolved());
     assert!(plan_u.actions.is_empty(), "{:?}", plan_u.actions);
 
     let mut req_n = req(&["@world"]);
-    req_n.update = true;
-    req_n.deep = true;
-    req_n.newuse = true;
+    req_n.upgrade.update = true;
+    req_n.upgrade.deep = true;
+    req_n.upgrade.newuse = true;
     let plan_n = Engine::resolve_loaded(&data, &req_n);
     assert!(plan_n.is_resolved());
     assert_eq!(cpvs(&plan_n), ["app-misc/demo-1.0"]);
@@ -297,7 +297,7 @@ fn soft_vs_hard_blockers_self_block_exemption_and_non_root_vdb_uninstall() {
     eco.repo("dev-libs/a-2.0")
         .rdepend("!<dev-libs/a-2.0 !dev-libs/a");
     let mut r = req(&["dev-libs/a"]);
-    r.update = true;
+    r.upgrade.update = true;
     let plan = Engine::resolve_loaded(&eco.build(), &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     assert_eq!(cpvs(&plan), ["dev-libs/a-2.0"]);
@@ -366,8 +366,8 @@ fn stage_b_cycles_vdb_relaxation_and_strict_build_cycle() {
         .bdepend(">=sys-devel/gcc-14.1");
     eco_vdb.world(&["sys-devel/gcc:14", "sys-libs/glibc"]);
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
     let plan_vdb = Engine::resolve_loaded(&eco_vdb.build(), &r);
     assert!(plan_vdb.is_resolved(), "{:?}", plan_vdb.conflict);
     assert_eq!(
@@ -427,7 +427,7 @@ fn hybrid_binpkg_multi_build_id_respect_use_and_idepend_retained() {
     let data = eco.build();
 
     let mut rk = req(&["app-misc/pkg"]);
-    rk.usepkg = true;
+    rk.binpkg.usepkg = true;
     let plan = Engine::resolve_loaded(&data, &rk);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     let pkg_act = plan
@@ -452,14 +452,14 @@ fn hybrid_binpkg_multi_build_id_respect_use_and_idepend_retained() {
     let data2 = eco2.build();
 
     let mut rg = req(&["app-misc/pkg"]);
-    rg.usepkgonly = true;
-    rg.binpkg_respect_use = Some(true);
+    rg.binpkg.usepkgonly = true;
+    rg.binpkg.binpkg_respect_use = Some(true);
     assert_eq!(
         Engine::resolve_loaded(&data2, &rg).status,
         ResolveStatus::Unsat
     );
 
-    rg.binpkg_respect_use = Some(false);
+    rg.binpkg.binpkg_respect_use = Some(false);
     let ok = Engine::resolve_loaded(&data2, &rg);
     assert!(ok.is_resolved(), "{:?}", ok.conflict);
     assert_eq!(ok.actions[0].kind, ActionKind::Binpkg);
@@ -495,7 +495,7 @@ fn hybrid_binpkg_multi_build_id_respect_use_and_idepend_retained() {
     eco3.binpkg("app-misc/prio-1.0", 1)
         .remote("high", "https://high.example", None);
     let mut r_prio = req(&["app-misc/prio"]);
-    r_prio.getbinpkg = true;
+    r_prio.binpkg.getbinpkg = true;
     let p_prio = Engine::resolve_loaded(&eco3.build(), &r_prio);
     assert!(p_prio.is_resolved(), "{:?}", p_prio.conflict);
     assert_eq!(p_prio.actions[0].kind, ActionKind::Binpkg);
@@ -545,20 +545,20 @@ fn traversal_flags_with_bdeps_noreplace_emptytree_and_repo_affinity() {
     let data = eco.build();
 
     let mut r_shallow = req(&["@world"]);
-    r_shallow.update = true;
+    r_shallow.upgrade.update = true;
     assert!(Engine::resolve_loaded(&data, &r_shallow).actions.is_empty());
 
     let mut r_no_bdeps = req(&["@world"]);
-    r_no_bdeps.update = true;
-    r_no_bdeps.deep = true;
-    r_no_bdeps.with_bdeps = Some(false);
+    r_no_bdeps.upgrade.update = true;
+    r_no_bdeps.upgrade.deep = true;
+    r_no_bdeps.graph.with_bdeps = Some(false);
     assert_eq!(
         cpvs(&Engine::resolve_loaded(&data, &r_no_bdeps)),
         ["dev-libs/mid-2.0"]
     );
 
     let mut r_bdeps = r_no_bdeps.clone();
-    r_bdeps.with_bdeps = Some(true);
+    r_bdeps.graph.with_bdeps = Some(true);
     assert_eq!(
         cpvs(&Engine::resolve_loaded(&data, &r_bdeps)),
         ["dev-build/tool-2.0", "dev-libs/mid-2.0"]
@@ -570,11 +570,11 @@ fn traversal_flags_with_bdeps_noreplace_emptytree_and_repo_affinity() {
     assert_eq!(p_reinstall.actions[0].repo.as_deref(), Some("overlay"));
 
     let mut r_nr = req(&["app-misc/top"]);
-    r_nr.noreplace = true;
+    r_nr.selection.noreplace = true;
     assert!(Engine::resolve_loaded(&data, &r_nr).actions.is_empty());
 
     let mut r_e = req(&["app-misc/top"]);
-    r_e.empty_tree = true;
+    r_e.upgrade.empty_tree = true;
     assert_eq!(Engine::resolve_loaded(&data, &r_e).actions.len(), 3);
 }
 
@@ -637,8 +637,8 @@ fn sets_preserved_rebuild_package_provided_and_changed_slot() {
     let data = eco.build();
 
     let mut rw = req(&["@world"]);
-    rw.update = true;
-    rw.changed_slot = true;
+    rw.upgrade.update = true;
+    rw.upgrade.changed_slot = true;
     let pw = Engine::resolve_loaded(&data, &rw);
     assert!(pw.is_resolved(), "{:?}", pw.conflict);
     let names = cpvs(&pw);
@@ -654,7 +654,7 @@ fn sets_preserved_rebuild_package_provided_and_changed_slot() {
     assert_eq!(p_pres.actions[0].change, ChangeKind::Reinstall);
 
     let mut ri = req(&["@installed"]);
-    ri.update = true;
+    ri.upgrade.update = true;
     assert_eq!(
         cpvs(&Engine::resolve_loaded(&data, &ri)),
         ["sys-apps/base-2.0"]
@@ -702,7 +702,7 @@ fn reverse_vdb_blockers_ordering_and_uninstall() {
     eco.repo("dev-libs/new-2.0");
     eco.world(&["app-misc/old", "dev-libs/new"]);
     let mut r = req(&["@world"]);
-    r.update = true;
+    r.upgrade.update = true;
     let plan = Engine::resolve_loaded(&eco.build(), &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     assert_eq!(cpvs(&plan), ["app-misc/old-2.0", "dev-libs/new-2.0"]);
@@ -815,11 +815,11 @@ fn usepkgonly_newuse_respects_binpkg_use_and_avoids_mismatched_build_id() {
     //     does NOT reinstall `mime-types` (+nginx), holds back mismatched `only-mismatch-1.0`,
     //     and pulls ZERO X11 packages!
     let mut r_udng = req(&["@world"]);
-    r_udng.update = true;
-    r_udng.deep = true;
-    r_udng.newuse = true;
-    r_udng.getbinpkg = true;
-    r_udng.usepkgonly = true;
+    r_udng.upgrade.update = true;
+    r_udng.upgrade.deep = true;
+    r_udng.upgrade.newuse = true;
+    r_udng.binpkg.getbinpkg = true;
+    r_udng.binpkg.usepkgonly = true;
     let p_udng = Engine::resolve_loaded(&data, &r_udng);
     assert!(p_udng.is_resolved(), "{:?}", p_udng.conflict);
     assert_eq!(cpvs(&p_udng), ["sys-apps/dbus-1.16.2"]);
@@ -828,8 +828,8 @@ fn usepkgonly_newuse_respects_binpkg_use_and_avoids_mismatched_build_id() {
 
     // (2) `-uDUG @world` (`--changed-use` + `-G`): same clean selection.
     let mut r_udug = r_udng.clone();
-    r_udug.newuse = false;
-    r_udug.changed_use = true;
+    r_udug.upgrade.newuse = false;
+    r_udug.upgrade.changed_use = true;
     let p_udug = Engine::resolve_loaded(&data, &r_udug);
     assert!(p_udug.is_resolved(), "{:?}", p_udug.conflict);
     assert_eq!(cpvs(&p_udug), ["sys-apps/dbus-1.16.2"]);
@@ -840,15 +840,15 @@ fn usepkgonly_newuse_respects_binpkg_use_and_avoids_mismatched_build_id() {
     //     - When multiple BUILD_IDs exist, Portage `-gG` ignores USE mismatch and
     //       picks newest `BUILD_TIME` (BUILD_ID=2, bt=1_700_000_002 > BUILD_ID=1).
     let mut r_gg_only = req(&["app-misc/only-mismatch"]);
-    r_gg_only.getbinpkg = true;
-    r_gg_only.usepkgonly = true;
+    r_gg_only.binpkg.getbinpkg = true;
+    r_gg_only.binpkg.usepkgonly = true;
     let p_gg_only = Engine::resolve_loaded(&data, &r_gg_only);
     assert!(p_gg_only.is_resolved(), "{:?}", p_gg_only.conflict);
     assert!(cpvs(&p_gg_only).contains(&"app-misc/only-mismatch-1.0"));
 
     let mut r_gg_dbus = req(&["sys-apps/dbus"]);
-    r_gg_dbus.getbinpkg = true;
-    r_gg_dbus.usepkgonly = true;
+    r_gg_dbus.binpkg.getbinpkg = true;
+    r_gg_dbus.binpkg.usepkgonly = true;
     let p_gg_dbus = Engine::resolve_loaded(&data, &r_gg_dbus);
     assert!(p_gg_dbus.is_resolved(), "{:?}", p_gg_dbus.conflict);
     let dbus_act = p_gg_dbus
@@ -861,7 +861,7 @@ fn usepkgonly_newuse_respects_binpkg_use_and_avoids_mismatched_build_id() {
     // (4) `-g` (without `-G`, `binpkg_respect_use: None` -> "auto"):
     //     rejects mismatched binpkg and falls back to source ebuild (no X11 pulled).
     let mut r_g_only = req(&["app-misc/only-mismatch"]);
-    r_g_only.getbinpkg = true;
+    r_g_only.binpkg.getbinpkg = true;
     let p_g_only = Engine::resolve_loaded(&data, &r_g_only);
     assert!(p_g_only.is_resolved(), "{:?}", p_g_only.conflict);
     assert_eq!(cpvs(&p_g_only), ["app-misc/only-mismatch-1.0"]);
@@ -921,11 +921,11 @@ fn non_deep_vdb_cutoff_blocks_stale_bdeps_and_transitive_vdb_expansion() {
     // transitive VDB deps (`ghost-rdep`) or stale VDB BDEPENDs (`autoconf:2.72`,
     // `meson-format-array`, `python:3.11/3.12`)!
     let mut r_static = req(&["x11-libs/libnotify"]);
-    r_static.dynamic_deps = false;
+    r_static.graph.dynamic_deps = false;
     let mut ru_static = r_static.clone();
-    ru_static.update = true;
+    ru_static.upgrade.update = true;
     let mut ru_default = req(&["x11-libs/libnotify"]);
-    ru_default.update = true;
+    ru_default.upgrade.update = true;
     for r in [r_static, ru_static, ru_default] {
         let plan = Engine::resolve_loaded(&data, &r);
         assert!(plan.is_resolved(), "{:?}", plan.conflict);
@@ -946,7 +946,7 @@ fn non_deep_vdb_cutoff_blocks_stale_bdeps_and_transitive_vdb_expansion() {
     eco.repo("app-misc/app-1.0").rdepend("dev-libs/icu:=");
     eco.repo("dev-build/stale-ghost-1.0");
     let mut r_icu = req(&["dev-libs/icu"]);
-    r_icu.update = true;
+    r_icu.upgrade.update = true;
     let p_icu = Engine::resolve_loaded(&eco.build(), &r_icu);
     assert!(p_icu.is_resolved(), "{:?}", p_icu.conflict);
     assert_eq!(cpvs(&p_icu), ["dev-libs/icu-76.1", "app-misc/app-1.0"]);
@@ -961,9 +961,9 @@ fn deep_auto_bdeps_matches_portage_dynamic_vs_static_deps() {
     // live ebuild deps replace stale VDB deps, so only live build tools (`cmake`,
     // `python:3.14`, `source-only-tool`) and `libnotify-0.8.9` are merged.
     let mut r_dyn = req(&["@world"]);
-    r_dyn.update = true;
-    r_dyn.deep = true;
-    r_dyn.newuse = true;
+    r_dyn.upgrade.update = true;
+    r_dyn.upgrade.deep = true;
+    r_dyn.upgrade.newuse = true;
     let p_dyn = Engine::resolve_loaded(&data, &r_dyn);
     assert!(p_dyn.is_resolved(), "{:?}", p_dyn.conflict);
     assert_eq!(
@@ -982,9 +982,9 @@ fn deep_auto_bdeps_matches_portage_dynamic_vs_static_deps() {
     // `meson-format-array`, `python:3.12`) while keeping already-installed `python:3.14`
     // for `|| ( python:3.14 python:3.12 )` and never pulling the second branch `python:3.11`.
     let mut r_static_auto = r_dyn.clone();
-    r_static_auto.dynamic_deps = false;
+    r_static_auto.graph.dynamic_deps = false;
     let mut r_static_y = r_static_auto.clone();
-    r_static_y.with_bdeps = Some(true);
+    r_static_y.graph.with_bdeps = Some(true);
     for r in [&r_static_auto, &r_static_y] {
         let p = Engine::resolve_loaded(&data, r);
         assert!(p.is_resolved(), "{:?}", p.conflict);
@@ -1009,7 +1009,7 @@ fn deep_auto_bdeps_matches_portage_dynamic_vs_static_deps() {
 
     // Explicit `--with-bdeps=n` drops VDB `BDEPEND`s even under `--dynamic-deps=n`.
     let mut r_no_bdeps = r_static_auto;
-    r_no_bdeps.with_bdeps = Some(false);
+    r_no_bdeps.graph.with_bdeps = Some(false);
     let p_no = Engine::resolve_loaded(&data, &r_no_bdeps);
     assert!(p_no.is_resolved(), "{:?}", p_no.conflict);
     assert_eq!(
@@ -1045,11 +1045,11 @@ fn bdeps_auto_pulls_satisfiable_repo_bdeps_and_skips_unresolvable_historic_ones(
     let data = eco.build();
 
     let mut base = req(&["dev-vcs/git"]);
-    base.update = true;
-    base.deep = true;
-    base.newuse = true;
-    base.oneshot = true;
-    base.dynamic_deps = false;
+    base.upgrade.update = true;
+    base.upgrade.deep = true;
+    base.upgrade.newuse = true;
+    base.selection.oneshot = true;
+    base.graph.dynamic_deps = false;
 
     // Default (`with_bdeps: None`, non-binpkg -> Portage `bdeps="auto"`): pulls `rust-bin`!
     let p_auto = Engine::resolve_loaded(&data, &base);
@@ -1073,8 +1073,8 @@ fn bdeps_auto_pulls_satisfiable_repo_bdeps_and_skips_unresolvable_historic_ones(
     // Explicit `--with-bdeps=y` (both with and without `-k`): pulls `rust-bin`.
     for usepkg in [false, true] {
         let mut r = base.clone();
-        r.usepkg = usepkg;
-        r.with_bdeps = Some(true);
+        r.binpkg.usepkg = usepkg;
+        r.graph.with_bdeps = Some(true);
         let p = Engine::resolve_loaded(&data, &r);
         assert!(p.is_resolved(), "{:?}", p.conflict);
         assert_eq!(
@@ -1088,13 +1088,13 @@ fn bdeps_auto_pulls_satisfiable_repo_bdeps_and_skips_unresolvable_historic_ones(
 
     // `--with-bdeps=n`, `-k`, `-g`, and non-deep (`-uN1`): none pull `rust-bin`.
     let mut r_n = base.clone();
-    r_n.with_bdeps = Some(false);
+    r_n.graph.with_bdeps = Some(false);
     let mut r_k = base.clone();
-    r_k.usepkg = true;
+    r_k.binpkg.usepkg = true;
     let mut r_g = base.clone();
-    r_g.getbinpkg = true;
+    r_g.binpkg.getbinpkg = true;
     let mut r_shallow = base;
-    r_shallow.deep = false;
+    r_shallow.upgrade.deep = false;
     for r in [r_n, r_k, r_g, r_shallow] {
         let p = Engine::resolve_loaded(&data, &r);
         assert!(p.is_resolved(), "{:?}", p.conflict);
@@ -1134,11 +1134,11 @@ fn bdeps_auto_pulls_satisfiable_repo_bdeps_and_skips_unresolvable_historic_ones(
 
     for with_bdeps in [None, Some(true)] {
         let mut r = req(&["@world"]);
-        r.update = true;
-        r.deep = true;
-        r.newuse = true;
-        r.dynamic_deps = false;
-        r.with_bdeps = with_bdeps;
+        r.upgrade.update = true;
+        r.upgrade.deep = true;
+        r.upgrade.newuse = true;
+        r.graph.dynamic_deps = false;
+        r.graph.with_bdeps = with_bdeps;
         let p = Engine::resolve_loaded(&data2, &r);
         assert!(
             p.is_resolved(),
@@ -1175,11 +1175,11 @@ fn dynamic_deps_defaults_true_substitutes_live_deps_and_preserves_subslot_bindin
     // Default `dynamic_deps = true` substitutes live repo deps onto VDB (`live-*`, NOT `stale-*`).
     let mut r_dyn = req(&["@world"]);
     assert!(
-        r_dyn.dynamic_deps,
+        r_dyn.graph.dynamic_deps,
         "ResolveRequest must default dynamic_deps to true"
     );
-    r_dyn.deep = true;
-    r_dyn.with_bdeps = Some(true);
+    r_dyn.upgrade.deep = true;
+    r_dyn.graph.with_bdeps = Some(true);
     let p_dyn = Engine::resolve_loaded(&data, &r_dyn);
     assert!(p_dyn.is_resolved(), "{:?}", p_dyn.conflict);
     assert_eq!(
@@ -1193,7 +1193,7 @@ fn dynamic_deps_defaults_true_substitutes_live_deps_and_preserves_subslot_bindin
 
     // Explicit `dynamic_deps = false` reads VDB deps verbatim and tags removed live edges `vdb_only`.
     let mut r_static = r_dyn;
-    r_static.dynamic_deps = false;
+    r_static.graph.dynamic_deps = false;
     let p_static = Engine::resolve_loaded(&data, &r_static);
     assert!(p_static.is_resolved(), "{:?}", p_static.conflict);
     assert_eq!(
@@ -1211,8 +1211,8 @@ fn dynamic_deps_defaults_true_substitutes_live_deps_and_preserves_subslot_bindin
 
     // Built `:=` sub-slot binding `dev-libs/icu:0/75=` is preserved under default `dynamic_deps = true`.
     let mut r_sub = req(&["@world"]);
-    r_sub.update = true;
-    r_sub.deep = true;
+    r_sub.upgrade.update = true;
+    r_sub.upgrade.deep = true;
     let p_sub = Engine::resolve_loaded(&data, &r_sub);
     assert!(p_sub.is_resolved(), "{:?}", p_sub.conflict);
     let app = p_sub
@@ -1262,9 +1262,9 @@ fn nomerge_nodes_build_minimal_single_and_multihop_chains_and_skip_direct_roots(
     let data = eco.build();
 
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
-    r.newuse = true;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
+    r.upgrade.newuse = true;
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
 
@@ -1342,8 +1342,8 @@ fn nomerge_vdb_only_distinguishes_removed_live_dep_vs_live_kept_vs_missing_ebuil
     let data = eco.build();
 
     let mut r = req(&["@world"]);
-    r.deep = true;
-    r.dynamic_deps = false;
+    r.upgrade.deep = true;
+    r.graph.dynamic_deps = false;
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
 
@@ -1402,8 +1402,8 @@ fn newrepo_prefers_visible_ebuild_origin_and_respects_pins() {
         eco.binpkg("app-misc/top-1", 1);
         let mut data = eco.build();
         let mut request = req(&["app-misc/top"]);
-        request.newrepo = true;
-        request.usepkg = true;
+        request.upgrade.newrepo = true;
+        request.binpkg.usepkg = true;
         let plan = Engine::resolve_loaded(&data, &request);
         if expected {
             assert_eq!(cpvs(&plan), ["app-misc/top-1"]);
@@ -1417,9 +1417,9 @@ fn newrepo_prefers_visible_ebuild_origin_and_respects_pins() {
         request.targets = vec!["app-misc/top::gentoo".into()];
         assert!(Engine::resolve_loaded(&data, &request).actions.is_empty());
         request.targets = vec!["app-misc/top".into()];
-        request.exclude = request.targets.clone();
+        request.selection.exclude = request.targets.clone();
         assert!(Engine::resolve_loaded(&data, &request).actions.is_empty());
-        request.exclude.clear();
+        request.selection.exclude.clear();
         data.config
             .user_package_mask
             .push("app-misc/top::overlay".into());
@@ -1438,13 +1438,13 @@ fn newrepo_only_traverses_dependencies_when_deep() {
     eco.world(&["app-misc/top"]);
     let data = eco.build();
     let mut request = req(&["@world"]);
-    request.newrepo = true;
+    request.upgrade.newrepo = true;
     assert!(Engine::resolve_loaded(&data, &request).actions.is_empty());
-    request.deep = true;
+    request.upgrade.deep = true;
     let plan = Engine::resolve_loaded(&data, &request);
     assert_eq!(cpvs(&plan), ["dev-libs/dep-1"]);
     assert_eq!(plan.actions[0].change, ChangeKind::Downgrade);
-    request.newrepo = false;
+    request.upgrade.newrepo = false;
     assert!(Engine::resolve_loaded(&data, &request).actions.is_empty());
 }
 
@@ -1468,8 +1468,8 @@ fn newrepo_backtracking_keeps_installed_before_other_repositories_and_older_vers
         let data = eco.build();
         for update in [false, true] {
             let mut r = req(&["app-misc/pkg"]);
-            r.update = update;
-            r.newrepo = true;
+            r.upgrade.update = update;
+            r.upgrade.newrepo = true;
             let plan = Engine::resolve_loaded(&data, &r);
             assert!(
                 plan.is_resolved() && plan.actions.is_empty(),
@@ -1496,10 +1496,10 @@ fn newrepo_binary_only_rebuilds_only_identical_cpvs() {
         let binary = format!("app-misc/pkg-{version}");
         eco.binpkg(&binary, 1).repo_name("overlay");
         let mut r = req(&["app-misc/pkg"]);
-        r.newrepo = true;
-        r.update = update;
-        r.usepkg = true;
-        r.usepkgonly = true;
+        r.upgrade.newrepo = true;
+        r.upgrade.update = update;
+        r.binpkg.usepkg = true;
+        r.binpkg.usepkgonly = true;
         let plan = Engine::resolve_loaded(&eco.build(), &r);
         assert!(plan.is_resolved(), "{:?}", plan.conflict);
         if expected {
@@ -1532,8 +1532,8 @@ fn newrepo_matches_binary_origin_after_repo_and_use_constraints() {
         ("app-misc/parent", ActionKind::Binpkg, "gentoo"),
     ] {
         let mut r = req(&[target]);
-        r.newrepo = true;
-        r.usepkg = true;
+        r.upgrade.newrepo = true;
+        r.binpkg.usepkg = true;
         // Disable USE autounmask to verify fixed-USE SAT origin fallback
         // (`overlay` has adjustable `-foo`, which under `--autounmask=y`
         // triggers D1 Portage bug #350254 below).
@@ -1551,8 +1551,8 @@ fn newrepo_matches_binary_origin_after_repo_and_use_constraints() {
     // Under default `--autounmask=y`, Portage bug #350254 refuses silently
     // bypassing higher-priority same-version `pkg-1::overlay` solely due to `-foo`.
     let mut r_au = req(&["app-misc/parent"]);
-    r_au.newrepo = true;
-    r_au.usepkg = true;
+    r_au.upgrade.newrepo = true;
+    r_au.binpkg.usepkg = true;
     let c_au = Engine::resolve_loaded(&data, &r_au)
         .conflict
         .expect("default autounmask must refuse bypassing higher-priority pkg-1::overlay");
@@ -1567,8 +1567,8 @@ fn newrepo_binary_without_equivalent_requires_a_justifying_atom() {
     eco.repo("app-misc/block-1").rdepend("!=app-misc/pkg-1");
     let data = eco.build();
     let mut r = req(&["app-misc/pkg", "app-misc/block"]);
-    r.newrepo = true;
-    r.usepkg = true;
+    r.upgrade.newrepo = true;
+    r.binpkg.usepkg = true;
     assert!(!Engine::resolve_loaded(&data, &r).is_resolved());
     r.targets[0] = "=app-misc/pkg-2".into();
     let plan = Engine::resolve_loaded(&data, &r);
@@ -1592,8 +1592,8 @@ fn newrepo_subslot_rebuild_without_update() {
     let data = eco.build();
     for (target, deep) in [("dev-libs/lib", false), ("app-misc/consumer", true)] {
         let mut r = req(&[target]);
-        r.newrepo = true;
-        r.deep = deep;
+        r.upgrade.newrepo = true;
+        r.upgrade.deep = deep;
         let plan = Engine::resolve_loaded(&data, &r);
         assert!(plan.is_resolved(), "{:?}", plan.conflict);
         assert_eq!(
@@ -1623,7 +1623,7 @@ fn newrepo_unslotted_checks_best_visible_origin_across_slots_without_update() {
         eco.repo("app-misc/ms-2").slot("2").repo_name(new_origin);
         let data = eco.build();
         let mut r = req(&["app-misc/ms"]);
-        r.newrepo = true;
+        r.upgrade.newrepo = true;
         let plan = Engine::resolve_loaded(&data, &r);
         assert!(plan.is_resolved(), "{:?}", plan.conflict);
         if new_origin == "overlay" {
@@ -1660,8 +1660,8 @@ fn emptytree_any_of_reuses_in_graph_slot_and_preserves_standalone_vdb_slot() {
     // `--emptytree` (without `-u`) reuses `1.20` instead of redundantly rebuilding
     // installed `automake:1.19` (Tier 4).
     let mut r_in_graph = req(&["dev-build/libtool", "app-misc/consumer"]);
-    r_in_graph.empty_tree = true;
-    r_in_graph.update = false;
+    r_in_graph.upgrade.empty_tree = true;
+    r_in_graph.upgrade.update = false;
     let plan_in_graph = Engine::resolve_loaded(&data, &r_in_graph);
     assert!(plan_in_graph.is_resolved(), "{:?}", plan_in_graph.conflict);
     let got_in_graph = cpvs(&plan_in_graph);
@@ -1696,8 +1696,8 @@ fn emptytree_any_of_reuses_in_graph_slot_and_preserves_standalone_vdb_slot() {
     // still preserves and rebuilds user-installed `automake:1.19` (Tier 4) rather than
     // switching to uninstalled `automake:1.20` (Tier 6).
     let mut r_standalone = req(&["app-misc/consumer"]);
-    r_standalone.empty_tree = true;
-    r_standalone.update = false;
+    r_standalone.upgrade.empty_tree = true;
+    r_standalone.upgrade.update = false;
     let plan_standalone = Engine::resolve_loaded(&data, &r_standalone);
     assert!(
         plan_standalone.is_resolved(),

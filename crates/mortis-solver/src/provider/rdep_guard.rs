@@ -55,16 +55,16 @@ impl PortageProvider<'_> {
         &self,
         solution: &[SolvableId],
     ) -> Vec<(usize, Vec<(DepClass, GroundedExpr)>)> {
-        let targets_cover_world = self.request.deep
+        let targets_cover_world = self.request.upgrade.deep
             && self
                 .request
                 .targets
                 .iter()
                 .any(|t| matches!(t.trim(), "@world" | "world"));
-        if self.request.complete_graph == Some(false) {
+        if self.request.graph.complete_graph == Some(false) {
             return Vec::new();
         }
-        let full_complete_graph = self.request.complete_graph == Some(true);
+        let full_complete_graph = self.request.graph.complete_graph == Some(true);
 
         let SolutionSnapshot {
             solved_by_slot,
@@ -136,7 +136,7 @@ impl PortageProvider<'_> {
             // Under partial `--emptytree`, a kept guard only encoded previously
             // discovered broken exprs, so re-scan it on subsequent rounds and
             // skip only already-recorded `(class, expr)` pairs (`SOLVE-05`).
-            if !self.request.empty_tree
+            if !self.request.upgrade.empty_tree
                 && self.soundness.complete_graph_vdb_idxs.contains(&kept_idx)
             {
                 continue;
@@ -147,9 +147,9 @@ impl PortageProvider<'_> {
             if replaced_slots.contains(&kept_key) {
                 continue;
             }
-            if self.request.deep
+            if self.request.upgrade.deep
                 && solved_by_slot.contains_key(&kept_key)
-                && !(self.request.empty_tree
+                && !(self.request.upgrade.empty_tree
                     && self
                         .soundness
                         .complete_graph_guard_exprs
@@ -207,7 +207,7 @@ impl PortageProvider<'_> {
                     continue;
                 }
             }
-            if self.request.dynamic_deps {
+            if self.request.graph.dynamic_deps {
                 self.record_missed_uncached(&kept_cpn);
             }
 

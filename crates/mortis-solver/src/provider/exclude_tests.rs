@@ -36,7 +36,10 @@ fn is_excluded(f: &ResolveFilters, cpv: &str, repo: &str) -> bool {
 #[test]
 fn m4_cli_usepkg_include_overrides_repo_usepkg_exclude() {
     let req = ResolveRequest {
-        usepkg_include: vec!["app-misc/foo".into()],
+        selection: mortis_plan::SelectionPolicy {
+            usepkg_include: vec!["app-misc/foo".into()],
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (f, warnings) = build_filters(&req, vec![repo_cfg("gentoo", &["app-misc/foo"], &[])]);
@@ -53,7 +56,10 @@ fn m4_cli_usepkg_include_overrides_repo_usepkg_exclude() {
 #[test]
 fn m4_cli_usepkg_exclude_overrides_repo_usepkg_include() {
     let req = ResolveRequest {
-        usepkg_exclude: vec!["app-misc/foo".into()],
+        selection: mortis_plan::SelectionPolicy {
+            usepkg_exclude: vec!["app-misc/foo".into()],
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (f, warnings) = build_filters(&req, vec![repo_cfg("gentoo", &[], &["app-misc/foo"])]);
@@ -92,7 +98,10 @@ fn m4_repo_usepkg_include_merges_into_global_whitelist_scoped_by_repo() {
 #[test]
 fn m4_cli_and_multi_repo_usepkg_include_form_union() {
     let req = ResolveRequest {
-        usepkg_include: vec!["dev-libs/cli-ok".into()],
+        selection: mortis_plan::SelectionPolicy {
+            usepkg_include: vec!["dev-libs/cli-ok".into()],
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (f, _) = build_filters(
@@ -114,7 +123,10 @@ fn m4_cli_and_multi_repo_usepkg_include_form_union() {
 #[test]
 fn m10_buildpkg_exclude_matches_atoms_and_wildcards() {
     let req = ResolveRequest {
-        buildpkg_exclude: vec!["app-misc/foo".into(), "dev-libs/*::overlay".into()],
+        selection: mortis_plan::SelectionPolicy {
+            buildpkg_exclude: vec!["app-misc/foo".into(), "dev-libs/*::overlay".into()],
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (f, _) = ResolveFilters::from_request(&req).unwrap();

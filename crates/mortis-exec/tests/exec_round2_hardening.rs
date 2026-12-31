@@ -82,7 +82,6 @@ fn build_caps(
 
 #[test]
 fn e01_merge_helper_redirects_stdin_to_devnull_and_isolates_rpc_pipe() {
-    let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/merge_helper.py");
     let py = r#"
 import json, os, subprocess, sys
 ns = {}
@@ -98,32 +97,37 @@ ns["_emit"](out_stream, {
     "rpc_line": rpc_line,
 })
 "#;
-    let mut child = clean_python_cmd()
-        .args(["-I", "-X", "utf8", "-c", py])
-        .arg(&helper_path)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    {
-        use std::io::Write;
-        let stdin = child.stdin.as_mut().unwrap();
-        stdin.write_all(b"{\"cmd\":\"ping\"}\n").unwrap();
-        stdin.flush().unwrap();
-        // Keep stdin open briefly by NOT closing before waiting? Wait: `wait_with_output`
-        // closes stdin after dropping `stdin`, so `child` reads `rpc_line` immediately!
+    for rel in ["src/merge_helper.py", "src/portage_merge_fallback.py"] {
+        let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let mut child = clean_python_cmd()
+            .args(["-I", "-X", "utf8", "-c", py])
+            .arg(&helper_path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            let stdin = child.stdin.as_mut().unwrap();
+            stdin.write_all(b"{\"cmd\":\"ping\"}\n").unwrap();
+            stdin.flush().unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "E-01 python check failed for {rel}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["fd0_is_devnull"], serde_json::json!(true), "{rel}");
+        assert_eq!(parsed["child_in"], serde_json::json!(""), "{rel}");
+        assert_eq!(
+            parsed["rpc_line"],
+            serde_json::json!("{\"cmd\":\"ping\"}"),
+            "{rel}"
+        );
     }
-    let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "E-01 python check failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(parsed["fd0_is_devnull"], serde_json::json!(true));
-    assert_eq!(parsed["child_in"], serde_json::json!(""));
-    assert_eq!(parsed["rpc_line"], serde_json::json!("{\"cmd\":\"ping\"}"));
 }
 
 #[test]
@@ -543,9 +547,8 @@ fn e06_keep_going_backward_cycle_edge_and_merged_node_do_not_skip_healthy_siblin
 
 #[test]
 fn e08_bounded_framing_and_python_surrogate_sanitization() {
-    // Part A: Python `_emit` sanitizes lone surrogates in dict keys, values, and nested lists,
-    // and `_run_daemon` exits cleanly on BrokenPipeError without cascading.
-    let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/merge_helper.py");
+    // Part A: Python `_emit` sanitizes lone surrogates in dict keys, values, and nested lists
+    // in BOTH `merge_helper.py` and `portage_merge_fallback.py`.
     let py = r#"
 import io, sys
 ns = {}
@@ -558,21 +561,28 @@ ns["_emit"](buf, {
 })
 sys.stdout.write(buf.getvalue())
 "#;
-    let out = clean_python_cmd()
-        .args(["-I", "-X", "utf8", "-c", py])
-        .arg(&helper_path)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "surrogate test failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)
-        .expect("sanitized Python JSON must parse cleanly in serde_json");
-    assert_eq!(parsed["ok"], serde_json::json!(true));
-    assert_eq!(parsed["bad?key"][0], serde_json::json!("val?end"));
-    assert_eq!(parsed["bad?key"][1]["nested"], serde_json::json!("?"));
+    for rel in ["src/merge_helper.py", "src/portage_merge_fallback.py"] {
+        let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let out = clean_python_cmd()
+            .args(["-I", "-X", "utf8", "-c", py])
+            .arg(&helper_path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "surrogate test failed for {rel}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .expect("sanitized Python JSON must parse cleanly in serde_json");
+        assert_eq!(parsed["ok"], serde_json::json!(true), "{rel}");
+        assert_eq!(parsed["bad?key"][0], serde_json::json!("val?end"), "{rel}");
+        assert_eq!(
+            parsed["bad?key"][1]["nested"],
+            serde_json::json!("?"),
+            "{rel}"
+        );
+    }
 
     // Part B: huge single stderr line (>32 KiB without `\n`) is bounded & truncated without OOM.
     let dir_err = temp_dir("e08-stderr-cap");
@@ -878,7 +888,7 @@ fn e12_rmtree_force_cleans_readonly_tree_and_portage_finalize_uses_rust_primitiv
     fs::set_permissions(&ro_file, Permissions::from_mode(0o444)).unwrap();
     fs::set_permissions(&ro_sub, Permissions::from_mode(0o555)).unwrap();
 
-    let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/merge_helper.py");
+    let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/portage_merge_fallback.py");
     let out = clean_python_cmd()
         .args([
             "-I",

@@ -1230,6 +1230,7 @@ dependencies = [
 name = "mortis-exec"
 version = "0.4.5"
 dependencies = [
+ "bzip2",
  "libc",
  "md-5",
  "mortis-fetch",

@@ -85,7 +85,7 @@ fn depclean_tier2_no_masks_and_repo_visible_only_align_with_sat() {
     // Pure Phase-1 SAT agrees: `=dev-libs/syntax-2.0` is excluded by VIS-07
     // (cannot be built from malformed repo ebuild under `--emptytree`).
     let mut sat_req = req(&["=dev-libs/syntax-2.0"]);
-    sat_req.empty_tree = true;
+    sat_req.upgrade.empty_tree = true;
     match resolve(&snap, &sat_req) {
         ResolveOutcome::Conflict(_) => {}
         other => panic!("SAT must reject malformed repo ebuild syntax-2.0, got {other:?}"),
@@ -362,8 +362,8 @@ fn pure_phase1_zero_disk_io_resolve_depclean_and_solve_intent_roundtrip() {
     // A. Pure `resolve(&snap, ...)` with plugin set, cross-root BROOT, binpkg
     //    USER_PATCHES match, and `@preserved-rebuild` — zero disk I/O!
     let mut r = req(&["@myplugin", "app-misc/binapp", "@preserved-rebuild"]);
-    r.getbinpkg = true;
-    r.binpkg_respect_user_patches = Some(true);
+    r.binpkg.getbinpkg = true;
+    r.binpkg.binpkg_respect_user_patches = Some(true);
     let plan = match resolve(&snap, &r) {
         ResolveOutcome::Ready(p) => p,
         other => panic!("expected pure Phase-1 Ready, got {other:?}"),
@@ -502,7 +502,7 @@ fn enrich_plan_download_sizes_reads_selected_manifests_and_skips_cached_distfile
 
     let snap = snapshot_from_eco(eco);
     let mut r = req(&["app-misc/selected", "app-misc/binpkg"]);
-    r.getbinpkg = true;
+    r.binpkg.getbinpkg = true;
 
     // Phase-1 `resolve` MUST leave ebuild download_size == 0 while populating remote binpkg size.
     let mut plan = match resolve(&snap, &r) {
@@ -959,7 +959,7 @@ fn blocker3_set_errors_static_file_categories_and_preserved_rebuild_slice() {
         vec!["app-misc/consumer:0".into()],
     );
     let mut r_pr = req(&["@combo"]);
-    r_pr.update = true; // selective: unrelated must stay kept, consumer force-rebuilt!
+    r_pr.upgrade.update = true; // selective: unrelated must stay kept, consumer force-rebuilt!
     match resolve(&snap_pr, &r_pr) {
         ResolveOutcome::Ready(plan) => {
             let cpvs: Vec<&str> = plan.actions.iter().map(|a| a.cpv.as_str()).collect();
@@ -1087,8 +1087,8 @@ fn blocker4_usepkgonly_retains_propagated_header_for_eapi4_built_use_sets() {
         .insert("USE_EXPAND_VALUES_EXTRA_BIN".into(), "val".into());
 
     let mut r = req(&["app-misc/app"]);
-    r.usepkg = true;
-    r.usepkgonly = true;
+    r.binpkg.usepkg = true;
+    r.binpkg.usepkgonly = true;
     match resolve(&snap, &r) {
         ResolveOutcome::Ready(plan) => {
             let cpvs: Vec<&str> = plan.actions.iter().map(|a| a.cpv.as_str()).collect();
@@ -1143,8 +1143,8 @@ fn sf4_cross_root_without_broot_vdb_fails_closed_with_broot_unsatisfied() {
 
     for target in ["app-misc/bp", "app-misc/bp-blk"] {
         let mut r_bp = req(&[target]);
-        r_bp.usepkg = true;
-        r_bp.usepkgonly = true;
+        r_bp.binpkg.usepkg = true;
+        r_bp.binpkg.usepkgonly = true;
         match resolve(&snap, &r_bp) {
             ResolveOutcome::Conflict(plan) => {
                 let c = plan.conflict.as_ref().unwrap();
@@ -1223,9 +1223,9 @@ fn sf6_dynamic_deps_empty_vdb_repo_never_overlays_and_live_move_merges_slot_op()
     eco_empty.world(&["app-misc/app"]);
     let data_empty = eco_empty.build();
     let mut r_e = req(&["@world"]);
-    r_e.update = true;
-    r_e.deep = true;
-    r_e.dynamic_deps = true;
+    r_e.upgrade.update = true;
+    r_e.upgrade.deep = true;
+    r_e.graph.dynamic_deps = true;
     let plan_e = Engine::resolve_loaded(&data_empty, &r_e);
     assert!(plan_e.is_resolved(), "{:?}", plan_e.conflict);
     assert!(
@@ -1234,7 +1234,7 @@ fn sf6_dynamic_deps_empty_vdb_repo_never_overlays_and_live_move_merges_slot_op()
         plan_e.actions
     );
     let mut r_blk = req(&["app-misc/victim"]);
-    r_blk.dynamic_deps = true;
+    r_blk.graph.dynamic_deps = true;
     let plan_blk = Engine::resolve_loaded(&data_empty, &r_blk);
     assert!(
         plan_blk.is_resolved(),
@@ -1270,8 +1270,8 @@ fn sf6_dynamic_deps_empty_vdb_repo_never_overlays_and_live_move_merges_slot_op()
     eco_mv.world(&["app-misc/consumer"]);
     let data_mv = eco_mv.build();
     let mut r_mv = req(&["dev-libs/newlib"]);
-    r_mv.update = true;
-    r_mv.dynamic_deps = true;
+    r_mv.upgrade.update = true;
+    r_mv.graph.dynamic_deps = true;
     let plan_mv = Engine::resolve_loaded(&data_mv, &r_mv);
     assert!(plan_mv.is_resolved(), "{:?}", plan_mv.conflict);
     let cpvs: Vec<&str> = plan_mv.actions.iter().map(|a| a.cpv.as_str()).collect();
@@ -1383,8 +1383,8 @@ fn blocker7_and_sf9_sf10_hydration_fallback_why_fast_fail_elf_gate_and_conflict_
     eco_c.config.warnings.push("cfg-warn-preserved".into());
     let snap_c = snapshot_from_eco(eco_c);
     let mut r_c = req(&["app-misc/missing-target"]);
-    r_c.usepkg_exclude = vec!["app-misc/foo".into()];
-    r_c.usepkg_include = vec!["app-misc/foo".into()];
+    r_c.selection.usepkg_exclude = vec!["app-misc/foo".into()];
+    r_c.selection.usepkg_include = vec!["app-misc/foo".into()];
     match resolve(&snap_c, &r_c) {
         ResolveOutcome::Conflict(unsat_plan) => {
             assert!(

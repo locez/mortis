@@ -38,24 +38,26 @@ impl PortageProvider<'_> {
     /// Whether unslotted/`*` slot ranking prefers already-installed slots over
     /// uninstalled higher-version slots (matching Portage `_want_update_pkg`).
     pub(super) fn prefer_installed_slot(&self, is_root: bool) -> bool {
-        if self.request.empty_tree {
+        if self.request.upgrade.empty_tree {
             return false;
         }
         if is_root {
-            !self.request.update
+            !self.request.upgrade.update
         } else {
-            !(self.request.update && self.request.deep)
+            !(self.request.upgrade.update && self.request.upgrade.deep)
         }
     }
 
     pub(super) fn prefer_installed_slot_for_cpn(&self, is_root: bool, cpn: &Cpn) -> bool {
-        if is_root || self.request.deep_limit.is_none() {
+        if is_root || self.request.upgrade.deep_limit.is_none() {
             return self.prefer_installed_slot(is_root);
         }
-        if self.request.empty_tree {
+        if self.request.upgrade.empty_tree {
             return false;
         }
-        !(self.request.update && self.request.deep && self.cpn_within_deep_limit(cpn))
+        !(self.request.upgrade.update
+            && self.request.upgrade.deep
+            && self.cpn_within_deep_limit(cpn))
     }
 
     pub(super) fn matching_slots_for_cpn(
@@ -78,7 +80,7 @@ impl PortageProvider<'_> {
         }
         let mut superseded_slots: HashSet<String> = HashSet::new();
         let mut changed_slot_targets: HashSet<String> = HashSet::new();
-        if self.request.changed_slot {
+        if self.request.upgrade.changed_slot {
             for s in &slots {
                 if let Some(vi) = self.canonical_vdb_idx_for_slot(cpn, s)
                     && let Some(new_slot) = self.changed_main_slot_for_vdb(vi)
@@ -97,7 +99,7 @@ impl PortageProvider<'_> {
                     .map(|vi| (vi, self.cached_vdb_meta(vi)));
                 let vdb_ver = vdb_info.as_ref().map(|(_, m)| m.cpv.version.clone());
                 let vdb_viable = vdb_info.as_ref().is_some_and(|(vi, m)| {
-                    !self.request.empty_tree
+                    !self.request.upgrade.empty_tree
                         && (self.is_vdb_cli_excluded(*vi)
                             || !self.vdb_needs_visible_replacement(*vi, m, !prefer_installed_slot))
                 });
@@ -176,12 +178,12 @@ impl PortageProvider<'_> {
         reqs: &mut Vec<ConditionalRequirement>,
         soft_reqs: &mut Vec<SolvableId>,
     ) {
-        let multi_slot_mode = self.request.update
-            || self.request.empty_tree
-            || self.request.newuse
-            || self.request.changed_use
-            || self.request.changed_slot
-            || self.request.changed_deps;
+        let multi_slot_mode = self.request.upgrade.update
+            || self.request.upgrade.empty_tree
+            || self.request.upgrade.newuse
+            || self.request.upgrade.changed_use
+            || self.request.upgrade.changed_slot
+            || self.request.upgrade.changed_deps;
         if multi_slot_mode && atom.slot.as_ref().and_then(SlotDep::slot).is_none() {
             let ranked = self.matching_slots_for_cpn(
                 &atom.cpn,
@@ -201,7 +203,7 @@ impl PortageProvider<'_> {
                     continue;
                 }
                 installed_match_count += 1;
-                if self.request.changed_slot
+                if self.request.upgrade.changed_slot
                     && let Some(new_slot) = self.changed_main_slot_for_vdb(vi)
                     && self.slot_has_visible_match(&atom.cpn, &new_slot, atom)
                 {
@@ -295,10 +297,10 @@ impl PortageProvider<'_> {
         );
         // In selective mode the highest visible ebuild can pull in a new
         // slot only when it changes the installed package's origin.
-        if self.request.newrepo
-            && !self.request.update
-            && !self.request.usepkgonly
-            && (is_root || (self.request.deep && self.cpn_within_deep_limit(&atom.cpn)))
+        if self.request.upgrade.newrepo
+            && !self.request.upgrade.update
+            && !self.request.binpkg.usepkgonly
+            && (is_root || (self.request.upgrade.deep && self.cpn_within_deep_limit(&atom.cpn)))
             && slots.len() > 1
             && let Some(best) = self.best_newrepo_ebuild(atom)
             && let Some((vi, installed)) = self
@@ -314,10 +316,12 @@ impl PortageProvider<'_> {
         {
             slots[..=pos].rotate_right(1);
         }
-        if self.request.changed_slot && atom.slot.as_ref().and_then(SlotDep::slot).is_none() {
+        if self.request.upgrade.changed_slot && atom.slot.as_ref().and_then(SlotDep::slot).is_none()
+        {
             let mut drop_slots: HashSet<String> = HashSet::new();
             for s in &slots {
-                let in_scope = (self.request.deep && self.slot_within_deep_limit(&atom.cpn, s))
+                let in_scope = (self.request.upgrade.deep
+                    && self.slot_within_deep_limit(&atom.cpn, s))
                     || self
                         .root_target_slots
                         .contains(&(atom.cpn.clone(), s.clone()));
@@ -417,13 +421,14 @@ impl PortageProvider<'_> {
         let is_root = owner_sid.is_none();
         let slots = self.effective_slots_for_atom(atom, is_root);
         let update_scoped = if is_root {
-            self.request.update || self.request.empty_tree
+            self.request.upgrade.update || self.request.upgrade.empty_tree
         } else {
-            self.request.empty_tree || (self.request.update && self.request.deep)
+            self.request.upgrade.empty_tree
+                || (self.request.upgrade.update && self.request.upgrade.deep)
         };
-        let within_deep_limit = if is_root || self.request.empty_tree {
+        let within_deep_limit = if is_root || self.request.upgrade.empty_tree {
             true
-        } else if let Some(limit) = self.request.deep_limit {
+        } else if let Some(limit) = self.request.upgrade.deep_limit {
             owner_meta.is_some_and(|m| {
                 self.deep_limit_slot_depth(&m.cpv.cpn(), &m.slot.slot)
                     .is_some_and(|d| d < limit)
@@ -809,7 +814,7 @@ impl PortageProvider<'_> {
             return true;
         }
         self.record_missed_uncached(&atom.cpn);
-        self.has_matching_vdb(atom, self.request.empty_tree)
+        self.has_matching_vdb(atom, self.request.upgrade.empty_tree)
             || self
                 .visible_repo_candidates(&atom.cpn, None)
                 .any(|(_, m)| m.matches_atom(atom))

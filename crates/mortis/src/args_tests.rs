@@ -117,7 +117,7 @@ fn fetch_solver_backend_and_native_bridge() {
         paths.repo_overrides,
         [("gentoo".to_owned(), PathBuf::from("/r"))]
     );
-    assert!(request.update && request.deep && request.newuse);
+    assert!(request.upgrade.update && request.upgrade.deep && request.upgrade.newuse);
     assert!(explicit.update && explicit.deep && explicit.newuse);
     assert_eq!(request.targets, ["@world"]);
 
@@ -131,7 +131,7 @@ fn fetch_solver_backend_and_native_bridge() {
     else {
         panic!("expected native plan input");
     };
-    assert!(creq.oneshot && cexp.ignore_default_opts);
+    assert!(creq.selection.oneshot && cexp.ignore_default_opts);
     assert_eq!(creq.targets, ["@system"]);
 
     let b = fetch("fetch --solver=portage --ignore-default-opts @system").unwrap();
@@ -175,7 +175,7 @@ fn changed_slot_accepts_optional_yes_no() {
         ("--changed-slot n", false),
     ] {
         let args = resolve(&format!("resolve {flag} @world")).unwrap();
-        assert_eq!(args.request.changed_slot, expected);
+        assert_eq!(args.request.upgrade.changed_slot, expected);
         assert!(args.explicit.changed_slot);
         assert_eq!(args.request.targets, ["@world"]);
     }
@@ -202,45 +202,45 @@ fn resolve_parses_all_emerge_solver_flags() {
     );
     let q = &r.request;
     assert!(
-        q.update
-            && q.deep
-            && q.newuse
-            && q.changed_use
-            && q.usepkg
-            && q.oneshot
-            && q.empty_tree
-            && q.noreplace
-            && q.changed_slot
+        q.upgrade.update
+            && q.upgrade.deep
+            && q.upgrade.newuse
+            && q.upgrade.changed_use
+            && q.binpkg.usepkg
+            && q.selection.oneshot
+            && q.upgrade.empty_tree
+            && q.selection.noreplace
+            && q.upgrade.changed_slot
     );
-    assert_eq!(q.with_bdeps, Some(true));
-    assert_eq!(q.binpkg_respect_use, Some(false));
+    assert_eq!(q.graph.with_bdeps, Some(true));
+    assert_eq!(q.binpkg.binpkg_respect_use, Some(false));
     assert_eq!(q.targets, ["@world", "dev-libs/foo"]);
 
     let g = resolve("resolve -G @profile").unwrap();
-    assert!(g.request.usepkgonly && g.request.getbinpkg && g.request.usepkg);
+    assert!(g.request.binpkg.usepkgonly && g.request.binpkg.getbinpkg && g.request.binpkg.usepkg);
 
     let k = resolve("resolve --usepkgonly --getbinpkg=n @system").unwrap();
-    assert!(k.request.usepkgonly && k.request.usepkg && !k.request.getbinpkg);
+    assert!(k.request.binpkg.usepkgonly && k.request.binpkg.usepkg && !k.request.binpkg.getbinpkg);
 
     let d = resolve("resolve @system").unwrap();
     assert!(
         d.paths.config_root.is_none()
             && d.paths.root.is_none()
-            && d.request.dynamic_deps
+            && d.request.graph.dynamic_deps
             && !d.explicit.dynamic_deps
     );
     let dd_y = resolve("resolve --dynamic-deps=y @system").unwrap();
-    assert!(dd_y.request.dynamic_deps && dd_y.explicit.dynamic_deps);
+    assert!(dd_y.request.graph.dynamic_deps && dd_y.explicit.dynamic_deps);
     let dd_n = resolve("resolve --dynamic-deps n @system").unwrap();
-    assert!(!dd_n.request.dynamic_deps && dd_n.explicit.dynamic_deps);
+    assert!(!dd_n.request.graph.dynamic_deps && dd_n.explicit.dynamic_deps);
 
     let rb_bare = resolve("resolve --rebuilt-binaries --binpkg-changed-deps @system").unwrap();
-    assert_eq!(rb_bare.request.rebuilt_binaries, Some(true));
-    assert_eq!(rb_bare.request.binpkg_changed_deps, Some(true));
+    assert_eq!(rb_bare.request.binpkg.rebuilt_binaries, Some(true));
+    assert_eq!(rb_bare.request.binpkg.binpkg_changed_deps, Some(true));
     assert!(rb_bare.explicit.rebuilt_binaries && rb_bare.explicit.binpkg_changed_deps);
     let rb_n = resolve("resolve --rebuilt-binaries=n --binpkg-changed-deps=n @system").unwrap();
-    assert_eq!(rb_n.request.rebuilt_binaries, Some(false));
-    assert_eq!(rb_n.request.binpkg_changed_deps, Some(false));
+    assert_eq!(rb_n.request.binpkg.rebuilt_binaries, Some(false));
+    assert_eq!(rb_n.request.binpkg.binpkg_changed_deps, Some(false));
 }
 
 #[test]
@@ -315,14 +315,14 @@ fn weave_parses_solver_and_execution_flags() {
     );
     assert_eq!(w.exec.load_average, Some(6.5));
     assert_eq!(w.paths.config_root.as_deref(), Some("/cr".as_ref()));
-    assert!(w.request.update && w.request.deep && w.request.newuse);
+    assert!(w.request.upgrade.update && w.request.upgrade.deep && w.request.upgrade.newuse);
     assert_eq!(w.request.targets, ["@world"]);
 
     // `-p` / `--pretend` sets `pretend` (clean preview) without `exec.dry_run`,
     // while `--dry-run` sets `exec.dry_run` (full execution schedule). Both disable `--ask`.
     let dry = weave("weave -ap --ndjson -uDN -- @system").unwrap();
     assert!(dry.pretend && !dry.exec.dry_run && !dry.ask && dry.output == Output::Ndjson);
-    assert!(dry.request.update && dry.request.deep && dry.request.newuse);
+    assert!(dry.request.upgrade.update && dry.request.upgrade.deep && dry.request.upgrade.newuse);
     assert_eq!(dry.request.targets, ["@system"]);
 
     let expl_dry = weave("weave -a --dry-run @world").unwrap();
@@ -337,7 +337,7 @@ fn weave_parses_solver_and_execution_flags() {
     // Space-separated `y`/`n` works on `--long` optional bool flags without
     // swallowing real package targets (`@world`, `net-misc/curl`, `nano`).
     let sp = weave("weave --ask n --keep-going n --autounmask-write n --usepkg n @world").unwrap();
-    assert!(!sp.ask && !sp.exec.keep_going && !sp.autounmask.write && !sp.request.usepkg);
+    assert!(!sp.ask && !sp.exec.keep_going && !sp.autounmask.write && !sp.request.binpkg.usepkg);
     assert!(
         sp.explicit.ask
             && sp.explicit.keep_going
@@ -360,10 +360,10 @@ fn weave_parses_solver_and_execution_flags() {
     let upg = weave("upgrade").unwrap();
     assert_eq!(upg.invoked_as, CommandKind::Upgrade);
     assert!(
-        upg.request.update
-            && upg.request.deep
-            && upg.request.newuse
-            && upg.request.dynamic_deps
+        upg.request.upgrade.update
+            && upg.request.upgrade.deep
+            && upg.request.upgrade.newuse
+            && upg.request.graph.dynamic_deps
             && !upg.explicit.dynamic_deps
     );
     assert_eq!(upg.merge_backend, MergeBackend::Native);
@@ -371,13 +371,13 @@ fn weave_parses_solver_and_execution_flags() {
     assert!(!upg.pretend && !upg.exec.dry_run && !upg.ask);
 
     let upg_dd_n = weave("upgrade --dynamic-deps=n").unwrap();
-    assert!(!upg_dd_n.request.dynamic_deps && upg_dd_n.explicit.dynamic_deps);
+    assert!(!upg_dd_n.request.graph.dynamic_deps && upg_dd_n.explicit.dynamic_deps);
     let upg_dd_y = weave("upgrade --dynamic-deps=y").unwrap();
-    assert!(upg_dd_y.request.dynamic_deps && upg_dd_y.explicit.dynamic_deps);
+    assert!(upg_dd_y.request.graph.dynamic_deps && upg_dd_y.explicit.dynamic_deps);
     let weave_dd = weave("weave --dynamic-deps n @world").unwrap();
-    assert!(!weave_dd.request.dynamic_deps && weave_dd.explicit.dynamic_deps);
+    assert!(!weave_dd.request.graph.dynamic_deps && weave_dd.explicit.dynamic_deps);
     let weave_def = weave("weave @world").unwrap();
-    assert!(weave_def.request.dynamic_deps && !weave_def.explicit.dynamic_deps);
+    assert!(weave_def.request.graph.dynamic_deps && !weave_def.explicit.dynamic_deps);
     let fetch_def = fetch("fetch @world").unwrap();
     let PlanInput::Native {
         request: fdef_req,
@@ -387,7 +387,7 @@ fn weave_parses_solver_and_execution_flags() {
     else {
         panic!("expected native plan");
     };
-    assert!(fdef_req.dynamic_deps && !fdef_exp.dynamic_deps);
+    assert!(fdef_req.graph.dynamic_deps && !fdef_exp.dynamic_deps);
     let fetch_dd = fetch("fetch --dynamic-deps=n @world").unwrap();
     let PlanInput::Native {
         request: fdd_req,
@@ -397,7 +397,7 @@ fn weave_parses_solver_and_execution_flags() {
     else {
         panic!("expected native plan");
     };
-    assert!(!fdd_req.dynamic_deps && fdd_exp.dynamic_deps);
+    assert!(!fdd_req.graph.dynamic_deps && fdd_exp.dynamic_deps);
 
     // Bare `-j` / `--jobs` without numeric value defaults to CPU count, matching `emerge -j`.
     let cpus = std::thread::available_parallelism().map_or(1, usize::from);
@@ -432,8 +432,8 @@ fn weave_parses_solver_and_execution_flags() {
         upg_g.pretend
             && !upg_g.exec.dry_run
             && !upg_g.ask
-            && upg_g.request.usepkgonly
-            && upg_g.request.getbinpkg
+            && upg_g.request.binpkg.usepkgonly
+            && upg_g.request.binpkg.getbinpkg
     );
     assert_eq!(upg_g.exec.jobs, 8);
     assert_eq!(upg_g.request.targets, ["@profile"]);
@@ -444,15 +444,18 @@ fn weave_parses_solver_and_execution_flags() {
         mm_pv.pretend
             && !mm_pv.exec.dry_run
             && !mm_pv.ask
-            && mm_pv.request.update
-            && mm_pv.request.deep
-            && mm_pv.request.newuse
+            && mm_pv.request.upgrade.update
+            && mm_pv.request.upgrade.deep
+            && mm_pv.request.upgrade.newuse
     );
     assert_eq!(mm_pv.request.targets, ["@world"]);
 
     let mm_au = weave("-auDNG @world").unwrap();
     assert!(
-        mm_au.ask && !mm_au.exec.dry_run && mm_au.request.usepkgonly && mm_au.request.getbinpkg
+        mm_au.ask
+            && !mm_au.exec.dry_run
+            && mm_au.request.binpkg.usepkgonly
+            && mm_au.request.binpkg.getbinpkg
     );
     assert_eq!(mm_au.request.targets, ["@world"]);
 
@@ -1036,23 +1039,23 @@ fn verbose_conflicts_and_backtrack_flags_parse_validate_and_scope_strictly() {
 
     // Accepted across resolve, weave, upgrade, fetch, and top-level shorthands.
     let r = resolve("resolve --verbose-conflicts --backtrack=30 @world").unwrap();
-    assert!(r.request.verbose_conflicts && r.explicit.verbose_conflicts);
+    assert!(r.request.graph.verbose_conflicts && r.explicit.verbose_conflicts);
     assert_eq!(r.backtrack, Some(30));
 
     let r_sep = resolve("resolve --backtrack 0 @world").unwrap();
-    assert!(!r_sep.request.verbose_conflicts && !r_sep.explicit.verbose_conflicts);
+    assert!(!r_sep.request.graph.verbose_conflicts && !r_sep.explicit.verbose_conflicts);
     assert_eq!(r_sep.backtrack, Some(0));
 
     let w = weave("weave --verbose-conflicts --backtrack 30 @world").unwrap();
-    assert!(w.request.verbose_conflicts && w.explicit.verbose_conflicts);
+    assert!(w.request.graph.verbose_conflicts && w.explicit.verbose_conflicts);
     assert_eq!(w.backtrack, Some(30));
 
     let u = weave("upgrade --verbose-conflicts --backtrack=0").unwrap();
-    assert!(u.request.verbose_conflicts && u.explicit.verbose_conflicts);
+    assert!(u.request.graph.verbose_conflicts && u.explicit.verbose_conflicts);
     assert_eq!(u.backtrack, Some(0));
 
     let top = weave("-pvuDN --verbose-conflicts --backtrack 10 --backtrack=45 @world").unwrap();
-    assert!(top.request.verbose_conflicts && top.backtrack == Some(45));
+    assert!(top.request.graph.verbose_conflicts && top.backtrack == Some(45));
 
     let f = fetch("fetch --verbose-conflicts --backtrack=30 @world").unwrap();
     let PlanInput::Native {
@@ -1064,7 +1067,7 @@ fn verbose_conflicts_and_backtrack_flags_parse_validate_and_scope_strictly() {
     else {
         panic!("expected native fetch plan");
     };
-    assert!(fq.verbose_conflicts && fe.verbose_conflicts && fb == Some(30));
+    assert!(fq.graph.verbose_conflicts && fe.verbose_conflicts && fb == Some(30));
 
     let f_short = fetch("-f --backtrack 12 --verbose-conflicts @world").unwrap();
     let PlanInput::Native {
@@ -1075,7 +1078,7 @@ fn verbose_conflicts_and_backtrack_flags_parse_validate_and_scope_strictly() {
     else {
         panic!("expected native fetch plan");
     };
-    assert!(fsq.verbose_conflicts && fsb == Some(12));
+    assert!(fsq.graph.verbose_conflicts && fsb == Some(12));
 
     // `--solver=portage` forwards both flags verbatim to probe.py.
     let f_probe =

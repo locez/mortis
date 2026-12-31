@@ -83,11 +83,11 @@ fn udn_world_skips_excluded_installed_while_upgrading_others() {
     let data = eco.build();
 
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
-    r.newuse = true;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
+    r.upgrade.newuse = true;
     // Space-separated list mirrors Portage `--exclude "app-misc/foo app-misc/baz"`.
-    r.exclude = vec!["app-misc/foo app-misc/baz".into()];
+    r.selection.exclude = vec!["app-misc/foo app-misc/baz".into()];
 
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
@@ -115,33 +115,33 @@ fn emptytree_newuse_changed_use_rebuilt_binpkg_and_explicit_target_keep_excluded
 
     // 1. --emptytree: keeps excluded installed foo untouched, rebuilds bar.
     let mut r_e = req(&["@world"]);
-    r_e.empty_tree = true;
-    r_e.exclude = vec!["app-misc/foo".into()];
+    r_e.upgrade.empty_tree = true;
+    r_e.selection.exclude = vec!["app-misc/foo".into()];
     let p_e = Engine::resolve_loaded(&data, &r_e);
     assert!(p_e.is_resolved(), "{:?}", p_e.conflict);
     assert_eq!(cpvs(&p_e), ["app-misc/bar-1.0"]);
 
     // 2. -N (--newuse): keeps excluded installed foo untouched, rebuilds bar.
     let mut r_n = req(&["@world"]);
-    r_n.newuse = true;
-    r_n.exclude = vec!["foo".into()];
+    r_n.upgrade.newuse = true;
+    r_n.selection.exclude = vec!["foo".into()];
     let p_n = Engine::resolve_loaded(&data, &r_n);
     assert!(p_n.is_resolved(), "{:?}", p_n.conflict);
     assert_eq!(cpvs(&p_n), ["app-misc/bar-1.0"]);
 
     // 3. -U (--changed-use): keeps excluded installed foo untouched, rebuilds bar.
     let mut r_u = req(&["@world"]);
-    r_u.changed_use = true;
-    r_u.exclude = vec!["app-misc/foo".into()];
+    r_u.upgrade.changed_use = true;
+    r_u.selection.exclude = vec!["app-misc/foo".into()];
     let p_u = Engine::resolve_loaded(&data, &r_u);
     assert!(p_u.is_resolved(), "{:?}", p_u.conflict);
     assert_eq!(cpvs(&p_u), ["app-misc/bar-1.0"]);
 
     // 4. --rebuilt-binaries=y -k: skips rebuilt binpkg for excluded foo, replaces bar.
     let mut r_rb = req(&["@world"]);
-    r_rb.usepkg = true;
-    r_rb.rebuilt_binaries = Some(true);
-    r_rb.exclude = vec!["app-misc/foo".into()];
+    r_rb.binpkg.usepkg = true;
+    r_rb.binpkg.rebuilt_binaries = Some(true);
+    r_rb.selection.exclude = vec!["app-misc/foo".into()];
     let p_rb = Engine::resolve_loaded(&data, &r_rb);
     assert!(p_rb.is_resolved(), "{:?}", p_rb.conflict);
     assert_eq!(cpvs(&p_rb), ["app-misc/bar-1.0"]);
@@ -149,7 +149,7 @@ fn emptytree_newuse_changed_use_rebuilt_binpkg_and_explicit_target_keep_excluded
 
     // 5. Explicit non-set CLI target matching --exclude when installed -> no-op merge.
     let mut r_exp = req(&["app-misc/foo"]);
-    r_exp.exclude = vec!["app-misc/foo".into()];
+    r_exp.selection.exclude = vec!["app-misc/foo".into()];
     let p_exp = Engine::resolve_loaded(&data, &r_exp);
     assert!(p_exp.is_resolved(), "{:?}", p_exp.conflict);
     assert!(p_exp.actions.is_empty());
@@ -180,8 +180,8 @@ fn portage_emptytree_reinstall_unsatisfiability_parity() {
     let data = eco.build();
 
     let mut r = req(&["dev-libs/A"]);
-    r.empty_tree = true;
-    r.exclude = vec!["dev-libs/C".into()];
+    r.upgrade.empty_tree = true;
+    r.selection.exclude = vec!["dev-libs/C".into()];
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     assert_eq!(cpvs(&plan), ["dev-libs/B-1", "dev-libs/A-1"]);
@@ -199,16 +199,16 @@ fn versioned_exclude_selects_non_excluded_satisfying_version() {
 
     // Bare versioned exclude `--exclude '>=foo-2.0'` lets `-u` pick foo-1.5.
     let mut r_bare = req(&["@world"]);
-    r_bare.update = true;
-    r_bare.exclude = vec![">=foo-2.0".into()];
+    r_bare.upgrade.update = true;
+    r_bare.selection.exclude = vec![">=foo-2.0".into()];
     let p_bare = Engine::resolve_loaded(&data, &r_bare);
     assert!(p_bare.is_resolved(), "{:?}", p_bare.conflict);
     assert_eq!(cpvs(&p_bare), ["app-misc/foo-1.5"]);
 
     // Full versioned exclude `--exclude '>=app-misc/foo-2.0'` lets `-u` pick foo-1.5.
     let mut r_full = req(&["@world"]);
-    r_full.update = true;
-    r_full.exclude = vec![">=app-misc/foo-2.0".into()];
+    r_full.upgrade.update = true;
+    r_full.selection.exclude = vec![">=app-misc/foo-2.0".into()];
     let p_full = Engine::resolve_loaded(&data, &r_full);
     assert!(p_full.is_resolved(), "{:?}", p_full.conflict);
     assert_eq!(cpvs(&p_full), ["app-misc/foo-1.5"]);
@@ -220,14 +220,14 @@ fn versioned_exclude_selects_non_excluded_satisfying_version() {
     let data_fresh = eco_fresh.build();
 
     let mut r_old = req(&["app-misc/foo"]);
-    r_old.exclude = vec!["<app-misc/foo-2.0".into()];
+    r_old.selection.exclude = vec!["<app-misc/foo-2.0".into()];
     let p_old = Engine::resolve_loaded(&data_fresh, &r_old);
     assert!(p_old.is_resolved(), "{:?}", p_old.conflict);
     assert_eq!(cpvs(&p_old), ["app-misc/foo-2.0"]);
 
     // Fresh install excluding newer version (`>=app-misc/foo-2.0`) selects 1.5.
     let mut r_new = req(&["app-misc/foo"]);
-    r_new.exclude = vec![">=app-misc/foo-2.0".into()];
+    r_new.selection.exclude = vec![">=app-misc/foo-2.0".into()];
     let p_new = Engine::resolve_loaded(&data_fresh, &r_new);
     assert!(p_new.is_resolved(), "{:?}", p_new.conflict);
     assert_eq!(cpvs(&p_new), ["app-misc/foo-1.5"]);
@@ -270,9 +270,9 @@ fn slotted_repo_bare_and_wildcard_exclude_atoms() {
     let data = eco.build();
 
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
-    r.exclude = vec![
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
+    r.selection.exclude = vec![
         "dev-lang/python:3.12".into(),
         "app-misc/foo::overlay".into(),
         "rust".into(),
@@ -285,8 +285,8 @@ fn slotted_repo_bare_and_wildcard_exclude_atoms() {
     // Verify `*/*::overlay` and bare `foo::overlay` also exclude overlay candidates.
     for pat in ["*/*::overlay", "foo::overlay"] {
         let mut r_repo = req(&["app-misc/foo"]);
-        r_repo.update = true;
-        r_repo.exclude = vec![pat.into()];
+        r_repo.upgrade.update = true;
+        r_repo.selection.exclude = vec![pat.into()];
         let p_repo = Engine::resolve_loaded(&data, &r_repo);
         assert!(p_repo.is_resolved(), "{pat}: {:?}", p_repo.conflict);
         assert_eq!(cpvs(&p_repo), ["app-misc/foo-1.5"]);
@@ -309,19 +309,19 @@ fn uninstalled_target_and_required_dep_fail_cleanly_unfixable() {
 
     // 1. Explicit uninstalled CLI target matching --exclude -> UNSAT + unfixable.
     let mut r_target = req(&["app-misc/foo"]);
-    r_target.exclude = vec!["app-misc/foo".into()];
+    r_target.selection.exclude = vec!["app-misc/foo".into()];
     let p_target = Engine::resolve_loaded(&data, &r_target);
     assert_unfixable_unsat(&p_target, "excluded by --exclude 'app-misc/foo'");
 
     // 2. Required uninstalled version matching --exclude (even with ~amd64) -> UNSAT + unfixable.
     let mut r_dep = req(&["app-misc/app"]);
-    r_dep.exclude = vec!["dev-libs/bar".into()];
+    r_dep.selection.exclude = vec!["dev-libs/bar".into()];
     let p_dep = Engine::resolve_loaded(&data, &r_dep);
     assert_unfixable_unsat(&p_dep, "excluded by --exclude 'dev-libs/bar'");
 
     // 3. Required uninstalled dep with USE-dep mismatch + --exclude -> UNSAT + unfixable.
     let mut r_use = req(&["app-misc/use-app"]);
-    r_use.exclude = vec!["dev-libs/use-dep".into()];
+    r_use.selection.exclude = vec!["dev-libs/use-dep".into()];
     let p_use = Engine::resolve_loaded(&data, &r_use);
     assert_unfixable_unsat(&p_use, "excluded by --exclude 'dev-libs/use-dep'");
 }
@@ -348,7 +348,7 @@ fn invalid_and_unsupported_filter_atoms_rejected_cleanly() {
 
     for bad in bad_atoms {
         let mut r = req(&[]);
-        r.exclude = vec![bad.into()];
+        r.selection.exclude = vec![bad.into()];
 
         // 1. Public validator returns PlanError::Source.
         let err = validate_resolve_filters(&r)
@@ -380,19 +380,31 @@ fn invalid_and_unsupported_filter_atoms_rejected_cleanly() {
     // Invalid atoms in binpkg filter flags are also rejected via PlanError.
     for mut r in [
         ResolveRequest {
-            usepkg_exclude: vec!["@world".into()],
+            selection: mortis_plan::SelectionPolicy {
+                usepkg_exclude: vec!["@world".into()],
+                ..Default::default()
+            },
             ..Default::default()
         },
         ResolveRequest {
-            usepkg_include: vec!["bad//atom".into()],
+            selection: mortis_plan::SelectionPolicy {
+                usepkg_include: vec!["bad//atom".into()],
+                ..Default::default()
+            },
             ..Default::default()
         },
         ResolveRequest {
-            getbinpkg_exclude: vec!["!cat/pkg".into()],
+            selection: mortis_plan::SelectionPolicy {
+                getbinpkg_exclude: vec!["!cat/pkg".into()],
+                ..Default::default()
+            },
             ..Default::default()
         },
         ResolveRequest {
-            getbinpkg_include: vec!["cat/pkg[ssl]".into()],
+            selection: mortis_plan::SelectionPolicy {
+                getbinpkg_include: vec!["cat/pkg[ssl]".into()],
+                ..Default::default()
+            },
             ..Default::default()
         },
     ] {
@@ -408,15 +420,15 @@ fn usepkg_exclude_and_include_precedence_wildcards_and_fallback() {
 
     // 1. Without -k/-g/-G, --usepkg-exclude has no effect (source ebuilds chosen).
     let mut r_no_k = req(&targets);
-    r_no_k.usepkg_exclude = vec!["foo".into()];
+    r_no_k.selection.usepkg_exclude = vec!["foo".into()];
     let p_no_k = Engine::resolve_loaded(&data, &r_no_k);
     assert!(p_no_k.is_resolved());
     assert_eq!(kind_of(&p_no_k, "app-misc/foo-1.0"), ActionKind::Ebuild);
 
     // 2. --usepkg-exclude single bare atom falls back to source ebuild for foo only.
     let mut r_excl = req(&targets);
-    r_excl.usepkg = true;
-    r_excl.usepkg_exclude = vec!["foo".into()];
+    r_excl.binpkg.usepkg = true;
+    r_excl.selection.usepkg_exclude = vec!["foo".into()];
     let p_excl = Engine::resolve_loaded(&data, &r_excl);
     assert!(p_excl.is_resolved());
     assert_eq!(kind_of(&p_excl, "app-misc/foo-1.0"), ActionKind::Ebuild);
@@ -425,8 +437,8 @@ fn usepkg_exclude_and_include_precedence_wildcards_and_fallback() {
 
     // 3. --usepkg-include whitelist uses binpkg ONLY for matching atoms.
     let mut r_incl = req(&targets);
-    r_incl.usepkg = true;
-    r_incl.usepkg_include = vec!["foo".into()];
+    r_incl.binpkg.usepkg = true;
+    r_incl.selection.usepkg_include = vec!["foo".into()];
     let p_incl = Engine::resolve_loaded(&data, &r_incl);
     assert!(p_incl.is_resolved());
     assert_eq!(kind_of(&p_incl, "app-misc/foo-1.0"), ActionKind::Binpkg);
@@ -435,9 +447,9 @@ fn usepkg_exclude_and_include_precedence_wildcards_and_fallback() {
 
     // 4. Category wildcard include + specific exclude.
     let mut r_combo = req(&targets);
-    r_combo.usepkg = true;
-    r_combo.usepkg_include = vec!["app-misc/*".into()];
-    r_combo.usepkg_exclude = vec!["app-misc/bar".into()];
+    r_combo.binpkg.usepkg = true;
+    r_combo.selection.usepkg_include = vec!["app-misc/*".into()];
+    r_combo.selection.usepkg_exclude = vec!["app-misc/bar".into()];
     let p_combo = Engine::resolve_loaded(&data, &r_combo);
     assert!(p_combo.is_resolved());
     assert_eq!(kind_of(&p_combo, "app-misc/foo-1.0"), ActionKind::Binpkg);
@@ -448,9 +460,9 @@ fn usepkg_exclude_and_include_precedence_wildcards_and_fallback() {
     //    `--usepkg-exclude '*/*' --usepkg-include foo` excludes ALL binpkgs because
     //    `*/*` and `*/foo` are distinct atoms (not cancelled out) and `in_exclude` wins.
     let mut r_star = req(&targets);
-    r_star.usepkg = true;
-    r_star.usepkg_exclude = vec!["*/*".into()];
-    r_star.usepkg_include = vec!["foo".into()];
+    r_star.binpkg.usepkg = true;
+    r_star.selection.usepkg_exclude = vec!["*/*".into()];
+    r_star.selection.usepkg_include = vec!["foo".into()];
     let p_star = Engine::resolve_loaded(&data, &r_star);
     assert!(p_star.is_resolved());
     assert_eq!(kind_of(&p_star, "app-misc/foo-1.0"), ActionKind::Ebuild);
@@ -460,9 +472,9 @@ fn usepkg_exclude_and_include_precedence_wildcards_and_fallback() {
     // 6. Portage 3.0.83 exact overlap cancellation (`actions.py:3120-3129`):
     //    identical canonical atoms in both lists cancel out with a warning.
     let mut r_overlap = req(&targets);
-    r_overlap.usepkg = true;
-    r_overlap.usepkg_exclude = vec!["foo".into(), "bar".into()];
-    r_overlap.usepkg_include = vec!["*/foo".into()];
+    r_overlap.binpkg.usepkg = true;
+    r_overlap.selection.usepkg_exclude = vec!["foo".into(), "bar".into()];
+    r_overlap.selection.usepkg_include = vec!["*/foo".into()];
     let p_overlap = Engine::resolve_loaded(&data, &r_overlap);
     assert!(p_overlap.is_resolved());
     assert_eq!(kind_of(&p_overlap, "app-misc/foo-1.0"), ActionKind::Binpkg);
@@ -479,8 +491,8 @@ fn usepkg_exclude_and_include_precedence_wildcards_and_fallback() {
 
     // 7. Under --usepkgonly (-G), excluding a required package's binpkg fails UNSAT.
     let mut r_only = req(&["app-misc/foo"]);
-    r_only.usepkgonly = true;
-    r_only.usepkg_exclude = vec!["app-misc/foo".into()];
+    r_only.binpkg.usepkgonly = true;
+    r_only.selection.usepkg_exclude = vec!["app-misc/foo".into()];
     let p_only = Engine::resolve_loaded(&data, &r_only);
     assert_unfixable_unsat(&p_only, "--usepkg-exclude");
 }
@@ -510,8 +522,8 @@ fn getbinpkg_exclude_and_include_gate_remote_binpkgs_only() {
     // 1. --getbinpkg-exclude foo bar: foo falls back to local binpkg, bar falls back
     //    to source ebuild, baz still uses remote binpkg.
     let mut r_excl = req(&targets);
-    r_excl.getbinpkg = true;
-    r_excl.getbinpkg_exclude = vec!["foo".into(), "bar".into()];
+    r_excl.binpkg.getbinpkg = true;
+    r_excl.selection.getbinpkg_exclude = vec!["foo".into(), "bar".into()];
     let p_excl = Engine::resolve_loaded(&data, &r_excl);
     assert!(p_excl.is_resolved());
     assert_eq!(kind_of(&p_excl, "app-misc/foo-1.0"), ActionKind::Binpkg);
@@ -523,8 +535,8 @@ fn getbinpkg_exclude_and_include_gate_remote_binpkgs_only() {
     // 2. --getbinpkg-include bar: bar uses remote binpkg, foo STILL uses local binpkg
     //    (local $PKGDIR unaffected), baz falls back to source ebuild.
     let mut r_incl = req(&targets);
-    r_incl.getbinpkg = true;
-    r_incl.getbinpkg_include = vec!["bar".into()];
+    r_incl.binpkg.getbinpkg = true;
+    r_incl.selection.getbinpkg_include = vec!["bar".into()];
     let p_incl = Engine::resolve_loaded(&data, &r_incl);
     assert!(p_incl.is_resolved());
     assert_eq!(kind_of(&p_incl, "app-misc/foo-1.0"), ActionKind::Binpkg);
@@ -535,9 +547,9 @@ fn getbinpkg_exclude_and_include_gate_remote_binpkgs_only() {
 
     // 3. Exact overlap cancellation in --getbinpkg-exclude / --getbinpkg-include.
     let mut r_ov = req(&["app-misc/bar"]);
-    r_ov.getbinpkg = true;
-    r_ov.getbinpkg_exclude = vec!["bar".into()];
-    r_ov.getbinpkg_include = vec!["bar".into()];
+    r_ov.binpkg.getbinpkg = true;
+    r_ov.selection.getbinpkg_exclude = vec!["bar".into()];
+    r_ov.selection.getbinpkg_include = vec!["bar".into()];
     let p_ov = Engine::resolve_loaded(&data, &r_ov);
     assert!(p_ov.is_resolved());
     assert_eq!(kind_of(&p_ov, "app-misc/bar-1.0"), ActionKind::Binpkg);
@@ -551,9 +563,9 @@ fn getbinpkg_exclude_and_include_gate_remote_binpkgs_only() {
     // 4. Remote-only package excluded under -g -G -> UNSAT + unfixable.
     let remote_data = build_three_pkg_binpkg_eco(true);
     let mut r_only = req(&["app-misc/bar"]);
-    r_only.getbinpkg = true;
-    r_only.usepkgonly = true;
-    r_only.getbinpkg_exclude = vec!["app-misc/bar".into()];
+    r_only.binpkg.getbinpkg = true;
+    r_only.binpkg.usepkgonly = true;
+    r_only.selection.getbinpkg_exclude = vec!["app-misc/bar".into()];
     let p_only = Engine::resolve_loaded(&remote_data, &r_only);
     assert_unfixable_unsat(&p_only, "--getbinpkg-exclude");
 }
@@ -601,7 +613,7 @@ fn par2_binrepos_conf_getbinpkg_exclude_include_and_cli_overrides() {
         "dev-libs/libfoo",
         "app-misc/other",
     ]);
-    r1.getbinpkg = true;
+    r1.binpkg.getbinpkg = true;
     let p1 = Engine::resolve_loaded(&data, &r1);
     assert!(p1.is_resolved(), "{:?}", p1.conflict);
     assert_eq!(
@@ -614,8 +626,8 @@ fn par2_binrepos_conf_getbinpkg_exclude_include_and_cli_overrides() {
     // 2. CLI `--getbinpkg-include sys-kernel/*` overrides binrepos.conf `getbinpkg-exclude = sys-kernel/*`
     //    (Portage bintree.py:1408-1419).
     let mut r2 = req(&["sys-kernel/gentoo-kernel"]);
-    r2.getbinpkg = true;
-    r2.getbinpkg_include = vec!["sys-kernel/*".into()];
+    r2.binpkg.getbinpkg = true;
+    r2.selection.getbinpkg_include = vec!["sys-kernel/*".into()];
     let p2 = Engine::resolve_loaded(&data, &r2);
     assert!(p2.is_resolved(), "{:?}", p2.conflict);
     assert_eq!(
@@ -626,8 +638,8 @@ fn par2_binrepos_conf_getbinpkg_exclude_include_and_cli_overrides() {
     // 3. CLI `--getbinpkg-exclude dev-libs/*` overrides binrepos.conf `getbinpkg-include = dev-libs/*`
     //    (Portage bintree.py:1421-1433).
     let mut r3 = req(&["dev-libs/libfoo"]);
-    r3.getbinpkg = true;
-    r3.getbinpkg_exclude = vec!["dev-libs/*".into()];
+    r3.binpkg.getbinpkg = true;
+    r3.selection.getbinpkg_exclude = vec!["dev-libs/*".into()];
     let p3 = Engine::resolve_loaded(&data, &r3);
     assert!(p3.is_resolved(), "{:?}", p3.conflict);
     assert_eq!(kind_of(&p3, "dev-libs/libfoo-1.0"), ActionKind::Ebuild);
@@ -645,7 +657,7 @@ fn usepkg_exclude_live_respects_properties_and_portage_default() {
 
     // 1. Portage 3.0.83 default (`usepkg_exclude_live: None`): disabled -> uses binpkg.
     let mut r_def = req(&targets);
-    r_def.usepkg = true;
+    r_def.binpkg.usepkg = true;
     let p_def = Engine::resolve_loaded(&data, &r_def);
     assert!(p_def.is_resolved());
     assert_eq!(kind_of(&p_def, "app-misc/live-9999"), ActionKind::Binpkg);
@@ -653,8 +665,8 @@ fn usepkg_exclude_live_respects_properties_and_portage_default() {
 
     // 2. Explicit `Some(false)`: uses binpkg.
     let mut r_off = req(&targets);
-    r_off.usepkg = true;
-    r_off.usepkg_exclude_live = Some(false);
+    r_off.binpkg.usepkg = true;
+    r_off.selection.usepkg_exclude_live = Some(false);
     let p_off = Engine::resolve_loaded(&data, &r_off);
     assert!(p_off.is_resolved());
     assert_eq!(kind_of(&p_off, "app-misc/live-9999"), ActionKind::Binpkg);
@@ -662,8 +674,8 @@ fn usepkg_exclude_live_respects_properties_and_portage_default() {
     // 3. Explicit `Some(true)`: excludes PROPERTIES=live binpkg, falls back to source ebuild;
     //    non-live package still uses binpkg.
     let mut r_on = req(&targets);
-    r_on.usepkg = true;
-    r_on.usepkg_exclude_live = Some(true);
+    r_on.binpkg.usepkg = true;
+    r_on.selection.usepkg_exclude_live = Some(true);
     let p_on = Engine::resolve_loaded(&data, &r_on);
     assert!(p_on.is_resolved());
     assert_eq!(kind_of(&p_on, "app-misc/live-9999"), ActionKind::Ebuild);
@@ -671,8 +683,8 @@ fn usepkg_exclude_live_respects_properties_and_portage_default() {
 
     // 4. `Some(true)` + `--usepkgonly`: UNSAT + unfixable.
     let mut r_only = req(&["app-misc/live"]);
-    r_only.usepkgonly = true;
-    r_only.usepkg_exclude_live = Some(true);
+    r_only.binpkg.usepkgonly = true;
+    r_only.selection.usepkg_exclude_live = Some(true);
     let p_only = Engine::resolve_loaded(&data, &r_only);
     assert_unfixable_unsat(&p_only, "--usepkg-exclude-live");
 }
@@ -690,9 +702,9 @@ fn skipped_update_reports_excluded_dependency_reason() {
     let data = eco.build();
 
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
-    r.exclude = vec!["dev-libs/bar".into()];
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
+    r.selection.exclude = vec!["dev-libs/bar".into()];
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     assert!(plan.actions.is_empty());

@@ -1,7 +1,9 @@
 //! Single source of truth for `mortis` CLI metadata: subcommands, flags,
-//! value kinds, generated top-level & per-subcommand `--help`, and shared
-//! metadata consumed by `args.rs` and `completions.rs`.
+//! value kinds, declarative option bindings (driving `args_solver`,
+//! `default_opts`, and `resume_opts`), generated `--help`, and completions.
 
+#[path = "flag_apply.rs"]
+pub(crate) mod apply;
 #[path = "flag_defs.rs"]
 mod defs;
 #[path = "flag_help.rs"]
@@ -9,6 +11,7 @@ mod help;
 #[path = "flag_tables.rs"]
 mod tables;
 
+pub(crate) use apply::{BinpkgFlag, FieldLens, MyoptFormat, OptBinding, ResumePolicy};
 pub(crate) use defs::FLAGS;
 #[cfg(test)]
 pub(crate) use help::render_help;
@@ -123,7 +126,7 @@ pub(crate) enum FlagTier {
     Advanced,
 }
 
-/// Semantic value type for a flag (used by completions and drift tests).
+/// Semantic value type for a flag (used by completions, CLI parsing, and drift tests).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ValueKind {
     /// Bare boolean flag taking no value.
@@ -171,8 +174,9 @@ pub(crate) struct SubcommandSpec {
     pub(crate) help: &'static str,
 }
 
-/// Flag specification shared by `--help`, `args`, and dynamic completions.
-#[derive(Debug, Clone, Copy)]
+/// Flag specification shared by `--help`, `args_solver`, `default_opts`,
+/// `resume_opts`, and dynamic shell completions.
+#[derive(Clone, Copy)]
 pub(crate) struct FlagSpec {
     /// Optional short flag (`-u`).
     pub(crate) short: Option<char>,
@@ -188,6 +192,31 @@ pub(crate) struct FlagSpec {
     pub(crate) tier: FlagTier,
     /// One-line description.
     pub(crate) help: &'static str,
+    /// Optional declarative binding for `args_solver`, `default_opts`, and `resume_opts`.
+    pub(crate) binding: Option<OptBinding>,
+    /// How this flag participates in `mtimedb["resume"]["myopts"]`.
+    pub(crate) resume: ResumePolicy,
+}
+
+impl FlagSpec {
+    /// Attaches a declarative option binding (leaving `resume` as `Unmanaged`).
+    pub(crate) const fn bind(mut self, binding: OptBinding) -> Self {
+        self.binding = Some(binding);
+        self
+    }
+
+    /// Attaches a `mtimedb["resume"]["myopts"]` policy (without a solver binding).
+    pub(crate) const fn with_resume(mut self, resume: ResumePolicy) -> Self {
+        self.resume = resume;
+        self
+    }
+
+    /// Attaches both a declarative option binding and a `myopts` resume policy.
+    pub(crate) const fn opt(mut self, binding: OptBinding, resume: ResumePolicy) -> Self {
+        self.binding = Some(binding);
+        self.resume = resume;
+        self
+    }
 }
 
 /// True if `long` (without `--`) is parsed directly by `mortis fetch` before
@@ -212,6 +241,13 @@ pub(crate) fn find_long(scope: u32, long: &str) -> Option<&'static FlagSpec> {
         .find(|f| (f.scopes & scope) != 0 && f.long == long)
 }
 
+/// Finds a flag specification by short flag character, scoped to `scope`.
+pub(crate) fn find_short(scope: u32, ch: char) -> Option<&'static FlagSpec> {
+    FLAGS
+        .iter()
+        .find(|f| (f.scopes & scope) != 0 && f.short == Some(ch))
+}
+
 /// Finds a flag specification by CLI token (`--long` or `-s`), scoped to `scope`.
 pub(crate) fn find_token(scope: u32, token: &str) -> Option<&'static FlagSpec> {
     if let Some(long) = token.strip_prefix("--") {
@@ -222,7 +258,63 @@ pub(crate) fn find_token(scope: u32, token: &str) -> Option<&'static FlagSpec> {
     if chars.next().is_some() {
         return None;
     }
+    find_short(scope, ch)
+}
+
+/// Finds a bound solver/exec/UI flag by long name for `EMERGE_DEFAULT_OPTS`.
+pub(crate) fn find_default_opt_long(long: &str) -> Option<&'static FlagSpec> {
     FLAGS
         .iter()
-        .find(|f| (f.scopes & scope) != 0 && f.short == Some(ch))
+        .find(|f| (f.scopes & (SOLVER | EXEC)) != 0 && f.binding.is_some() && f.long == long)
+}
+
+/// Finds a bound solver/exec/UI flag by short char for `EMERGE_DEFAULT_OPTS`.
+pub(crate) fn find_default_opt_short(ch: char) -> Option<&'static FlagSpec> {
+    FLAGS
+        .iter()
+        .find(|f| (f.scopes & (SOLVER | EXEC)) != 0 && f.binding.is_some() && f.short == Some(ch))
+}
+
+/// Finds a bound flag matching a `mtimedb["resume"]["myopts"]` `--key`.
+pub(crate) fn find_resume_opt(key: &str) -> Option<&'static FlagSpec> {
+    let long = key.strip_prefix("--")?;
+    FLAGS.iter().find(|f| {
+        (f.scopes & (SOLVER | EXEC)) != 0
+            && f.binding.is_some()
+            && !matches!(f.resume, ResumePolicy::Unmanaged)
+            && f.long == long
+    })
+}
+
+/// True if `key` (`"--flag"`) is an ephemeral UI/mode flag omitted from
+/// `mtimedb["resume"]["myopts"]` and ignored on restore.
+pub(crate) fn is_ephemeral_myopt(key: &str) -> bool {
+    let Some(long) = key.strip_prefix("--") else {
+        return false;
+    };
+    FLAGS
+        .iter()
+        .any(|f| f.resume == ResumePolicy::Ephemeral && f.long == long)
+}
+
+/// True if `key` (`"--flag"`) is managed by `resume_opts` (either persisted or
+/// ephemeral, plus Portage's legacy `--reinstall` alias).
+pub(crate) fn is_managed_myopt(key: &str) -> bool {
+    if key == "--reinstall" {
+        return true;
+    }
+    let Some(long) = key.strip_prefix("--") else {
+        return false;
+    };
+    FLAGS.iter().any(|f| {
+        matches!(f.resume, ResumePolicy::Ephemeral | ResumePolicy::Persist(_)) && f.long == long
+    })
+}
+
+/// Iterates every `FlagSpec` persisted to `mtimedb["resume"]["myopts"]`.
+pub(crate) fn persisted_myopt_specs() -> impl Iterator<Item = (&'static FlagSpec, MyoptFormat)> {
+    FLAGS.iter().filter_map(|f| match f.resume {
+        ResumePolicy::Persist(fmt) => Some((f, fmt)),
+        _ => None,
+    })
 }

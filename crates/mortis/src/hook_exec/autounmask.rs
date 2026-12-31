@@ -214,7 +214,6 @@ pub(crate) fn resolve_with_autounmask_io(
     mut make_cancel: impl FnMut() -> CancelSource,
 ) -> Result<AutounmaskOutcome, String> {
     let mut effective_req = request.clone();
-    effective_req.autounmask_license = Some(options.license);
     effective_req.autounmask.allow_license = Some(options.license);
     let stop_exit = u8::from(!options.only);
 

@@ -181,11 +181,12 @@ pub(crate) fn prepare_live_resolve_phase0(
     expander: &dyn SetPluginExpander,
 ) -> Result<LiveResolvePhase0, PlanError> {
     let broot_vdb = resolve_broot_vdb(&data.config)?;
-    let binpkgs_on = request.usepkg
-        || request.usepkgonly
+    let binpkgs_on = request.binpkg.usepkg
+        || request.binpkg.usepkgonly
         || request.remote_binpkgs_enabled(data.config.features.contains("getbinpkg"));
-    let user_patch_digests = (binpkgs_on && request.binpkg_respect_user_patches != Some(false))
-        .then(|| collect_user_patch_digests_with_updates(&data.config, &data.binpkgs));
+    let user_patch_digests = (binpkgs_on
+        && request.binpkg.binpkg_respect_user_patches != Some(false))
+    .then(|| collect_user_patch_digests_with_updates(&data.config, &data.binpkgs));
     let sets = collect_phase0_sets(&data.config, &data.vdb, &request.targets, expander);
     let elf_linkage = (!data.config.sets.preserved_rebuild.is_empty()
         && sets.needs_preserved_rebuild)

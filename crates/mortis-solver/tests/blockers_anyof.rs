@@ -81,21 +81,21 @@ fn blocker_refuses_to_uninstall_system_and_profile_packages() {
     let data = eco.build();
 
     let mut r_hard = req(&["app-misc/blk-hard-sys"]);
-    r_hard.oneshot = true;
+    r_hard.selection.oneshot = true;
     assert_blocker_unsat(
         &Engine::resolve_loaded(&data, &r_hard),
         &["!!app-misc/base-sys", "@system"],
     );
 
     let mut r_soft = req(&["app-misc/blk-soft-sys"]);
-    r_soft.oneshot = true;
+    r_soft.selection.oneshot = true;
     assert_blocker_unsat(
         &Engine::resolve_loaded(&data, &r_soft),
         &["!app-misc/base-sys", "@system"],
     );
 
     let mut r_prof = req(&["app-misc/blk-prof"]);
-    r_prof.oneshot = true;
+    r_prof.selection.oneshot = true;
     assert_blocker_unsat(
         &Engine::resolve_loaded(&data, &r_prof),
         &["!app-misc/prof-pkg", "@profile"],
@@ -132,21 +132,21 @@ fn blocker_refuses_to_uninstall_world_selected_and_world_sets() {
     let data = eco.build();
 
     let mut r_sel = req(&["app-misc/blk-soft-world"]);
-    r_sel.oneshot = true;
+    r_sel.selection.oneshot = true;
     assert_blocker_unsat(
         &Engine::resolve_loaded(&data, &r_sel),
         &["!app-misc/app-target", "@world"],
     );
 
     let mut r_set = req(&["app-misc/blk-world-set"]);
-    r_set.oneshot = true;
+    r_set.selection.oneshot = true;
     assert_blocker_unsat(
         &Engine::resolve_loaded(&data, &r_set),
         &["!app-misc/set-member", "@desktop", "@world"],
     );
 
     let mut r_rev = req(&["app-misc/forbidden-new"]);
-    r_rev.oneshot = true;
+    r_rev.selection.oneshot = true;
     assert_blocker_unsat(
         &Engine::resolve_loaded(&data, &r_rev),
         &["!app-misc/forbidden-new", "@world"],
@@ -183,7 +183,7 @@ fn blocker_hard_orphan_fails_while_soft_orphan_and_kept_rdep_are_handled_safely(
 
     // M26: hard blocker `!!` on true orphan -> UNSAT Blocker (no silent uninstall).
     let mut r_hard = req(&["app-misc/replaces-orphan-hard"]);
-    r_hard.oneshot = true;
+    r_hard.selection.oneshot = true;
     assert_blocker_unsat(
         &Engine::resolve_loaded(&data, &r_hard),
         &["!!app-misc/old-orphan", "cannot auto-uninstall"],
@@ -191,7 +191,7 @@ fn blocker_hard_orphan_fails_while_soft_orphan_and_kept_rdep_are_handled_safely(
 
     // M25: soft blocker `!` on true orphan -> PASS with `[uninstall]`.
     let mut r_soft = req(&["app-misc/replaces-orphan-soft"]);
-    r_soft.oneshot = true;
+    r_soft.selection.oneshot = true;
     let plan_soft = Engine::resolve_loaded(&data, &r_soft);
     assert!(plan_soft.is_resolved(), "{:?}", plan_soft.conflict);
     assert_eq!(
@@ -206,7 +206,7 @@ fn blocker_hard_orphan_fails_while_soft_orphan_and_kept_rdep_are_handled_safely(
 
     // Soft blocker on non-world package required by kept `@world` parent -> UNSAT Blocker.
     let mut r_kept = req(&["app-misc/breaks-parent"]);
-    r_kept.oneshot = true;
+    r_kept.selection.oneshot = true;
     assert_blocker_unsat(
         &Engine::resolve_loaded(&data, &r_kept),
         &["!dev-libs/kept-dep", "app-misc/kept-parent-1.0"],
@@ -214,7 +214,7 @@ fn blocker_hard_orphan_fails_while_soft_orphan_and_kept_rdep_are_handled_safely(
 
     // Soft blocker replacing one branch of a kept package's `|| ( old-alt new-alt )` -> PASS.
     let mut r_swap = req(&["dev-libs/new-alt"]);
-    r_swap.oneshot = true;
+    r_swap.selection.oneshot = true;
     let plan_swap = Engine::resolve_loaded(&data, &r_swap);
     assert!(plan_swap.is_resolved(), "{:?}", plan_swap.conflict);
     assert_eq!(
@@ -290,7 +290,7 @@ fn any_of_prefers_in_graph_pdepend_and_rdepend_on_fresh_and_emptytree() {
     //     picks `anyof-light` ONLY, does NOT drag in `anyof-heavy`.
     let data_pdep = anyof_graph_ecosystem(false, true).build();
     let mut r_fresh = req(&["app-misc/anyof-top"]);
-    r_fresh.oneshot = true;
+    r_fresh.selection.oneshot = true;
     let plan_pdep = Engine::resolve_loaded(&data_pdep, &r_fresh);
     assert!(plan_pdep.is_resolved(), "{:?}", plan_pdep.conflict);
     let names = cpvs(&plan_pdep);
@@ -312,7 +312,7 @@ fn any_of_prefers_in_graph_pdepend_and_rdepend_on_fresh_and_emptytree() {
     //     while non-emptytree still prefers VDB-installed `anyof-heavy` (Tier 0).
     let data_vdb = anyof_graph_ecosystem(true, true).build();
     let mut r_empty = r_fresh.clone();
-    r_empty.empty_tree = true;
+    r_empty.upgrade.empty_tree = true;
     let plan_empty = Engine::resolve_loaded(&data_vdb, &r_empty);
     assert!(plan_empty.is_resolved(), "{:?}", plan_empty.conflict);
     let names_empty = cpvs(&plan_empty);
@@ -419,11 +419,11 @@ fn any_of_prefers_in_graph_vdb_over_orphan_vdb_and_preserves_nested_blocker_tier
     let data_ss = eco_ss.build();
 
     let mut r_world = req(&["@world"]);
-    r_world.update = true;
-    r_world.deep = true;
-    r_world.newuse = true;
-    r_world.usepkg = true;
-    r_world.usepkgonly = true;
+    r_world.upgrade.update = true;
+    r_world.upgrade.deep = true;
+    r_world.upgrade.newuse = true;
+    r_world.binpkg.usepkg = true;
+    r_world.binpkg.usepkgonly = true;
     let p_world = Engine::resolve_loaded(&data_ss, &r_world);
     assert!(p_world.is_resolved(), "{:?}", p_world.conflict);
     assert!(
@@ -467,8 +467,8 @@ fn any_of_prefers_in_graph_vdb_over_orphan_vdb_and_preserves_nested_blocker_tier
         .rdepend("|| ( >=gui-libs/gtk-4.22 >=gnome-base/librsvg-2.48:2 )");
     eco_adw.world(&["x11-themes/adwaita-icon-theme", "x11-libs/gtk+:3"]);
     let mut r_adw = req(&["@world"]);
-    r_adw.update = true;
-    r_adw.deep = true;
+    r_adw.upgrade.update = true;
+    r_adw.upgrade.deep = true;
     let p_adw = Engine::resolve_loaded(&eco_adw.build(), &r_adw);
     assert!(p_adw.is_resolved(), "{:?}", p_adw.conflict);
     assert!(
@@ -544,7 +544,7 @@ fn overlapping_anyof_reuses_installed_slot_without_update() {
         ("g2-then-g1", g2_then_g1.as_str()),
     ] {
         let mut r = req(&["app-misc/consumer"]);
-        r.oneshot = true;
+        r.selection.oneshot = true;
         let plan = Engine::resolve_loaded(&overlapping_anyof_eco(bdepend, false).build(), &r);
         assert!(plan.is_resolved(), "{label}: {:?}", plan.conflict);
         assert_eq!(
@@ -560,7 +560,7 @@ fn overlapping_anyof_reuses_installed_slot_without_update() {
         ("g2-then-g1-new", g2_then_g1.as_str()),
     ] {
         let mut r = req(&["app-misc/consumer"]);
-        r.oneshot = true;
+        r.selection.oneshot = true;
         let plan = Engine::resolve_loaded(&overlapping_anyof_eco(bdepend, true).build(), &r);
         assert!(plan.is_resolved(), "{label}: {:?}", plan.conflict);
         assert_eq!(
@@ -573,9 +573,9 @@ fn overlapping_anyof_reuses_installed_slot_without_update() {
 
     // With `-uD` (`want_update = true`), Portage parity stays intact and pulls `interp:2` `[NS]`.
     let mut r_ud = req(&["app-misc/consumer"]);
-    r_ud.oneshot = true;
-    r_ud.update = true;
-    r_ud.deep = true;
+    r_ud.selection.oneshot = true;
+    r_ud.upgrade.update = true;
+    r_ud.upgrade.deep = true;
     let plan_ud = Engine::resolve_loaded(&overlapping_anyof_eco(&g1_then_g2, false).build(), &r_ud);
     assert!(plan_ud.is_resolved(), "{:?}", plan_ud.conflict);
     assert_eq!(cpvs(&plan_ud), ["app-misc/interp-2"]);

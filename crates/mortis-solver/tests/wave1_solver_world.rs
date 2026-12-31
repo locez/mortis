@@ -14,8 +14,8 @@ use mortis_solver::Engine;
 
 fn req_ud(targets: &[&str]) -> ResolveRequest {
     let mut r = req(targets);
-    r.update = true;
-    r.deep = true;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
     r
 }
 
@@ -44,7 +44,7 @@ fn h3_rebuild_if_new_slot_rebuilds_slot_op_consumers_and_respects_pins_and_guard
     let mut eco_u = new_slot_base_eco();
     eco_u.world(&["app-misc/bar"]);
     let mut r_u = req(&["@world"]);
-    r_u.update = true;
+    r_u.upgrade.update = true;
     let plan_u = Engine::resolve_loaded(&eco_u.build(), &r_u);
     assert!(plan_u.is_resolved(), "{:?}", plan_u.conflict);
     assert!(plan_u.actions.is_empty(), "{:?}", plan_u.actions);
@@ -153,12 +153,12 @@ fn h3_rebuild_if_new_slot_guards_lower_ver_masked_excluded_and_blocked_backtrack
     let data_ex = eco_ex.build();
 
     let mut r_ex_foo = req_ud(&["@world"]);
-    r_ex_foo.exclude.push("dev-libs/foo".into());
+    r_ex_foo.selection.exclude.push("dev-libs/foo".into());
     let p_ex_foo = Engine::resolve_loaded(&data_ex, &r_ex_foo);
     assert!(p_ex_foo.is_resolved() && p_ex_foo.actions.is_empty());
 
     let mut r_ex_baz = req_ud(&["@world"]);
-    r_ex_baz.exclude.push("app-misc/baz".into());
+    r_ex_baz.selection.exclude.push("app-misc/baz".into());
     let p_ex_baz = Engine::resolve_loaded(&data_ex, &r_ex_baz);
     assert!(p_ex_baz.is_resolved(), "{:?}", p_ex_baz.conflict);
     assert_eq!(cpvs(&p_ex_baz), ["dev-libs/foo-2.0", "app-misc/bar-1.0"]);
@@ -251,7 +251,7 @@ fn h4_stale_world_and_selected_atoms_warn_and_continue_while_cli_and_masked_fail
     eco_ex.repo("app-misc/excl-1.0");
     eco_ex.world(&["app-misc/excl"]);
     let mut r_ex = req_ud(&["@world"]);
-    r_ex.exclude.push("app-misc/excl".into());
+    r_ex.selection.exclude.push("app-misc/excl".into());
     let p_ex = Engine::resolve_loaded(&eco_ex.build(), &r_ex);
     assert_eq!(p_ex.status, ResolveStatus::Unsat);
     let c_ex = p_ex.conflict.as_ref().unwrap();
@@ -272,9 +272,9 @@ fn m8_emptytree_traverses_dependencies_of_excluded_vdb_without_deep_flag() {
     eco.repo("dev-libs/leaf-1.0");
 
     let mut r = req(&["app-misc/top"]);
-    r.empty_tree = true;
-    r.deep = false;
-    r.exclude.push("app-misc/mid".into());
+    r.upgrade.empty_tree = true;
+    r.upgrade.deep = false;
+    r.selection.exclude.push("app-misc/mid".into());
 
     let plan = Engine::resolve_loaded(&eco.build(), &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
@@ -298,8 +298,8 @@ fn m9_corrupt_vdb_depend_marks_vdb_invalid_and_triggers_replacement() {
 
     // (1) Non-deep --noreplace --dynamic-deps=n: corrupt VDB is rejected and replaced.
     let mut r_nr = req(&["@world"]);
-    r_nr.dynamic_deps = false;
-    r_nr.noreplace = true;
+    r_nr.graph.dynamic_deps = false;
+    r_nr.selection.noreplace = true;
     let p_nr = Engine::resolve_loaded(&data, &r_nr);
     assert!(p_nr.is_resolved(), "{:?}", p_nr.conflict);
     assert_eq!(
@@ -310,7 +310,7 @@ fn m9_corrupt_vdb_depend_marks_vdb_invalid_and_triggers_replacement() {
 
     // (2) Deep -uD --dynamic-deps=n: also replaces corrupt VDB cleanly.
     let mut r_deep = req_ud(&["@world"]);
-    r_deep.dynamic_deps = false;
+    r_deep.graph.dynamic_deps = false;
     let p_deep = Engine::resolve_loaded(&data, &r_deep);
     assert!(p_deep.is_resolved(), "{:?}", p_deep.conflict);
     assert_eq!(cpvs(&p_deep), ["dev-libs/ok-1.0", "app-misc/corrupt-1.0"]);
@@ -319,8 +319,8 @@ fn m9_corrupt_vdb_depend_marks_vdb_invalid_and_triggers_replacement() {
     let mut eco_only = EcoBuilder::new();
     eco_only.vdb("app-misc/corrupt-1.0").rdepend("((( invalid");
     let mut r_only = req(&["app-misc/corrupt"]);
-    r_only.dynamic_deps = false;
-    r_only.noreplace = true;
+    r_only.graph.dynamic_deps = false;
+    r_only.selection.noreplace = true;
     let p_only = Engine::resolve_loaded(&eco_only.build(), &r_only);
     assert_eq!(p_only.status, ResolveStatus::Unsat);
     let c = p_only.conflict.as_ref().unwrap();

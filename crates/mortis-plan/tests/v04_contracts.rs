@@ -5,11 +5,11 @@ use std::path::PathBuf;
 use std::str::FromStr;
 
 use mortis_plan::{
-    ConfigChange, ConfigWriterRequest, ConflictReason, ConflictReport, ExecReport,
-    HOOK_SCHEMA_VERSION, HookEvent, HookOnError, HookResponse, LicenseAlternative, PlanError,
-    PostDeselectRequest, PostPruneRequest, PostWeaveRequest, PreResolveRequest, RepoSyncResult,
-    RepoSyncStatus, ResolvePlan, ResolveRequest, ResolveStats, ResolveStatus, SCHEMA_VERSION,
-    SyncReport, UseContradiction, normalize_config_changes,
+    AutounmaskPolicy, ConfigChange, ConfigWriterRequest, ConflictReason, ConflictReport,
+    ExecReport, HOOK_SCHEMA_VERSION, HookEvent, HookOnError, HookResponse, LicenseAlternative,
+    PlanError, PostDeselectRequest, PostPruneRequest, PostWeaveRequest, PreResolveRequest,
+    RepoSyncResult, RepoSyncStatus, ResolvePlan, ResolveRequest, ResolveStats, ResolveStatus,
+    SCHEMA_VERSION, SyncReport, UseContradiction, normalize_config_changes,
 };
 
 #[test]
@@ -236,22 +236,33 @@ fn conflict_report_fixability_and_resolve_plan_autounmask_fields() {
     assert!(re_val.get("autounmask_applied").is_none());
     assert!(re_val.get("applied_changes").is_none());
 
-    // ResolveRequest.autounmask_license defaults to None and dynamic_deps defaults to true (omitted on wire).
+    // ResolveRequest.autounmask.allow_license defaults to None and graph.dynamic_deps defaults to true (omitted on wire).
     let legacy_req: ResolveRequest = serde_json::from_str(r#"{"targets":["@world"]}"#).unwrap();
-    assert_eq!(legacy_req.autounmask_license, None);
-    assert!(legacy_req.dynamic_deps);
+    assert_eq!(legacy_req.autounmask.allow_license, None);
+    assert!(legacy_req.graph.dynamic_deps);
     let legacy_req_val = serde_json::to_value(&legacy_req).unwrap();
     assert!(legacy_req_val.get("autounmask_license").is_none());
+    assert!(legacy_req_val.get("autounmask").is_none());
     assert!(legacy_req_val.get("dynamic_deps").is_none());
 
+    // Legacy top-level `autounmask_license` deserializes into `autounmask.allow_license`,
+    // while re-serialization emits nested `autounmask` and never emits `autounmask_license`.
+    let legacy_no_lic: ResolveRequest =
+        serde_json::from_str(r#"{"targets":["app-misc/eula"],"autounmask_license":false}"#)
+            .unwrap();
     let no_lic_req = ResolveRequest {
         targets: vec!["app-misc/eula".into()],
-        autounmask_license: Some(false),
+        autounmask: AutounmaskPolicy {
+            allow_license: Some(false),
+            ..Default::default()
+        },
         ..Default::default()
     };
+    assert_eq!(legacy_no_lic, no_lic_req);
     let no_lic_json = serde_json::to_string(&no_lic_req).unwrap();
     let no_lic_val: serde_json::Value = serde_json::from_str(&no_lic_json).unwrap();
-    assert_eq!(no_lic_val["autounmask_license"], false);
+    assert!(no_lic_val.get("autounmask_license").is_none());
+    assert_eq!(no_lic_val["autounmask"]["allow_license"], false);
     assert_eq!(
         serde_json::from_str::<ResolveRequest>(&no_lic_json).unwrap(),
         no_lic_req

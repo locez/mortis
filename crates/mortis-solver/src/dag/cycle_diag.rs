@@ -109,7 +109,7 @@ pub(super) fn build_cycle_conflict(
     strict_sccs: &[Vec<usize>],
 ) -> ConflictReport {
     let scc = &strict_sccs[0];
-    let verbose = provider.request.verbose_conflicts;
+    let verbose = provider.request.graph.verbose_conflicts;
     let view = SccView::new(nodes, edges, toolchain, scc);
     let mut lines = Vec::new();
     let mut raw_candidates: BTreeSet<(usize, String, bool)> = BTreeSet::new();

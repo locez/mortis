@@ -58,7 +58,7 @@ pub(super) fn compute_nomerge_nodes(
     action_enabled_use: &[BTreeSet<String>],
 ) -> Vec<NomergeNode> {
     let n = actions.len();
-    if n == 0 || provider.request.empty_tree {
+    if n == 0 || provider.request.upgrade.empty_tree {
         return Vec::new();
     }
 
@@ -345,7 +345,7 @@ pub(super) fn compute_nomerge_nodes(
     // When `--dynamic-deps=n`, pre-evaluate active live ebuild dependency
     // expressions once per bridging VDB parent to tag stale `(VDB only)` edges.
     let live_exprs_by_vid: HashMap<usize, Option<Vec<GroundedExpr>>> =
-        if provider.request.dynamic_deps {
+        if provider.request.graph.dynamic_deps {
             HashMap::new()
         } else {
             ordered_vids
@@ -554,7 +554,7 @@ fn live_active_exprs_for_vdb(
 
     let cross_root = provider.is_cross_root();
     let mut fields: Vec<(&str, LiveExprFilter)> =
-        if !provider.request.deep || !provider.vdb_within_deep_limit(vdb_idx) {
+        if !provider.request.upgrade.deep || !provider.vdb_within_deep_limit(vdb_idx) {
             let mut f = vec![
                 (sub.rdepend.as_str(), LiveExprFilter::VdbSatisfied),
                 (sub.pdepend.as_str(), LiveExprFilter::VdbSatisfied),

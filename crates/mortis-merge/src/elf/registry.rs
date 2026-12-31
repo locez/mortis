@@ -9,6 +9,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use mortis_kernel::{DirectCommitToken, DurableTx};
 use mortis_store::StoreError;
 use mortis_store::lock::LockGuard;
 use mortis_store::sys::root_path::{
@@ -19,6 +20,7 @@ use serde::Serialize;
 use serde_json::ser::PrettyFormatter;
 
 use crate::MergeError;
+use crate::lock_rank::PLIB;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub(super) const MAX_SYMLINK_CHAIN_HOPS: usize = 16;
@@ -178,18 +180,36 @@ impl PreservedLibRegistry {
     }
 
     /// Atomically writes tab-indented sorted JSON matching `PreservedLibsRegistry.py`.
+    ///
+    /// Acquires a fresh direct OFD lock on `registry_path`; MUST NOT be called
+    /// while already holding a direct lock on `registry_path` (Linux
+    /// `F_OFD_SETLKW` self-deadlocks across two open file descriptions in the
+    /// same process — use `DirectLock::commit_and_unlock` inside
+    /// `DurableTx::with_locked` instead).
     pub fn store(&self, registry_path: &Path) -> Result<(), MergeError> {
-        let parent = registry_path.parent().unwrap_or_else(|| Path::new("/"));
-        fs::create_dir_all(parent).map_err(|source| MergeError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-        let _guard = LockGuard::acquire_direct(registry_path)?;
-        self.store_unlocked(registry_path)
+        DurableTx::new(()).with_locked(|scope, ()| {
+            let (_scope, locked) = scope.lock_direct::<PLIB, _, _, MergeError>(|| {
+                reject_symlink_leaf(registry_path)?;
+                let parent = registry_path.parent().unwrap_or_else(|| Path::new("/"));
+                fs::create_dir_all(parent).map_err(|source| MergeError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+                let guard = LockGuard::acquire_direct(registry_path)?;
+                Ok((self, guard))
+            })?;
+            locked.commit_and_unlock(|reg, tok| reg.store_unlocked(registry_path, tok))
+        })
     }
 
-    /// Writes `preserved_libs_registry` atomically while the caller holds its lock.
-    pub(crate) fn store_unlocked(&self, registry_path: &Path) -> Result<(), MergeError> {
+    /// Writes `preserved_libs_registry` atomically immediately before its direct
+    /// lock releases (proof-gated by a rank-bound [`DirectCommitToken`] from
+    /// `DirectLock::commit_and_unlock`).
+    pub(crate) fn store_unlocked(
+        &self,
+        registry_path: &Path,
+        _tok: DirectCommitToken<'_, PLIB>,
+    ) -> Result<(), MergeError> {
         reject_symlink_leaf(registry_path)?;
         let parent = registry_path.parent().unwrap_or_else(|| Path::new("/"));
         fs::create_dir_all(parent).map_err(|source| MergeError::Io {

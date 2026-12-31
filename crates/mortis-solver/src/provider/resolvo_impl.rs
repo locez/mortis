@@ -236,7 +236,10 @@ impl DependencyProvider for PortageProvider<'_> {
                             vdb_version: &vm.cpv.version,
                             vdb_build_time: vm.build_time,
                             highest_visible_ebuild: highest_visible_ebuild_ver,
-                            rebuilt_binaries_timestamp: self.request.rebuilt_binaries_timestamp,
+                            rebuilt_binaries_timestamp: self
+                                .request
+                                .binpkg
+                                .rebuilt_binaries_timestamp,
                         });
                         classify_candidate_bucket(
                             m.excluded.is_some(),
@@ -341,7 +344,7 @@ impl DependencyProvider for PortageProvider<'_> {
                 let cross_root = self.is_cross_root();
                 let eapi_num = parse_eapi_num(&self.universe.vdb_effective_eapi(vdb_idx));
                 let mut typed = Vec::new();
-                if self.request.empty_tree
+                if self.request.upgrade.empty_tree
                     && let Some(guard_exprs) =
                         self.soundness.complete_graph_guard_exprs.get(&vdb_idx)
                 {
@@ -362,11 +365,11 @@ impl DependencyProvider for PortageProvider<'_> {
                     // DEP-05 / DEP-06: unified VDB dependency routing via `route_dep_class`,
                     // validating effective `*DEPEND` syntax lazily on touched VDB solvables
                     // (Portage `Package._validate_metadata`).
-                    let deep_active = self.request.empty_tree
-                        || (self.request.deep && self.vdb_within_deep_limit(vdb_idx));
+                    let deep_active = self.request.upgrade.empty_tree
+                        || (self.request.upgrade.deep && self.vdb_within_deep_limit(vdb_idx));
                     let in_complete_graph =
                         self.soundness.complete_graph_vdb_idxs.contains(&vdb_idx);
-                    let full_complete_graph = self.request.complete_graph == Some(true);
+                    let full_complete_graph = self.request.graph.complete_graph == Some(true);
                     let include_vdb_bdeps = self.include_vdb_bdeps();
                     let binding_idxs = self.vdb_bindings_by_idx.get(&vdb_idx);
 
@@ -752,7 +755,7 @@ impl PortageProvider<'_> {
         }
         let is_root = branches[0].1.is_none();
         let mut changed_targets: HashSet<String> = HashSet::new();
-        if self.request.changed_slot {
+        if self.request.upgrade.changed_slot {
             let vdb_slots: Vec<String> = self
                 .vdb_indices_for_cpn(&atom.cpn)
                 .iter()

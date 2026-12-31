@@ -209,10 +209,10 @@ impl Issue12Fixture {
 
     fn world_req(&self) -> mortis_plan::ResolveRequest {
         let mut r = req(&["@world"]);
-        r.update = true;
-        r.deep = true;
-        r.newuse = true;
-        r.dynamic_deps = true;
+        r.upgrade.update = true;
+        r.upgrade.deep = true;
+        r.upgrade.newuse = true;
+        r.graph.dynamic_deps = true;
         r
     }
 
@@ -348,7 +348,7 @@ fn issue12_stage2_catches_deep_transitive_and_kept_vdb_edited_ebuilds() {
     let engine = fx.engine_with(Arc::clone(&hydrator));
     let (mut data, load_ms) = engine.load_data().unwrap();
     let mut r_top = req(&["app-misc/top"]);
-    r_top.dynamic_deps = true;
+    r_top.graph.dynamic_deps = true;
     let plan_top = engine.resolve_with_hydration(&mut data, &r_top, load_ms);
     assert!(plan_top.is_resolved(), "{:?}", plan_top.conflict);
     assert_eq!(cpvs(&plan_top), ["app-misc/top-1.0"]);
@@ -366,11 +366,11 @@ fn issue12_stage2_catches_deep_transitive_and_kept_vdb_edited_ebuilds() {
     let engine_b = fx.engine_with(Arc::clone(&hydrator_b));
     let (mut data_b, load_ms_b) = engine_b.load_data().unwrap();
     let mut r_ff = req(&["media-video/ffmpeg"]);
-    r_ff.dynamic_deps = true;
+    r_ff.graph.dynamic_deps = true;
     // Portage M1 (`depgraph.py:8667-8673`): same-version reinstall without explicit
     // USE change does not trigger `complete_if_new_use` via implicit `ARCH` flags;
     // enable `--complete-graph=y` so Part B intentionally exercises `rdep_guard`.
-    r_ff.complete_graph = Some(true);
+    r_ff.graph.complete_graph = Some(true);
     let plan_ff = engine_b.resolve_with_hydration(&mut data_b, &r_ff, load_ms_b);
     assert!(plan_ff.is_resolved(), "{:?}", plan_ff.conflict);
     assert_eq!(cpvs(&plan_ff), ["media-video/ffmpeg-9.1"]);

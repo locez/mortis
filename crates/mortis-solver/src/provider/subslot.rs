@@ -433,7 +433,7 @@ impl PortageProvider<'_> {
         expr: &mut DepExpr<DepAtom>,
     ) {
         rewrite_dep_expr(updates, expr);
-        if self.request.ignore_built_slot_operator_deps {
+        if self.request.upgrade.ignore_built_slot_operator_deps {
             strip_built_slot_operator_deps(expr);
         }
     }
@@ -487,8 +487,8 @@ impl PortageProvider<'_> {
         };
         let is_selective = self.is_selective();
         let want_new_slot = self.rebuild_if_new_slot
-            && self.request.update
-            && self.request.deep
+            && self.request.upgrade.update
+            && self.request.upgrade.deep
             && self.vdb_within_deep_limit(vdb_idx);
         for &bi in binding_idxs {
             let b = &self.subslot_bindings[bi];
@@ -499,17 +499,17 @@ impl PortageProvider<'_> {
                 br.iter().any(|dep| {
                     let dep_key = (dep.dep_cpn.clone(), dep.dep_slot.clone());
                     let same_slot_pending = dep.has_other_subslot && {
-                        let has_rebuild_flag = self.request.update
-                            || self.request.newrepo
-                            || self.request.newuse
-                            || self.request.changed_use
-                            || self.request.changed_deps
-                            || self.request.changed_slot
+                        let has_rebuild_flag = self.request.upgrade.update
+                            || self.request.upgrade.newrepo
+                            || self.request.upgrade.newuse
+                            || self.request.upgrade.changed_use
+                            || self.request.upgrade.changed_deps
+                            || self.request.upgrade.changed_slot
                             || self.rebuilt_binaries_enabled();
-                        let in_dep_scope = (self.request.deep
+                        let in_dep_scope = (self.request.upgrade.deep
                             && self.slot_within_deep_limit(&dep.dep_cpn, &dep.dep_slot))
                             || self.root_target_slots.contains(&dep_key);
-                        let dep_will_upgrade = self.request.empty_tree
+                        let dep_will_upgrade = self.request.upgrade.empty_tree
                             || self.preserved_slots.contains(&dep_key)
                             || (!is_selective && self.reinstall_target_slots.contains(&dep_key))
                             || (has_rebuild_flag && in_dep_scope);

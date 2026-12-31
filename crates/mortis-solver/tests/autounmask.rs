@@ -11,7 +11,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use common::{EcoBuilder, cpvs, req};
-use mortis_plan::{ConfigChange, ConflictReason, LicenseAlternative, ResolveRequest};
+use mortis_plan::{
+    AutounmaskPolicy, ConfigChange, ConflictReason, LicenseAlternative, ResolveRequest,
+};
 use mortis_solver::{Engine, SolverConfig};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -29,7 +31,10 @@ fn fresh_tempdir(tag: &str) -> std::path::PathBuf {
 
 fn req_no_license(targets: &[&str]) -> ResolveRequest {
     ResolveRequest {
-        autounmask_license: Some(false),
+        autounmask: AutounmaskPolicy {
+            allow_license: Some(false),
+            ..Default::default()
+        },
         ..req(targets)
     }
 }
@@ -1014,9 +1019,9 @@ fn usepkgonly_mixed_unsat_blocker_with_unblocked_binpkg_replacement_stays_fixabl
         eco
     };
     let mut r = req(&["app-misc/top"]);
-    r.oneshot = true;
-    r.usepkg = true;
-    r.usepkgonly = true;
+    r.selection.oneshot = true;
+    r.binpkg.usepkg = true;
+    r.binpkg.usepkgonly = true;
 
     let c = Engine::resolve_loaded(&build().build(), &r)
         .conflict

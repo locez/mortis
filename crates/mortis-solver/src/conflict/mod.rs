@@ -564,7 +564,7 @@ pub(crate) fn build_conflict_report(
         acc.hints.insert(slot_hint);
     }
 
-    let verbose_extra = if provider.request.verbose_conflicts {
+    let verbose_extra = if provider.request.graph.verbose_conflicts {
         format_verbose_conflict_details(&graph, provider, root_reqs)
     } else {
         String::new()
@@ -696,7 +696,7 @@ fn finalize_conflict_report(
         .collect();
 
     let reason = acc.primary_reason();
-    let verbose = provider.request.verbose_conflicts;
+    let verbose = provider.request.graph.verbose_conflicts;
     let humanized = humanize_explanation(raw_explanation);
     let (summary, mut explanation) =
         summarize_and_dedup(reason, &acc.summary_subjects, &humanized, verbose);

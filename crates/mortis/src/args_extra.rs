@@ -812,7 +812,9 @@ mod tests {
         let PlanInput::Native { request: r1, .. } = f1.plan else {
             panic!("expected Native fetch plan");
         };
-        assert!(r1.update && r1.deep && r1.newuse && r1.targets == ["@world"]);
+        assert!(
+            r1.upgrade.update && r1.upgrade.deep && r1.upgrade.newuse && r1.targets == ["@world"]
+        );
 
         let Command::Fetch(f2) =
             parse_line("-f -j4 -p --exclude dev-lang/rust -uDN @world").unwrap()
@@ -823,7 +825,12 @@ mod tests {
         let PlanInput::Native { request: r2, .. } = f2.plan else {
             panic!("expected Native fetch plan");
         };
-        assert!(r2.update && r2.deep && r2.newuse && r2.exclude == ["dev-lang/rust"]);
+        assert!(
+            r2.upgrade.update
+                && r2.upgrade.deep
+                && r2.upgrade.newuse
+                && r2.selection.exclude == ["dev-lang/rust"]
+        );
 
         let Command::Fetch(f3) = parse_line("-fuDNj6 --json --dry-run @world").unwrap() else {
             panic!("expected Fetch");
@@ -836,7 +843,7 @@ mod tests {
         let PlanInput::Native { request: r4, .. } = f4.plan else {
             panic!("expected Native fetch plan");
         };
-        assert!(r4.getbinpkg && r4.usepkg);
+        assert!(r4.binpkg.getbinpkg && r4.binpkg.usepkg);
 
         assert_eq!(
             parse_line("-f --help").unwrap(),
@@ -873,14 +880,14 @@ mod tests {
             panic!("expected Resolve");
         };
         assert_eq!(
-            r.request.exclude,
+            r.request.selection.exclude,
             ["dev-lang/rust", "sys-kernel/gentoo-sources", "app-misc/foo"]
         );
-        assert_eq!(r.request.usepkg_exclude, ["sys-apps/*"]);
-        assert_eq!(r.request.usepkg_include, ["dev-libs/bar"]);
-        assert_eq!(r.request.getbinpkg_exclude, ["net-misc/curl"]);
-        assert_eq!(r.request.getbinpkg_include, ["dev-util/*"]);
-        assert_eq!(r.request.usepkg_exclude_live, Some(true));
+        assert_eq!(r.request.selection.usepkg_exclude, ["sys-apps/*"]);
+        assert_eq!(r.request.selection.usepkg_include, ["dev-libs/bar"]);
+        assert_eq!(r.request.selection.getbinpkg_exclude, ["net-misc/curl"]);
+        assert_eq!(r.request.selection.getbinpkg_include, ["dev-util/*"]);
+        assert_eq!(r.request.selection.usepkg_exclude_live, Some(true));
         assert!(r.explicit.usepkg_exclude_live);
 
         // Bare `--usepkg-exclude-live` defaults to `true`; `=n` sets `false`.
@@ -890,14 +897,14 @@ mod tests {
         .unwrap() else {
             panic!("expected Weave");
         };
-        assert_eq!(w.request.exclude, ["dev-lang/rust"]);
-        assert_eq!(w.request.getbinpkg_exclude, ["foo"]);
-        assert_eq!(w.request.usepkg_exclude_live, Some(true));
+        assert_eq!(w.request.selection.exclude, ["dev-lang/rust"]);
+        assert_eq!(w.request.selection.getbinpkg_exclude, ["foo"]);
+        assert_eq!(w.request.selection.usepkg_exclude_live, Some(true));
 
         let Command::Weave(wn) = parse_line("weave --usepkg-exclude-live=n @world").unwrap() else {
             panic!("expected Weave");
         };
-        assert_eq!(wn.request.usepkg_exclude_live, Some(false));
+        assert_eq!(wn.request.selection.usepkg_exclude_live, Some(false));
 
         // `fetch` merges pre-emerge_args and post-emerge_args filters in order.
         let Command::Fetch(f) = parse_line(
@@ -914,9 +921,9 @@ mod tests {
         else {
             panic!("expected Native fetch");
         };
-        assert_eq!(freq.exclude, ["first/a", "second/b"]);
-        assert_eq!(freq.usepkg_include, ["inc/c"]);
-        assert_eq!(freq.usepkg_exclude_live, Some(false));
+        assert_eq!(freq.selection.exclude, ["first/a", "second/b"]);
+        assert_eq!(freq.selection.usepkg_include, ["inc/c"]);
+        assert_eq!(freq.selection.usepkg_exclude_live, Some(false));
         assert!(fexp.usepkg_exclude_live);
 
         // Non-empty atom validation and `--plan` conflict rejection.

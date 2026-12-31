@@ -57,9 +57,9 @@ fn deep_update_tightens_multislot_union_regardless_of_decision_order() {
     //     VDB `tool-1.0:1` before `libtool-2.0`'s `>=dev-build/tool-1.0:*`.
     //     Tightening must still install `tool-2.0:2` [NS] and its dep `tool-wrap-2.0`.
     let mut r_world = req(&["@world"]);
-    r_world.update = true;
-    r_world.deep = true;
-    r_world.with_bdeps = Some(false);
+    r_world.upgrade.update = true;
+    r_world.upgrade.deep = true;
+    r_world.graph.with_bdeps = Some(false);
     let plan_world = Engine::resolve_loaded(&data, &r_world);
     assert!(plan_world.is_resolved(), "{:?}", plan_world.conflict);
     let got_world = cpvs(&plan_world);
@@ -88,10 +88,10 @@ fn deep_update_tightens_multislot_union_regardless_of_decision_order() {
         (&["dev-build/libtool", "app-misc/app"][..], Some(false)),
     ] {
         let mut r = req(targets);
-        r.oneshot = true;
-        r.update = true;
-        r.deep = true;
-        r.with_bdeps = bdeps;
+        r.selection.oneshot = true;
+        r.upgrade.update = true;
+        r.upgrade.deep = true;
+        r.graph.with_bdeps = bdeps;
         let plan = Engine::resolve_loaded(&data, &r);
         assert!(plan.is_resolved(), "{:?}", plan.conflict);
         let got = cpvs(&plan);
@@ -113,9 +113,9 @@ fn multislot_union_tightening_falls_back_cleanly_when_higher_slot_blocked() {
     let data = eco.build();
 
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
-    r.with_bdeps = Some(false);
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
+    r.graph.with_bdeps = Some(false);
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     let got = cpvs(&plan);
@@ -150,11 +150,11 @@ fn multislot_union_respects_cli_exclude_on_installed_vdb() {
 
     // (1) `--exclude dev-build/tool` excludes repo `tool-2.0` and keeps VDB `tool-1.0:1`.
     let mut r_all = req(&["dev-libs/elfutils"]);
-    r_all.oneshot = true;
-    r_all.update = true;
-    r_all.deep = true;
-    r_all.with_bdeps = Some(false);
-    r_all.exclude = vec!["dev-build/tool".into()];
+    r_all.selection.oneshot = true;
+    r_all.upgrade.update = true;
+    r_all.upgrade.deep = true;
+    r_all.graph.with_bdeps = Some(false);
+    r_all.selection.exclude = vec!["dev-build/tool".into()];
     let p_all = Engine::resolve_loaded(&data, &r_all);
     assert!(p_all.is_resolved(), "{:?}", p_all.conflict);
     assert!(
@@ -179,10 +179,10 @@ fn multislot_union_respects_cli_exclude_on_installed_vdb() {
     let data_slot = eco_slot.build();
 
     let mut r_slot = req(&["dev-build/consumer"]);
-    r_slot.oneshot = true;
-    r_slot.update = true;
-    r_slot.deep = true;
-    r_slot.exclude = vec!["dev-build/tool:1".into()];
+    r_slot.selection.oneshot = true;
+    r_slot.upgrade.update = true;
+    r_slot.upgrade.deep = true;
+    r_slot.selection.exclude = vec!["dev-build/tool:1".into()];
     let p_slot = Engine::resolve_loaded(&data_slot, &r_slot);
     assert!(p_slot.is_resolved(), "{:?}", p_slot.conflict);
     assert_eq!(
@@ -200,9 +200,9 @@ fn non_deep_update_keeps_installed_slot_for_deps_while_upgrading_root_target() {
     // (1) Non-deep `-u1 dev-build/libtool`: `tool` is a depth-1 dep (not a root target),
     //     so installed `tool-1.0:1` is kept (matches `emerge -pv -u1 dev-build/libtool`).
     let mut r_dep = req(&["dev-build/libtool"]);
-    r_dep.oneshot = true;
-    r_dep.update = true;
-    r_dep.deep = false;
+    r_dep.selection.oneshot = true;
+    r_dep.upgrade.update = true;
+    r_dep.upgrade.deep = false;
     let p_dep = Engine::resolve_loaded(&data, &r_dep);
     assert!(p_dep.is_resolved(), "{:?}", p_dep.conflict);
     assert_eq!(
@@ -215,9 +215,9 @@ fn non_deep_update_keeps_installed_slot_for_deps_while_upgrading_root_target() {
     // (2) Non-deep `-u1 dev-build/tool`: `tool` IS a root target, so it installs
     //     newer slot `tool-2.0:2` [NS] (matches `emerge -pv -u1 dev-build/tool`).
     let mut r_root = req(&["dev-build/tool"]);
-    r_root.oneshot = true;
-    r_root.update = true;
-    r_root.deep = false;
+    r_root.selection.oneshot = true;
+    r_root.upgrade.update = true;
+    r_root.upgrade.deep = false;
     let p_root = Engine::resolve_loaded(&data, &r_root);
     assert!(p_root.is_resolved(), "{:?}", p_root.conflict);
     let got_root = cpvs(&p_root);
@@ -246,11 +246,11 @@ fn multislot_union_preserves_older_slot_rebuilt_binaries_ns_refusal() {
     let data = eco.build();
 
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
-    r.newuse = true;
-    r.usepkg = true;
-    r.usepkgonly = true;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
+    r.upgrade.newuse = true;
+    r.binpkg.usepkg = true;
+    r.binpkg.usepkgonly = true;
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     assert!(
@@ -276,9 +276,9 @@ fn multislot_union_preserves_changed_slot_target_priority() {
     let data = eco.build();
 
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
-    r.changed_slot = true;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
+    r.upgrade.changed_slot = true;
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     assert_eq!(
@@ -324,8 +324,8 @@ fn multislot_union_shared_blocked_atom_does_not_starve_later_atoms() {
     let data = eco.build();
 
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     let got = cpvs(&plan);

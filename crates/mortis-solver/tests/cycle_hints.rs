@@ -494,7 +494,7 @@ fn graph_verification_ranks_full_scc_breakers_rejects_chords_and_handles_anyof_a
     eco_blk.repo("cat/a-2.0").rdepend("!!<cat/b-2.0");
     eco_blk.repo("cat/b-2.0").depend("cat/a");
     let mut r = req(&["cat/a", "cat/b"]);
-    r.update = true;
+    r.upgrade.update = true;
     let plan_blk = Engine::resolve_loaded(&eco_blk.build(), &r);
     assert_eq!(plan_blk.status, ResolveStatus::Unsat);
     let c_blk = plan_blk.conflict.unwrap();

@@ -113,8 +113,20 @@ fn myopts_serializes_active_flags_explicit_false_and_omits_ephemeral_ui_flags() 
         Some(&json!(["sys-apps/baz"]))
     );
     assert_eq!(opts.get("--getbinpkg-include"), Some(&json!(["*/*"])));
-    for ephemeral in EPHEMERAL_OPTS {
-        assert!(!opts.contains_key(*ephemeral), "leaked {ephemeral}");
+    for ephemeral in [
+        "--ask",
+        "--color",
+        "--skipfirst",
+        "--tree",
+        "--pretend",
+        "--resume",
+        "--dry-run",
+        "--verbose",
+        "--verbose-conflicts",
+        "--quiet",
+    ] {
+        assert!(is_ephemeral_myopt(ephemeral), "not ephemeral: {ephemeral}");
+        assert!(!opts.contains_key(ephemeral), "leaked {ephemeral}");
     }
 
     // Explicit `false` booleans (`--usepkg=n --keep-going=n`) are serialized
@@ -158,27 +170,30 @@ fn restore_myopts_beats_emerge_default_opts_and_yields_to_explicit_cli() {
     // Simulate `cold_start_writable` replaying EMERGE_DEFAULT_OPTS BEFORE restore_myopts.
     let baseline = parse_weave(&["--resume"]);
     let mut resumed = default_opts::replay_weave_defaults(&baseline, &cfg, false);
-    assert!(resumed.request.usepkg);
+    assert!(resumed.request.binpkg.usepkg);
     assert!(resumed.exec.keep_going);
-    assert_eq!(resumed.request.exclude, vec!["dev-libs/default"]);
+    assert_eq!(resumed.request.selection.exclude, vec!["dev-libs/default"]);
 
     restore_myopts(&mut resumed, &myopts);
     // Saved myopts MUST win over EMERGE_DEFAULT_OPTS (both explicit false and lists).
-    assert!(!resumed.request.usepkg);
+    assert!(!resumed.request.binpkg.usepkg);
     assert!(!resumed.exec.keep_going);
-    assert_eq!(resumed.request.exclude, vec!["dev-libs/saved"]);
-    assert_eq!(resumed.request.usepkg_exclude, vec!["dev-libs/savedpkg"]);
-    assert!(resumed.request.update);
-    assert!(resumed.request.oneshot);
+    assert_eq!(resumed.request.selection.exclude, vec!["dev-libs/saved"]);
+    assert_eq!(
+        resumed.request.selection.usepkg_exclude,
+        vec!["dev-libs/savedpkg"]
+    );
+    assert!(resumed.request.upgrade.update);
+    assert!(resumed.request.selection.oneshot);
     assert!(resumed.exec.oneshot);
-    assert!(resumed.request.changed_use);
-    assert!(resumed.request.newrepo);
-    assert!(resumed.request.changed_deps);
-    assert_eq!(resumed.request.complete_graph, Some(true));
-    assert_eq!(resumed.request.selective, Some(false));
-    assert_eq!(resumed.request.with_bdeps, Some(true));
+    assert!(resumed.request.upgrade.changed_use);
+    assert!(resumed.request.upgrade.newrepo);
+    assert!(resumed.request.upgrade.changed_deps);
+    assert_eq!(resumed.request.graph.complete_graph, Some(true));
+    assert_eq!(resumed.request.selection.selective, Some(false));
+    assert_eq!(resumed.request.graph.with_bdeps, Some(true));
     assert!(!resumed.ask && !resumed.tree && !resumed.skipfirst);
-    assert!(!resumed.request.verbose_conflicts && resumed.backtrack.is_none());
+    assert!(!resumed.request.graph.verbose_conflicts && resumed.backtrack.is_none());
 
     // Explicit `--resume` CLI flags still take highest precedence over saved myopts.
     let cli_base = parse_weave(&[
@@ -193,11 +208,11 @@ fn restore_myopts_beats_emerge_default_opts_and_yields_to_explicit_cli() {
     myopts.insert("--dynamic-deps".to_owned(), json!("n"));
     restore_myopts(&mut overridden, &myopts);
     assert!(overridden.exec.keep_going);
-    assert!(overridden.request.usepkg);
-    assert!(overridden.request.dynamic_deps);
-    assert_eq!(overridden.request.with_bdeps, Some(false));
+    assert!(overridden.request.binpkg.usepkg);
+    assert!(overridden.request.graph.dynamic_deps);
+    assert_eq!(overridden.request.graph.with_bdeps, Some(false));
     assert_eq!(
-        overridden.request.exclude,
+        overridden.request.selection.exclude,
         vec!["dev-libs/default", "dev-libs/cli"]
     );
 }
@@ -404,7 +419,7 @@ fn w2_myopts_round_trip_finite_deep_getbinpkg_n_and_new_solver_flags() {
         Some(&json!(["sys-kernel/*"]))
     );
     for k in opts.keys() {
-        assert!(MANAGED_MYOPT_KEYS.contains(&k.as_str()), "unmanaged {k}");
+        assert!(is_managed_myopt_key(k), "unmanaged {k}");
     }
 
     // An inherited `EMERGE_DEFAULT_OPTS="--getbinpkg=n"` is persisted too.
@@ -419,14 +434,14 @@ fn w2_myopts_round_trip_finite_deep_getbinpkg_n_and_new_solver_flags() {
     let mut resumed = parse_weave(&["--resume"]);
     restore_myopts(&mut resumed, &opts);
     let r = &resumed.request;
-    assert!(r.deep && r.deep_limit == Some(2));
-    assert!(r.no_getbinpkg && !r.getbinpkg);
-    assert_eq!(r.with_bdeps_auto, Some(false));
-    assert_eq!(r.rebuild_if_new_slot, Some(false));
-    assert_eq!(r.binpkg_respect_user_patches, Some(false));
-    assert!(r.ignore_built_slot_operator_deps);
-    assert_eq!(r.rebuilt_binaries_timestamp, Some(42));
-    assert_eq!(r.buildpkg_exclude, vec!["sys-kernel/*"]);
+    assert!(r.upgrade.deep && r.upgrade.deep_limit == Some(2));
+    assert!(r.binpkg.no_getbinpkg && !r.binpkg.getbinpkg);
+    assert_eq!(r.graph.with_bdeps_auto, Some(false));
+    assert_eq!(r.upgrade.rebuild_if_new_slot, Some(false));
+    assert_eq!(r.binpkg.binpkg_respect_user_patches, Some(false));
+    assert!(r.upgrade.ignore_built_slot_operator_deps);
+    assert_eq!(r.binpkg.rebuilt_binaries_timestamp, Some(42));
+    assert_eq!(r.selection.buildpkg_exclude, vec!["sys-kernel/*"]);
 
     // Explicit `--resume -D` keeps unlimited deep over a saved finite depth;
     // `--select: "n"` in Portage myopts maps to oneshot.
@@ -434,5 +449,69 @@ fn w2_myopts_round_trip_finite_deep_getbinpkg_n_and_new_solver_flags() {
     let mut with_select = opts.clone();
     with_select.insert("--select".to_owned(), json!("n"));
     restore_myopts(&mut cli, &with_select);
-    assert!(cli.request.deep && cli.request.deep_limit.is_none() && cli.request.oneshot);
+    assert!(
+        cli.request.upgrade.deep
+            && cli.request.upgrade.deep_limit.is_none()
+            && cli.request.selection.oneshot
+    );
+}
+
+#[test]
+fn unified_flag_table_persisted_myopts_all_have_bindings_and_round_trip() {
+    use crate::flag_spec::{MyoptFormat, persisted_myopt_specs};
+
+    let mut count = 0usize;
+    for (spec, fmt) in persisted_myopt_specs() {
+        count += 1;
+        assert!(
+            spec.binding.is_some(),
+            "persisted myopt --{} must have a declarative OptBinding",
+            spec.long
+        );
+        let key = format!("--{}", spec.long);
+        assert!(is_managed_myopt_key(&key), "{key} must be managed");
+        assert!(!is_ephemeral_myopt(&key), "{key} must not be ephemeral");
+
+        // Construct a canonical active CLI invocation for this flag and verify
+        // myopts serialization + restore round-trip.
+        let tok = match fmt {
+            MyoptFormat::Bool | MyoptFormat::OptBoolPortage => format!("--{}", spec.long),
+            MyoptFormat::OptYn | MyoptFormat::AlwaysYn => format!("--{}=n", spec.long),
+            MyoptFormat::Deep => "--deep=3".to_owned(),
+            MyoptFormat::OptU64 => format!("--{}=99", spec.long),
+            MyoptFormat::AtomList => format!("--{}=dev-libs/demo", spec.long),
+        };
+        let parsed = parse_weave(&["weave", &tok, "@world"]);
+        let saved = myopts_from_weave_args(&parsed.request, &parsed.exec, &parsed.explicit);
+        assert!(
+            saved.contains_key(&key),
+            "expected {key} in saved myopts for {tok}: {saved:?}"
+        );
+        let mut restored = parse_weave(&["--resume"]);
+        restore_myopts(&mut restored, &saved);
+        assert_eq!(
+            restored.request.selection, parsed.request.selection,
+            "selection mismatch on {tok}"
+        );
+        assert_eq!(
+            restored.request.upgrade, parsed.request.upgrade,
+            "upgrade mismatch on {tok}"
+        );
+        assert_eq!(
+            restored.request.binpkg, parsed.request.binpkg,
+            "binpkg mismatch on {tok}"
+        );
+        assert_eq!(
+            restored.request.graph, parsed.request.graph,
+            "graph mismatch on {tok}"
+        );
+        assert_eq!(
+            restored.exec.keep_going, parsed.exec.keep_going,
+            "keep_going mismatch on {tok}"
+        );
+    }
+    assert!(
+        count >= 30,
+        "expected full persisted myopts table, got {count}"
+    );
 }

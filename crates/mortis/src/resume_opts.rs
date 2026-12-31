@@ -1,5 +1,5 @@
 //! Bidirectional Portage 3.0.83 `mtimedb["resume"]["myopts"]` serialization
-//! and restoration for `mortis --resume`.
+//! and restoration for `mortis --resume`, driven by `flag_defs::FLAGS`.
 //!
 //! Ephemeral UI/mode flags (`--ask`, `--color`, `--skipfirst`, `--tree`,
 //! `--pretend`, `--resume`, `--dry-run`, `--verbose`, `--quiet`) are never
@@ -18,71 +18,8 @@ use serde_json::Value;
 use crate::args::WeaveArgs;
 use crate::completions::{split_atom_op, split_pf};
 use crate::default_opts::ExplicitFlags;
-
-/// Managed `mtimedb["resume"]["myopts"]` keys owned by this module (including
-/// ephemeral UI flags that must never be copied from stale `myopts`).
-pub(super) const MANAGED_MYOPT_KEYS: &[&str] = &[
-    "--update",
-    "--deep",
-    "--newuse",
-    "--newrepo",
-    "--changed-use",
-    "--changed-deps",
-    "--complete-graph",
-    "--selective",
-    "--reinstall",
-    "--oneshot",
-    "--emptytree",
-    "--noreplace",
-    "--changed-slot",
-    "--usepkg",
-    "--getbinpkg",
-    "--usepkgonly",
-    "--getbinpkgonly",
-    "--keep-going",
-    "--with-bdeps",
-    "--with-bdeps-auto",
-    "--dynamic-deps",
-    "--rebuilt-binaries",
-    "--binpkg-changed-deps",
-    "--binpkg-respect-use",
-    "--rebuilt-binaries-timestamp",
-    "--binpkg-respect-user-patches",
-    "--rebuild-if-new-slot",
-    "--ignore-built-slot-operator-deps",
-    "--usepkg-exclude-live",
-    "--exclude",
-    "--usepkg-exclude",
-    "--usepkg-include",
-    "--getbinpkg-exclude",
-    "--getbinpkg-include",
-    "--buildpkg-exclude",
-    "--ask",
-    "--color",
-    "--skipfirst",
-    "--tree",
-    "--pretend",
-    "--resume",
-    "--dry-run",
-    "--verbose",
-    "--verbose-conflicts",
-    "--quiet",
-];
-
-/// Ephemeral flags omitted when writing `myopts` and ignored when restoring
-/// `myopts` from `mtimedb` (matching Portage `_emerge/actions.py`).
-const EPHEMERAL_OPTS: &[&str] = &[
-    "--ask",
-    "--color",
-    "--skipfirst",
-    "--tree",
-    "--pretend",
-    "--resume",
-    "--dry-run",
-    "--verbose",
-    "--verbose-conflicts",
-    "--quiet",
-];
+use crate::flag_spec::apply::{BinpkgLocks, encode_myopt, parse_json_bool, restore_myopt};
+use crate::flag_spec::{self, is_ephemeral_myopt, is_managed_myopt, persisted_myopt_specs};
 
 /// Serializes active [`ResolveRequest`] and [`ExecOptions`] flags into Portage
 /// 3.0.83-compatible `mtimedb["resume"]["myopts"]` entries, omitting ephemeral
@@ -94,91 +31,13 @@ pub(super) fn myopts_from_weave_args(
     explicit: &ExplicitFlags,
 ) -> BTreeMap<String, Value> {
     let mut map = BTreeMap::new();
-    let mut record_bool = |key: &str, val: bool, was_explicit: bool| {
-        if val {
-            map.insert(key.to_owned(), Value::Bool(true));
-        } else if was_explicit {
-            map.insert(key.to_owned(), yn_val(false));
+    for (spec, fmt) in persisted_myopt_specs() {
+        if let Some(binding) = spec.binding
+            && let Some(val) = encode_myopt(spec, binding, fmt, req, exec, explicit)
+        {
+            map.insert(format!("--{}", spec.long), val);
         }
-    };
-    record_bool("--update", req.update, explicit.update);
-    record_bool(
-        "--deep",
-        req.deep && req.deep_limit.is_none(),
-        explicit.deep,
-    );
-    record_bool("--newuse", req.newuse, explicit.newuse);
-    record_bool("--newrepo", req.newrepo, explicit.newrepo);
-    record_bool("--changed-use", req.changed_use, explicit.changed_use);
-    record_bool("--changed-deps", req.changed_deps, explicit.changed_deps);
-    record_bool("--oneshot", req.oneshot || exec.oneshot, explicit.oneshot);
-    record_bool("--emptytree", req.empty_tree, explicit.empty_tree);
-    record_bool("--noreplace", req.noreplace, explicit.noreplace);
-    record_bool("--changed-slot", req.changed_slot, explicit.changed_slot);
-    record_bool("--usepkg", req.usepkg, explicit.usepkg);
-    record_bool(
-        "--getbinpkg",
-        req.getbinpkg,
-        explicit.getbinpkg || req.no_getbinpkg,
-    );
-    record_bool("--usepkgonly", req.usepkgonly, explicit.usepkgonly);
-    record_bool(
-        "--getbinpkgonly",
-        req.usepkgonly && req.getbinpkg,
-        explicit.getbinpkgonly,
-    );
-    record_bool("--keep-going", exec.keep_going, explicit.keep_going);
-    record_bool(
-        "--ignore-built-slot-operator-deps",
-        req.ignore_built_slot_operator_deps,
-        explicit.ignore_built_slot_operator_deps,
-    );
-    // Portage stores finite `--deep=<N>` as an integer (`_emerge/main.py:1039-1054`).
-    if req.deep
-        && let Some(n) = req.deep_limit
-    {
-        map.insert("--deep".to_owned(), Value::from(n));
     }
-    if let Some(ts) = req.rebuilt_binaries_timestamp {
-        map.insert("--rebuilt-binaries-timestamp".to_owned(), Value::from(ts));
-    }
-    if let Some(b) = req.binpkg_respect_user_patches {
-        map.insert("--binpkg-respect-user-patches".to_owned(), yn_val(b));
-    }
-    if let Some(b) = req.rebuild_if_new_slot {
-        map.insert("--rebuild-if-new-slot".to_owned(), yn_val(b));
-    }
-    if let Some(b) = req.complete_graph {
-        map.insert("--complete-graph".to_owned(), opt_bool_portage_val(b));
-    }
-    if let Some(b) = req.selective {
-        map.insert("--selective".to_owned(), opt_bool_portage_val(b));
-    }
-    if let Some(b) = req.with_bdeps {
-        map.insert("--with-bdeps".to_owned(), yn_val(b));
-    }
-    if let Some(b) = req.with_bdeps_auto {
-        map.insert("--with-bdeps-auto".to_owned(), yn_val(b));
-    }
-    map.insert("--dynamic-deps".to_owned(), yn_val(req.dynamic_deps));
-    if let Some(b) = req.rebuilt_binaries {
-        map.insert("--rebuilt-binaries".to_owned(), opt_bool_portage_val(b));
-    }
-    if let Some(b) = req.binpkg_changed_deps {
-        map.insert("--binpkg-changed-deps".to_owned(), yn_val(b));
-    }
-    if let Some(b) = req.binpkg_respect_use {
-        map.insert("--binpkg-respect-use".to_owned(), yn_val(b));
-    }
-    if let Some(b) = req.usepkg_exclude_live {
-        map.insert("--usepkg-exclude-live".to_owned(), opt_bool_portage_val(b));
-    }
-    insert_atom_list(&mut map, "--exclude", &req.exclude);
-    insert_atom_list(&mut map, "--usepkg-exclude", &req.usepkg_exclude);
-    insert_atom_list(&mut map, "--usepkg-include", &req.usepkg_include);
-    insert_atom_list(&mut map, "--getbinpkg-exclude", &req.getbinpkg_exclude);
-    insert_atom_list(&mut map, "--getbinpkg-include", &req.getbinpkg_include);
-    insert_atom_list(&mut map, "--buildpkg-exclude", &req.buildpkg_exclude);
     map
 }
 
@@ -191,306 +50,36 @@ pub(super) fn restore_myopts(args: &mut WeaveArgs, myopts: &BTreeMap<String, Val
     let locks = BinpkgLocks::from_state(&args.request, explicit);
 
     for (key, val) in myopts {
-        if EPHEMERAL_OPTS.contains(&key.as_str()) {
+        if is_ephemeral_myopt(key) {
             continue;
         }
-        match key.as_str() {
-            "--update" if !explicit.update => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.update = b;
-                }
+        // Portage 3.0.83 stores `-U` / `--changed-use` as `--reinstall: "changed-use"`.
+        if key == "--reinstall" {
+            if !explicit.changed_use && val.as_str() == Some("changed-use") {
+                args.request.upgrade.changed_use = true;
             }
-            "--deep" if !explicit.deep => {
-                if let Some(n) = val.as_u64().and_then(|n| usize::try_from(n).ok()) {
-                    args.request.deep = n > 0;
-                    args.request.deep_limit = (n > 0).then_some(n);
-                } else if let Some(b) = parse_opt_bool(val) {
-                    args.request.deep = b;
-                    args.request.deep_limit = None;
-                }
-            }
-            "--newuse" if !explicit.newuse => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.newuse = b;
-                }
-            }
-            "--newrepo" if !explicit.newrepo => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.newrepo = b;
-                }
-            }
-            "--changed-use" if !explicit.changed_use => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.changed_use = b;
-                }
-            }
-            "--changed-deps" if !explicit.changed_deps => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.changed_deps = b;
-                }
-            }
-            "--complete-graph" if !explicit.complete_graph => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.complete_graph = Some(b);
-                }
-            }
-            "--selective" if !explicit.selective => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.selective = Some(b);
-                }
-            }
-            // Portage 3.0.83 stores `-U` / `--changed-use` as `--reinstall: "changed-use"`.
-            "--reinstall" if !explicit.changed_use => {
-                if val.as_str() == Some("changed-use") {
-                    args.request.changed_use = true;
-                }
-            }
-            "--oneshot" if !explicit.oneshot => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.oneshot = b;
-                }
-            }
-            "--select" if !explicit.oneshot => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.oneshot = !b;
-                }
-            }
-            "--emptytree" if !explicit.empty_tree => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.empty_tree = b;
-                }
-            }
-            "--noreplace" if !explicit.noreplace => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.noreplace = b;
-                }
-            }
-            "--changed-slot" if !explicit.changed_slot => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.changed_slot = b;
-                }
-            }
-            "--usepkg" if !explicit.usepkg => {
-                if let Some(on) = parse_opt_bool(val) {
-                    args.request.usepkg = on;
-                    if !on {
-                        if !explicit.getbinpkg {
-                            args.request.getbinpkg = false;
-                        }
-                        if !explicit.usepkgonly {
-                            args.request.usepkgonly = false;
-                        }
-                    }
-                }
-            }
-            "--getbinpkg" => {
-                if let Some(on) = parse_opt_bool(val) {
-                    if !on {
-                        if !explicit.getbinpkg && !explicit.getbinpkgonly {
-                            args.request.getbinpkg = false;
-                            args.request.no_getbinpkg = true;
-                        }
-                        continue;
-                    }
-                    if locks.no_usepkg || locks.no_getbinpkgonly {
-                        continue;
-                    }
-                    if !explicit.getbinpkg && !explicit.getbinpkgonly {
-                        args.request.getbinpkg = true;
-                        args.request.no_getbinpkg = false;
-                    }
-                    if !explicit.usepkg && !explicit.getbinpkgonly {
-                        args.request.usepkg = true;
-                    }
-                }
-            }
-            "--usepkgonly" => {
-                if locks.no_usepkg || locks.no_usepkgonly || locks.no_getbinpkgonly {
-                    continue;
-                }
-                if let Some(on) = parse_opt_bool(val) {
-                    if !explicit.usepkgonly && !explicit.getbinpkgonly {
-                        args.request.usepkgonly = on;
-                    }
-                    if on && !explicit.usepkg && !explicit.getbinpkgonly {
-                        args.request.usepkg = true;
-                    }
-                }
-            }
-            "--getbinpkgonly" => {
-                if locks.no_usepkg
-                    || locks.no_getbinpkg
-                    || locks.no_usepkgonly
-                    || locks.no_getbinpkgonly
-                {
-                    continue;
-                }
-                if let Some(on) = parse_opt_bool(val) {
-                    if !explicit.usepkgonly && !explicit.getbinpkgonly {
-                        args.request.usepkgonly = on;
-                    }
-                    if !explicit.getbinpkg && !explicit.getbinpkgonly {
-                        args.request.getbinpkg = on;
-                        if on {
-                            args.request.no_getbinpkg = false;
-                        }
-                    }
-                    if on && !explicit.usepkg && !explicit.getbinpkgonly {
-                        args.request.usepkg = true;
-                    }
-                }
-            }
-            "--keep-going" if !explicit.keep_going => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.exec.keep_going = b;
-                }
-            }
-            "--with-bdeps" if !explicit.with_bdeps => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.with_bdeps = Some(b);
-                }
-            }
-            "--with-bdeps-auto" if !explicit.with_bdeps_auto => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.with_bdeps_auto = Some(b);
-                }
-            }
-            "--dynamic-deps" if !explicit.dynamic_deps => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.dynamic_deps = b;
-                }
-            }
-            "--rebuilt-binaries" if !explicit.rebuilt_binaries => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.rebuilt_binaries = Some(b);
-                }
-            }
-            "--binpkg-changed-deps" if !explicit.binpkg_changed_deps => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.binpkg_changed_deps = Some(b);
-                }
-            }
-            "--rebuilt-binaries-timestamp" if !explicit.rebuilt_binaries_timestamp => {
-                args.request.rebuilt_binaries_timestamp = val.as_u64();
-            }
-            "--binpkg-respect-user-patches" if !explicit.binpkg_respect_user_patches => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.binpkg_respect_user_patches = Some(b);
-                }
-            }
-            "--rebuild-if-new-slot" if !explicit.rebuild_if_new_slot => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.rebuild_if_new_slot = Some(b);
-                }
-            }
-            "--ignore-built-slot-operator-deps" if !explicit.ignore_built_slot_operator_deps => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.ignore_built_slot_operator_deps = b;
-                }
-            }
-            "--binpkg-respect-use" if !explicit.binpkg_respect_use => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.binpkg_respect_use = Some(b);
-                }
-            }
-            "--usepkg-exclude-live" if !explicit.usepkg_exclude_live => {
-                if let Some(b) = parse_opt_bool(val) {
-                    args.request.usepkg_exclude_live = Some(b);
-                }
-            }
-            "--exclude" if !explicit.exclude => {
-                args.request.exclude = parse_opt_atoms(val);
-            }
-            "--usepkg-exclude" if !explicit.usepkg_exclude => {
-                args.request.usepkg_exclude = parse_opt_atoms(val);
-            }
-            "--usepkg-include" if !explicit.usepkg_include => {
-                args.request.usepkg_include = parse_opt_atoms(val);
-            }
-            "--getbinpkg-exclude" if !explicit.getbinpkg_exclude => {
-                args.request.getbinpkg_exclude = parse_opt_atoms(val);
-            }
-            "--getbinpkg-include" if !explicit.getbinpkg_include => {
-                args.request.getbinpkg_include = parse_opt_atoms(val);
-            }
-            "--buildpkg-exclude" if !explicit.buildpkg_exclude => {
-                args.request.buildpkg_exclude = parse_opt_atoms(val);
-            }
-            _ => {}
+            continue;
+        }
+        if let Some(binding) = flag_spec::find_resume_opt(key).and_then(|s| s.binding) {
+            restore_myopt(
+                binding,
+                val,
+                &mut args.request,
+                &mut args.exec,
+                explicit,
+                locks,
+            );
         }
     }
-    args.exec.oneshot = args.request.oneshot;
+    args.exec.oneshot = args.request.selection.oneshot;
 }
 
-/// Snapshot of explicit CLI binpkg negations so `--usepkg=n` blocks restored
-/// `--getbinpkg` / `--usepkgonly` / `--getbinpkgonly`.
-#[derive(Clone, Copy)]
-struct BinpkgLocks {
-    no_usepkg: bool,
-    no_getbinpkg: bool,
-    no_usepkgonly: bool,
-    no_getbinpkgonly: bool,
-}
-
-impl BinpkgLocks {
-    fn from_state(req: &ResolveRequest, explicit: &ExplicitFlags) -> Self {
-        Self {
-            no_usepkg: explicit.usepkg && !req.usepkg,
-            no_getbinpkg: explicit.getbinpkg && !req.getbinpkg,
-            no_usepkgonly: explicit.usepkgonly && !req.usepkgonly,
-            no_getbinpkgonly: explicit.getbinpkgonly && !req.getbinpkg && !req.usepkgonly,
-        }
-    }
-}
-
-fn yn_val(b: bool) -> Value {
-    Value::String(if b { "y" } else { "n" }.to_owned())
-}
-
-fn opt_bool_portage_val(b: bool) -> Value {
-    if b {
-        Value::Bool(true)
-    } else {
-        Value::String("n".to_owned())
-    }
-}
-
-fn insert_atom_list(map: &mut BTreeMap<String, Value>, key: &str, atoms: &[String]) {
-    if !atoms.is_empty() {
-        map.insert(
-            key.to_owned(),
-            Value::Array(atoms.iter().cloned().map(Value::String).collect()),
-        );
-    }
+pub(super) fn is_managed_myopt_key(key: &str) -> bool {
+    is_managed_myopt(key)
 }
 
 pub(super) fn is_explicit_false_bool_opt(key: &str, val: &Value) -> bool {
-    !EPHEMERAL_OPTS.contains(&key) && parse_opt_bool(val) == Some(false)
-}
-
-fn parse_opt_bool(val: &Value) -> Option<bool> {
-    match val {
-        Value::Bool(b) => Some(*b),
-        Value::String(s) => match s.as_str() {
-            "y" | "yes" | "true" | "1" => Some(true),
-            "n" | "no" | "false" | "0" => Some(false),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn parse_opt_atoms(val: &Value) -> Vec<String> {
-    match val {
-        Value::Array(items) => items
-            .iter()
-            .filter_map(Value::as_str)
-            .flat_map(|s| s.split_ascii_whitespace())
-            .map(str::to_owned)
-            .collect(),
-        Value::String(s) => s.split_ascii_whitespace().map(str::to_owned).collect(),
-        _ => Vec::new(),
-    }
+    !is_ephemeral_myopt(key) && parse_json_bool(val) == Some(false)
 }
 
 /// Fallback `--skipfirst` dependent cascade when the skipped first package

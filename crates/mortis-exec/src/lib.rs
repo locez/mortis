@@ -32,6 +32,7 @@ pub mod emerge_log;
 pub mod jobserver;
 mod native_finalize;
 pub mod native_merge;
+mod phase_env;
 mod pkgdir_index;
 mod plan_dag;
 pub mod portage_merge;

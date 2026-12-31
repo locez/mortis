@@ -139,29 +139,31 @@ impl<'a> SolveEnv<'a> {
             .map(|(cpn, set)| (cpn, set.into_iter().collect()))
             .collect();
 
-        let binpkgs_on = request.usepkg
-            || request.usepkgonly
+        let binpkgs_on = request.binpkg.usepkg
+            || request.binpkg.usepkgonly
             || request.remote_binpkgs_enabled(universe.config.features.contains("getbinpkg"));
         let include_vdb_bdeps = request
+            .graph
             .with_bdeps
-            .unwrap_or(!binpkgs_on && request.with_bdeps_auto != Some(false));
+            .unwrap_or(!binpkgs_on && request.graph.with_bdeps_auto != Some(false));
         let cross_root = universe.is_cross_root();
-        let rebuild_if_new_slot = request.rebuild_if_new_slot.unwrap_or(true);
-        let track_new_slots = rebuild_if_new_slot && request.update && request.deep;
-        let (subslot_bindings, vdb_bindings_by_idx) = if request.ignore_built_slot_operator_deps {
-            Default::default()
-        } else {
-            collect_subslot_bindings(universe, include_vdb_bdeps, cross_root, track_new_slots)
-        };
+        let rebuild_if_new_slot = request.upgrade.rebuild_if_new_slot.unwrap_or(true);
+        let track_new_slots = rebuild_if_new_slot && request.upgrade.update && request.upgrade.deep;
+        let (subslot_bindings, vdb_bindings_by_idx) =
+            if request.upgrade.ignore_built_slot_operator_deps {
+                Default::default()
+            } else {
+                collect_subslot_bindings(universe, include_vdb_bdeps, cross_root, track_new_slots)
+            };
         let world = WorldMatcher::from_config(
             &universe.config,
             &universe.updates,
             universe.vdb,
-            request.oneshot,
+            request.selection.oneshot,
             set_cache,
         );
         let vdb_reverse_blockers =
-            collect_vdb_reverse_blockers(universe, request.dynamic_deps, cross_root);
+            collect_vdb_reverse_blockers(universe, request.graph.dynamic_deps, cross_root);
         let libc_cpns = collect_installed_libc_cpns(universe);
 
         let mut env = Self {
@@ -266,7 +268,7 @@ impl<'a> SolveEnv<'a> {
         for (atom, _, reinstall) in &active_root_atoms {
             let slots = self.matching_slots_for_root_atom(atom);
             for s in slots {
-                if self.request.changed_slot
+                if self.request.upgrade.changed_slot
                     && atom.slot.as_ref().and_then(SlotDep::slot).is_none()
                     && let Some(vdb_idx) = self.canonical_vdb_idx_for_slot(&atom.cpn, &s)
                     && let Some(new_slot) = self.changed_main_slot_for_vdb_env(vdb_idx)
@@ -320,7 +322,7 @@ impl<'a> SolveEnv<'a> {
         }) {
             return true;
         }
-        if !self.request.usepkgonly
+        if !self.request.binpkg.usepkgonly
             && self.universe.repos.get(&atom.cpn).any(|p| {
                 atom.matches_cpv(&p.cpv)
                     && atom.matches_slot(&p.slot)
@@ -389,7 +391,7 @@ impl<'a> SolveEnv<'a> {
     }
 
     fn changed_main_slot_for_vdb_env(&self, vdb_idx: usize) -> Option<String> {
-        if !self.request.changed_slot || self.is_vdb_cli_excluded(vdb_idx) {
+        if !self.request.upgrade.changed_slot || self.is_vdb_cli_excluded(vdb_idx) {
             return None;
         }
         let vdb = &self.universe.vdb.packages[vdb_idx];
@@ -427,7 +429,7 @@ impl<'a> SolveEnv<'a> {
         mut is_visible: impl FnMut(usize) -> bool,
     ) -> Option<Slot> {
         let cpn = cpv.cpn();
-        if self.request.usepkgonly {
+        if self.request.binpkg.usepkgonly {
             let repo_opt = (!installed_repo.is_empty()).then_some(installed_repo);
             return self
                 .universe
@@ -507,8 +509,8 @@ impl<'a> SolveEnv<'a> {
             evaluator: &self.universe.evaluator,
             filters: Some(&self.filters),
             accept_chosts: &self.universe.accept_chosts,
-            usepkgonly: self.request.usepkgonly,
-            changed_slot: self.request.changed_slot,
+            usepkgonly: self.request.binpkg.usepkgonly,
+            changed_slot: self.request.upgrade.changed_slot,
             check_binpkg_use: self.should_check_binpkg_use(),
             check_binpkg_changed_deps: self.binpkg_changed_deps_enabled(),
         }
@@ -528,8 +530,9 @@ impl<'a> SolveEnv<'a> {
     /// tracked for sub-slot bindings and deep resolution (`DEP-05`).
     pub(crate) fn include_vdb_bdeps(&self) -> bool {
         self.request
+            .graph
             .with_bdeps
-            .unwrap_or(!self.binpkgs_enabled() && self.request.with_bdeps_auto != Some(false))
+            .unwrap_or(!self.binpkgs_enabled() && self.request.graph.with_bdeps_auto != Some(false))
     }
 
     /// Returns `true` when cross-root (`ROOT != /`) build-host `BROOT` separation is active.
@@ -560,16 +563,16 @@ impl<'a> SolveEnv<'a> {
 
     /// Returns `true` when Portage's `selective` mode is active.
     pub(crate) fn is_selective(&self) -> bool {
-        if let Some(sel) = self.request.selective {
+        if let Some(sel) = self.request.selection.selective {
             return sel;
         }
-        self.request.noreplace
-            || self.request.update
-            || self.request.newuse
-            || self.request.newrepo
-            || self.request.changed_use
-            || self.request.changed_slot
-            || self.request.changed_deps
+        self.request.selection.noreplace
+            || self.request.upgrade.update
+            || self.request.upgrade.newuse
+            || self.request.upgrade.newrepo
+            || self.request.upgrade.changed_use
+            || self.request.upgrade.changed_slot
+            || self.request.upgrade.changed_deps
     }
 
     /// Returns the host `ARCH` derived from `ARCH` or `ACCEPT_KEYWORDS`.
@@ -623,7 +626,9 @@ impl<'a> SolveEnv<'a> {
     }
 
     pub(crate) fn binpkgs_enabled(&self) -> bool {
-        self.request.usepkg || self.request.usepkgonly || self.remote_binpkgs_enabled()
+        self.request.binpkg.usepkg
+            || self.request.binpkg.usepkgonly
+            || self.remote_binpkgs_enabled()
     }
 
     pub(crate) fn remote_binpkgs_enabled(&self) -> bool {
@@ -633,24 +638,25 @@ impl<'a> SolveEnv<'a> {
 
     pub(super) fn binpkg_respect_use(&self) -> bool {
         self.request
+            .binpkg
             .binpkg_respect_use
-            .unwrap_or(!self.request.usepkgonly)
+            .unwrap_or(!self.request.binpkg.usepkgonly)
     }
 
     /// True when binary packages must match current USE config (`VIS-08`,
     /// Portage `depgraph._select_pkg_highest_available_imp`).
     pub(crate) fn should_check_binpkg_use(&self) -> bool {
-        self.request.newuse || self.request.changed_use || self.binpkg_respect_use()
+        self.request.upgrade.newuse || self.request.upgrade.changed_use || self.binpkg_respect_use()
     }
 
     /// True when rebuilt binary packages should replace installed packages
     /// (`TRG-08`, Portage `create_depgraph_params`).
     pub(super) fn rebuilt_binaries_enabled(&self) -> bool {
-        self.request.rebuilt_binaries.unwrap_or(
-            self.request.usepkgonly
-                && self.request.update
-                && self.request.deep
-                && self.request.deep_limit.is_none(),
+        self.request.binpkg.rebuilt_binaries.unwrap_or(
+            self.request.binpkg.usepkgonly
+                && self.request.upgrade.update
+                && self.request.upgrade.deep
+                && self.request.upgrade.deep_limit.is_none(),
         )
     }
 
@@ -658,7 +664,8 @@ impl<'a> SolveEnv<'a> {
     /// should be ignored (`VIS-08`, Portage `create_depgraph_params`).
     pub(crate) fn binpkg_changed_deps_enabled(&self) -> bool {
         self.request
+            .binpkg
             .binpkg_changed_deps
-            .unwrap_or(!self.request.usepkgonly)
+            .unwrap_or(!self.request.binpkg.usepkgonly)
     }
 }

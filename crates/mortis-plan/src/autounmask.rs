@@ -56,20 +56,13 @@ impl AutounmaskPolicy {
             && self.backtrack.is_none()
     }
 
-    /// Computes effective autounmask permissions given legacy
-    /// `autounmask_license` and explicit `binpkg_respect_use`.
-    pub fn effective(
-        self,
-        legacy_autounmask_license: Option<bool>,
-        binpkg_respect_use: Option<bool>,
-    ) -> EffectiveAutounmaskPolicy {
+    /// Computes effective autounmask permissions given explicit
+    /// `binpkg_respect_use`.
+    pub fn effective(self, binpkg_respect_use: Option<bool>) -> EffectiveAutounmaskPolicy {
         let enabled = self.enabled != Some(false);
         let keep_masks = self.keep_masks == Some(true);
         let keep_keywords = self.keep_keywords == Some(true);
-        let raw_allow_license = self
-            .allow_license
-            .or(legacy_autounmask_license)
-            .unwrap_or(true);
+        let raw_allow_license = self.allow_license.unwrap_or(true);
         // Portage `create_depgraph_params.py:64-68`: explicit
         // `--binpkg-respect-use=y` disables `--autounmask-use`.
         let raw_allow_use = if binpkg_respect_use == Some(true) {
@@ -127,7 +120,7 @@ mod tests {
 
     #[test]
     fn effective_policy_matches_portage_keep_masks_keywords_use_and_disable_matrix() {
-        let def = AutounmaskPolicy::default().effective(None, None);
+        let def = AutounmaskPolicy::default().effective(None);
         assert!(
             def.enabled
                 && def.allow_unmasks
@@ -142,7 +135,7 @@ mod tests {
             keep_masks: Some(true),
             ..Default::default()
         }
-        .effective(None, None);
+        .effective(None);
         assert!(!keep_masks.allow_unmasks);
         assert!(!keep_masks.allow_missing_keywords);
         assert!(keep_masks.allow_unstable_keywords);
@@ -152,7 +145,7 @@ mod tests {
             keep_keywords: Some(true),
             ..Default::default()
         }
-        .effective(None, None);
+        .effective(None);
         assert!(keep_kw.allow_unmasks);
         assert!(!keep_kw.allow_unstable_keywords);
         assert!(!keep_kw.allow_missing_keywords);
@@ -165,7 +158,7 @@ mod tests {
             allow_license: Some(true),
             ..Default::default()
         }
-        .effective(Some(true), None);
+        .effective(None);
         assert!(
             !disabled.enabled
                 && !disabled.allow_unmasks
@@ -180,7 +173,7 @@ mod tests {
             allow_use: Some(true),
             ..Default::default()
         }
-        .effective(None, Some(true));
+        .effective(Some(true));
         assert!(!binpkg_use.allow_use && binpkg_use.use_disabled_by_flag);
     }
 }

@@ -359,9 +359,9 @@ fn clustered_short_j_splits_bare_flags_and_preserves_values_and_double_dash() {
     assert!(
         w_jaudn.explicit.jobs
             && w_jaudn.ask
-            && w_jaudn.request.update
-            && w_jaudn.request.deep
-            && w_jaudn.request.newuse
+            && w_jaudn.request.upgrade.update
+            && w_jaudn.request.upgrade.deep
+            && w_jaudn.request.upgrade.newuse
     );
 
     let Command::Weave(w_udnjp) = parse_line("-uDNjp @world").unwrap() else {
@@ -371,9 +371,9 @@ fn clustered_short_j_splits_bare_flags_and_preserves_values_and_double_dash() {
     assert!(
         w_udnjp.explicit.jobs
             && w_udnjp.pretend
-            && w_udnjp.request.update
-            && w_udnjp.request.deep
-            && w_udnjp.request.newuse
+            && w_udnjp.request.upgrade.update
+            && w_udnjp.request.upgrade.deep
+            && w_udnjp.request.upgrade.newuse
     );
 
     let Command::Sync(s_jp) = parse_line("sync -jp").unwrap() else {
@@ -450,7 +450,7 @@ fn o10_native_fetch_accepts_fetch_and_meta_flags_after_solver_flags() {
     let PlanInput::Native { request: req1, .. } = &f1.plan else {
         panic!("expected PlanInput::Native");
     };
-    assert!(req1.update && req1.deep && req1.newuse);
+    assert!(req1.upgrade.update && req1.upgrade.deep && req1.upgrade.newuse);
     assert_eq!(req1.targets, ["@world"]);
     assert_eq!(f1.per_host, 2);
     assert_eq!(f1.distdir, Some(PathBuf::from("/tmp/d")));
@@ -534,7 +534,7 @@ fn newrepo_is_a_bare_solver_flag_and_does_not_trigger_standalone_sync() {
     let Command::Weave(w) = parse_line("-pu --newrepo @world").unwrap() else {
         panic!("expected weave");
     };
-    assert!(w.request.newrepo && w.explicit.newrepo);
+    assert!(w.request.upgrade.newrepo && w.explicit.newrepo);
     assert_eq!(w.request.targets, ["@world"]);
     for line in [
         "--newrepo=y @world",
@@ -547,7 +547,7 @@ fn newrepo_is_a_bare_solver_flag_and_does_not_trigger_standalone_sync() {
     let Command::Weave(w) = parse_line("upgrade --sync --newrepo").unwrap() else {
         panic!("expected upgrade");
     };
-    assert!(w.sync && w.request.newrepo);
+    assert!(w.sync && w.request.upgrade.newrepo);
 }
 
 #[test]
@@ -557,10 +557,10 @@ fn d14_changed_deps_complete_graph_and_selective_cli_flags() {
     else {
         panic!("expected Weave");
     };
-    assert!(w1.request.changed_deps && w1.explicit.changed_deps);
-    assert_eq!(w1.request.complete_graph, Some(true));
+    assert!(w1.request.upgrade.changed_deps && w1.explicit.changed_deps);
+    assert_eq!(w1.request.graph.complete_graph, Some(true));
     assert!(w1.explicit.complete_graph);
-    assert_eq!(w1.request.selective, Some(false));
+    assert_eq!(w1.request.selection.selective, Some(false));
     assert!(w1.explicit.selective);
 
     let Command::Resolve(r1) =
@@ -568,10 +568,10 @@ fn d14_changed_deps_complete_graph_and_selective_cli_flags() {
     else {
         panic!("expected Resolve");
     };
-    assert!(!r1.request.changed_deps && r1.explicit.changed_deps);
-    assert_eq!(r1.request.complete_graph, Some(false));
+    assert!(!r1.request.upgrade.changed_deps && r1.explicit.changed_deps);
+    assert_eq!(r1.request.graph.complete_graph, Some(false));
     assert!(r1.explicit.complete_graph);
-    assert_eq!(r1.request.selective, Some(true));
+    assert_eq!(r1.request.selection.selective, Some(true));
     assert!(r1.explicit.selective);
 }
 
@@ -664,11 +664,11 @@ fn par12_negating_binpkg_flags_clears_implied_usepkg_unless_explicitly_set() {
     ] {
         let req = parse_resolve(line);
         assert!(
-            !req.usepkg && !req.getbinpkg && !req.usepkgonly,
+            !req.binpkg.usepkg && !req.binpkg.getbinpkg && !req.binpkg.usepkgonly,
             "{line:?} -> usepkg={} getbinpkg={} usepkgonly={}",
-            req.usepkg,
-            req.getbinpkg,
-            req.usepkgonly
+            req.binpkg.usepkg,
+            req.binpkg.getbinpkg,
+            req.binpkg.usepkgonly
         );
     }
 
@@ -680,39 +680,61 @@ fn par12_negating_binpkg_flags_clears_implied_usepkg_unless_explicitly_set() {
     ] {
         let req = parse_resolve(line);
         assert!(
-            req.usepkg && !req.getbinpkg && !req.usepkgonly,
+            req.binpkg.usepkg && !req.binpkg.getbinpkg && !req.binpkg.usepkgonly,
             "{line:?} -> usepkg={} getbinpkg={} usepkgonly={}",
-            req.usepkg,
-            req.getbinpkg,
-            req.usepkgonly
+            req.binpkg.usepkg,
+            req.binpkg.getbinpkg,
+            req.binpkg.usepkgonly
         );
     }
 
     // Independent flag preservation: `-K -G --getbinpkgonly=n` keeps `-K`,
     // `-g -G --getbinpkgonly=n` keeps `-g`, and `--usepkg=n -g/-K/-G` honors later flags.
     let k_after_g = parse_resolve("resolve -K -G --getbinpkgonly=n app-misc/foo");
-    assert!(k_after_g.usepkg && k_after_g.usepkgonly && !k_after_g.getbinpkg);
+    assert!(k_after_g.binpkg.usepkg && k_after_g.binpkg.usepkgonly && !k_after_g.binpkg.getbinpkg);
 
     let g_after_big_g = parse_resolve("resolve -g -G --getbinpkgonly=n app-misc/foo");
-    assert!(g_after_big_g.usepkg && g_after_big_g.getbinpkg && !g_after_big_g.usepkgonly);
+    assert!(
+        g_after_big_g.binpkg.usepkg
+            && g_after_big_g.binpkg.getbinpkg
+            && !g_after_big_g.binpkg.usepkgonly
+    );
 
     let g_after_no_k = parse_resolve("resolve --usepkg=n -g app-misc/foo");
-    assert!(g_after_no_k.usepkg && g_after_no_k.getbinpkg && !g_after_no_k.usepkgonly);
+    assert!(
+        g_after_no_k.binpkg.usepkg
+            && g_after_no_k.binpkg.getbinpkg
+            && !g_after_no_k.binpkg.usepkgonly
+    );
 
     let k_after_no_k = parse_resolve("resolve --usepkg=n -K app-misc/foo");
-    assert!(k_after_no_k.usepkg && k_after_no_k.usepkgonly && !k_after_no_k.getbinpkg);
+    assert!(
+        k_after_no_k.binpkg.usepkg
+            && k_after_no_k.binpkg.usepkgonly
+            && !k_after_no_k.binpkg.getbinpkg
+    );
 
     let big_g_after_no_k = parse_resolve("resolve --usepkg=n -G app-misc/foo");
-    assert!(big_g_after_no_k.usepkg && big_g_after_no_k.usepkgonly && big_g_after_no_k.getbinpkg);
+    assert!(
+        big_g_after_no_k.binpkg.usepkg
+            && big_g_after_no_k.binpkg.usepkgonly
+            && big_g_after_no_k.binpkg.getbinpkg
+    );
 
     let big_g_no_konly = parse_resolve("resolve -G --usepkgonly=n app-misc/foo");
-    assert!(big_g_no_konly.usepkg && big_g_no_konly.usepkgonly && big_g_no_konly.getbinpkg);
+    assert!(
+        big_g_no_konly.binpkg.usepkg
+            && big_g_no_konly.binpkg.usepkgonly
+            && big_g_no_konly.binpkg.getbinpkg
+    );
 
     // Same behavior across `weave` and `upgrade`.
     let Command::Weave(w) = parse_line("weave -G --getbinpkgonly=n app-misc/foo").unwrap() else {
         panic!("expected Weave");
     };
-    assert!(!w.request.usepkg && !w.request.getbinpkg && !w.request.usepkgonly);
+    assert!(
+        !w.request.binpkg.usepkg && !w.request.binpkg.getbinpkg && !w.request.binpkg.usepkgonly
+    );
 }
 
 #[test]
@@ -732,7 +754,7 @@ fn round2_all_autounmask_and_accept_properties_restrict_cli_flags_parse() {
     assert!(w.autounmask.write && w.autounmask.only && !w.autounmask.license);
     assert_eq!(w.autounmask.continue_mode, AutounmaskContinue::Yes);
     assert_eq!(w.request.autounmask.allow_license, Some(false));
-    assert_eq!(w.request.autounmask_license, Some(false));
+    assert_eq!(w.request.autounmask.allow_license, Some(false));
     assert_eq!(w.request.autounmask.keep_masks, Some(true));
     assert_eq!(w.request.autounmask.keep_keywords, Some(true));
     assert_eq!(w.request.autounmask.allow_use, Some(false));
@@ -833,42 +855,51 @@ fn w2_finite_deep_select_getbinpkg_n_and_new_solver_flags_parse() {
     };
     // Finite `--deep=<N>` (Portage `valid_integers`): `=N`, ` N`, `0` = off, bare = unlimited.
     let r = weave_req("weave --deep=2 @world");
-    assert!(r.deep && r.deep_limit == Some(2));
+    assert!(r.upgrade.deep && r.upgrade.deep_limit == Some(2));
     let r = weave_req("weave -uD 3 @world");
-    assert!(r.update && r.deep && r.deep_limit == Some(3) && r.targets == ["@world"]);
+    assert!(
+        r.upgrade.update
+            && r.upgrade.deep
+            && r.upgrade.deep_limit == Some(3)
+            && r.targets == ["@world"]
+    );
     let r = weave_req("weave -uDN @world");
-    assert!(r.update && r.deep && r.deep_limit.is_none() && r.newuse);
+    assert!(
+        r.upgrade.update && r.upgrade.deep && r.upgrade.deep_limit.is_none() && r.upgrade.newuse
+    );
     let r = weave_req("weave --deep 3 @world");
-    assert!(r.deep && r.deep_limit == Some(3) && r.targets == ["@world"]);
+    assert!(r.upgrade.deep && r.upgrade.deep_limit == Some(3) && r.targets == ["@world"]);
     let r = weave_req("weave --deep=0 @world");
-    assert!(!r.deep && r.deep_limit.is_none());
+    assert!(!r.upgrade.deep && r.upgrade.deep_limit.is_none());
     let r = weave_req("weave --deep=2 -D @world");
-    assert!(r.deep && r.deep_limit.is_none());
+    assert!(r.upgrade.deep && r.upgrade.deep_limit.is_none());
     let Command::Weave(up) = parse_line("upgrade --deep=2").unwrap() else {
         panic!("expected Weave");
     };
-    assert!(up.request.deep && up.request.deep_limit == Some(2) && up.explicit.deep);
+    assert!(
+        up.request.upgrade.deep && up.request.upgrade.deep_limit == Some(2) && up.explicit.deep
+    );
     assert!(parse_line("weave --deep=x @world").is_err());
 
     // `--select=n` implies `--oneshot`; `--select` clears it.
     let r = weave_req("weave --select=n @world");
-    assert!(r.oneshot);
+    assert!(r.selection.oneshot);
     let r = weave_req("weave -1 --select @world");
-    assert!(!r.oneshot);
+    assert!(!r.selection.oneshot);
 
     // H5: only explicit `--getbinpkg=n` blocks `FEATURES="getbinpkg"`.
     let r = weave_req("weave --getbinpkg=n @world");
-    assert!(r.no_getbinpkg && !r.getbinpkg && !r.remote_binpkgs_enabled(true));
+    assert!(r.binpkg.no_getbinpkg && !r.binpkg.getbinpkg && !r.remote_binpkgs_enabled(true));
     let r = weave_req("weave --usepkg=n @world");
-    assert!(!r.no_getbinpkg && r.remote_binpkgs_enabled(true));
+    assert!(!r.binpkg.no_getbinpkg && r.remote_binpkgs_enabled(true));
     let r = weave_req("weave -g --usepkg=n @world");
-    assert!(!r.no_getbinpkg && r.remote_binpkgs_enabled(true));
+    assert!(!r.binpkg.no_getbinpkg && r.remote_binpkgs_enabled(true));
     let r = weave_req("weave --getbinpkg=n -g @world");
-    assert!(!r.no_getbinpkg && r.getbinpkg);
+    assert!(!r.binpkg.no_getbinpkg && r.binpkg.getbinpkg);
     let r = weave_req("weave --getbinpkg=n -G @world");
-    assert!(!r.no_getbinpkg && r.getbinpkg && r.usepkgonly);
+    assert!(!r.binpkg.no_getbinpkg && r.binpkg.getbinpkg && r.binpkg.usepkgonly);
     let r = weave_req("weave -G --getbinpkg=n @world");
-    assert!(r.no_getbinpkg && !r.getbinpkg && !r.remote_binpkgs_enabled(true));
+    assert!(r.binpkg.no_getbinpkg && !r.binpkg.getbinpkg && !r.remote_binpkgs_enabled(true));
 
     // H3 / H7 / M7 solver flags.
     let r = weave_req(
@@ -876,26 +907,30 @@ fn w2_finite_deep_select_getbinpkg_n_and_new_solver_flags_parse() {
          --ignore-built-slot-operator-deps=y --rebuilt-binaries-timestamp=1700000000 \
          --buildpkg-exclude=sys-kernel/* @world",
     );
-    assert_eq!(r.with_bdeps_auto, Some(false));
-    assert_eq!(r.rebuild_if_new_slot, Some(false));
-    assert_eq!(r.binpkg_respect_user_patches, Some(false));
-    assert!(r.ignore_built_slot_operator_deps);
-    assert_eq!(r.rebuilt_binaries_timestamp, Some(1_700_000_000));
-    assert_eq!(r.buildpkg_exclude, vec!["sys-kernel/*"]);
+    assert_eq!(r.graph.with_bdeps_auto, Some(false));
+    assert_eq!(r.upgrade.rebuild_if_new_slot, Some(false));
+    assert_eq!(r.binpkg.binpkg_respect_user_patches, Some(false));
+    assert!(r.upgrade.ignore_built_slot_operator_deps);
+    assert_eq!(r.binpkg.rebuilt_binaries_timestamp, Some(1_700_000_000));
+    assert_eq!(r.selection.buildpkg_exclude, vec!["sys-kernel/*"]);
     let r = weave_req("weave --rebuild-if-new-slot --binpkg-respect-user-patches @world");
-    assert_eq!(r.rebuild_if_new_slot, Some(true));
-    assert_eq!(r.binpkg_respect_user_patches, Some(true));
+    assert_eq!(r.upgrade.rebuild_if_new_slot, Some(true));
+    assert_eq!(r.binpkg.binpkg_respect_user_patches, Some(true));
     let r = weave_req("weave @world");
-    assert!(r.rebuild_if_new_slot.is_none() && r.binpkg_respect_user_patches.is_none());
-    assert!(!r.ignore_built_slot_operator_deps && r.rebuilt_binaries_timestamp.is_none());
+    assert!(
+        r.upgrade.rebuild_if_new_slot.is_none() && r.binpkg.binpkg_respect_user_patches.is_none()
+    );
+    assert!(
+        !r.upgrade.ignore_built_slot_operator_deps && r.binpkg.rebuilt_binaries_timestamp.is_none()
+    );
     assert!(parse_line("weave --rebuilt-binaries-timestamp=-1 @world").is_err());
     let Command::Resolve(res) =
         parse_line("resolve --deep=4 --rebuild-if-new-slot=n @world").unwrap()
     else {
         panic!("expected Resolve");
     };
-    assert_eq!(res.request.deep_limit, Some(4));
-    assert_eq!(res.request.rebuild_if_new_slot, Some(false));
+    assert_eq!(res.request.upgrade.deep_limit, Some(4));
+    assert_eq!(res.request.upgrade.rebuild_if_new_slot, Some(false));
 }
 
 #[test]
@@ -931,18 +966,27 @@ fn w2_default_opts_emptytree_select_finite_deep_getbinpkg_n_and_solver_flags() {
     );
     let w = replay_weave_defaults(&weave_of("weave @world"), &all, false);
     let r = &w.request;
-    assert!(r.empty_tree && r.oneshot && w.exec.oneshot && r.deep && r.deep_limit == Some(2));
-    assert!(r.no_getbinpkg && !r.getbinpkg && !r.remote_binpkgs_enabled(true));
+    assert!(
+        r.upgrade.empty_tree
+            && r.selection.oneshot
+            && w.exec.oneshot
+            && r.upgrade.deep
+            && r.upgrade.deep_limit == Some(2)
+    );
+    assert!(r.binpkg.no_getbinpkg && !r.binpkg.getbinpkg && !r.remote_binpkgs_enabled(true));
     assert_eq!(
         (
-            r.with_bdeps_auto,
-            r.rebuild_if_new_slot,
-            r.binpkg_respect_user_patches
+            r.graph.with_bdeps_auto,
+            r.upgrade.rebuild_if_new_slot,
+            r.binpkg.binpkg_respect_user_patches
         ),
         (Some(false), Some(false), Some(false))
     );
-    assert!(r.ignore_built_slot_operator_deps && r.rebuilt_binaries_timestamp == Some(123));
-    assert_eq!(r.buildpkg_exclude, vec!["virtual/*"]);
+    assert!(
+        r.upgrade.ignore_built_slot_operator_deps
+            && r.binpkg.rebuilt_binaries_timestamp == Some(123)
+    );
+    assert_eq!(r.selection.buildpkg_exclude, vec!["virtual/*"]);
     assert!(
         replay_prune_defaults(&prune_of("prune"), &all, false)
             .request
@@ -952,19 +996,26 @@ fn w2_default_opts_emptytree_select_finite_deep_getbinpkg_n_and_solver_flags() {
 
     let res = |raw| replay_resolve_defaults(&resolve_of("resolve @world"), &cfg_with(raw)).request;
     let r = res("-e1 --select -D2");
-    assert!(r.empty_tree && !r.oneshot && r.deep && r.deep_limit == Some(2));
+    assert!(
+        r.upgrade.empty_tree
+            && !r.selection.oneshot
+            && r.upgrade.deep
+            && r.upgrade.deep_limit == Some(2)
+    );
     let r = res("-uD 3");
-    assert!(r.update && r.deep && r.deep_limit == Some(3));
-    assert!(!res("--deep=0").deep && res("--deep=2 -D").deep_limit.is_none());
-    assert!(!res("--usepkg=n").no_getbinpkg && res("--usepkg=n").remote_binpkgs_enabled(true));
+    assert!(r.upgrade.update && r.upgrade.deep && r.upgrade.deep_limit == Some(3));
+    assert!(!res("--deep=0").upgrade.deep && res("--deep=2 -D").upgrade.deep_limit.is_none());
+    assert!(
+        !res("--usepkg=n").binpkg.no_getbinpkg && res("--usepkg=n").remote_binpkgs_enabled(true)
+    );
     let r = res("--getbinpkg=n -G");
-    assert!(!r.no_getbinpkg && r.getbinpkg && r.usepkgonly);
+    assert!(!r.binpkg.no_getbinpkg && r.binpkg.getbinpkg && r.binpkg.usepkgonly);
     let r = replay_resolve_defaults(
         &resolve_of("resolve --usepkg=n @world"),
         &cfg_with("--getbinpkg=n"),
     )
     .request;
-    assert!(r.no_getbinpkg && !r.remote_binpkgs_enabled(true));
+    assert!(r.binpkg.no_getbinpkg && !r.remote_binpkgs_enabled(true));
 
     // Explicit CLI flags win over every inherited value.
     let cli = weave_of(
@@ -973,9 +1024,18 @@ fn w2_default_opts_emptytree_select_finite_deep_getbinpkg_n_and_solver_flags() {
          --rebuilt-binaries-timestamp=9 @world",
     );
     let r = &replay_weave_defaults(&cli, &all, false).request;
-    assert!(r.deep && r.deep_limit.is_none() && !r.oneshot && r.getbinpkg && !r.no_getbinpkg);
-    assert_eq!(r.with_bdeps_auto, Some(true));
-    assert_eq!(r.rebuild_if_new_slot, Some(true));
-    assert_eq!(r.binpkg_respect_user_patches, Some(true));
-    assert!(!r.ignore_built_slot_operator_deps && r.rebuilt_binaries_timestamp == Some(9));
+    assert!(
+        r.upgrade.deep
+            && r.upgrade.deep_limit.is_none()
+            && !r.selection.oneshot
+            && r.binpkg.getbinpkg
+            && !r.binpkg.no_getbinpkg
+    );
+    assert_eq!(r.graph.with_bdeps_auto, Some(true));
+    assert_eq!(r.upgrade.rebuild_if_new_slot, Some(true));
+    assert_eq!(r.binpkg.binpkg_respect_user_patches, Some(true));
+    assert!(
+        !r.upgrade.ignore_built_slot_operator_deps
+            && r.binpkg.rebuilt_binaries_timestamp == Some(9)
+    );
 }

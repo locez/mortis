@@ -712,3 +712,170 @@ fn portage_merge_provider_finalize_wave_regenerates_info_dir_unless_noinfo() {
     );
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn native_bridge_only_spawns_slim_helper_and_cold_path_spawns_fallback() {
+    let dir = temp_dir("helper-script-routing");
+    let script_log = dir.join("spawned-scripts.log");
+    let fake_py = dir.join("fake-py.sh");
+    // Classify argv[6] (`-c <script>`) by inspecting whether it contains `_cmd_merge_ebuild`.
+    let wrapper = format!(
+        "#!/bin/sh\n\
+         case \"$6\" in\n\
+           *\"def _cmd_merge_ebuild\"*) tag=\"fallback\" ;;\n\
+           *\"def _cmd_run_phase\"*) tag=\"native\" ;;\n\
+           *) tag=\"unknown\" ;;\n\
+         esac\n\
+         printf '%s\\n' \"$tag\" >> \"{}\"\n\
+         while IFS= read -r line; do\n\
+           case \"$line\" in\n\
+             *'\"cmd\":\"quit\"'*) printf '{{\"ok\":true,\"notices\":[]}}\\n'; exit 0 ;;\n\
+             *) printf '{{\"ok\":true,\"notices\":[\"%s\"]}}\\n' \"$tag\" ;;\n\
+           esac\n\
+         done\n",
+        script_log.display()
+    );
+    write_exec_script(&fake_py, &wrapper);
+
+    let provider = PortageMergeProvider::new(PortageMergeConfig {
+        python_bin: fake_py,
+        config_root: dir.join("cfg"),
+        root: dir.join("root"),
+        eprefix: String::new(),
+        binrepo_verify_signature: BTreeMap::new(),
+    });
+    let runtime = rt();
+
+    // 1. Native lifecycle phase + wave finalize uses ONLY the slim native bridge.
+    let n1 = runtime
+        .block_on(provider.run_phase(
+            serde_json::json!({
+                "phase": "postinst",
+                "cpv": "app-misc/demo-1.0",
+                "slot": "0",
+                "merge_type": "binary",
+            }),
+            "app-misc/demo-1.0",
+        ))
+        .unwrap();
+    let fin1 = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
+    assert_eq!(n1, vec!["native"]);
+    assert_eq!(fin1.notices, vec!["native"]);
+
+    // 2. Cold-path `--merge=portage` unmerge + wave finalize spawns ONLY the fallback script.
+    let u1 = runtime
+        .block_on(provider.unmerge("app-misc/old-1.0", "test"))
+        .unwrap();
+    let fin2 = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
+    assert_eq!(u1.notices, vec!["fallback"]);
+    assert_eq!(fin2.notices, vec!["fallback"]);
+
+    let spawned: Vec<String> = fs::read_to_string(&script_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(spawned, vec!["native", "fallback"]);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn native_bridge_finalize_does_not_duplicate_elogs_and_mixed_wave_shuts_down_both_workers() {
+    let dir = temp_dir("mixed-wave-and-elog-dedup");
+    let event_log = dir.join("events.log");
+    let fake_py = dir.join("fake-py.sh");
+    let wrapper = format!(
+        "#!/bin/sh\n\
+         case \"$6\" in\n\
+           *\"def _cmd_merge_ebuild\"*) tag=\"fallback\" ;;\n\
+           *\"def _cmd_run_phase\"*) tag=\"native\" ;;\n\
+           *) tag=\"unknown\" ;;\n\
+         esac\n\
+         printf 'spawn:%s\\n' \"$tag\" >> \"{}\"\n\
+         while IFS= read -r line; do\n\
+           case \"$line\" in\n\
+             *'\"cmd\":\"quit\"'*)\n\
+               printf 'quit:%s\\n' \"$tag\" >> \"{}\"\n\
+               printf '{{\"ok\":true,\"notices\":[]}}\\n'\n\
+               exit 0 ;;\n\
+             *'\"cmd\":\"env-update\"'*)\n\
+               printf 'env-update:%s\\n' \"$tag\" >> \"{}\"\n\
+               printf '{{\"ok\":true,\"notices\":[],\"elogs\":[{{\"cpv\":\"app-misc/demo-1.0\",\"messages\":[\"  * [LOG] hello once\"]}}]}}\\n' ;;\n\
+             *)\n\
+               printf 'rpc:%s\\n' \"$tag\" >> \"{}\"\n\
+               printf '{{\"ok\":true,\"notices\":[\"%s\"]}}\\n' \"$tag\" ;;\n\
+           esac\n\
+         done\n",
+        event_log.display(),
+        event_log.display(),
+        event_log.display(),
+        event_log.display()
+    );
+    write_exec_script(&fake_py, &wrapper);
+
+    let provider = PortageMergeProvider::new(PortageMergeConfig {
+        python_bin: fake_py,
+        config_root: dir.join("cfg"),
+        root: dir.join("root"),
+        eprefix: String::new(),
+        binrepo_verify_signature: BTreeMap::new(),
+    });
+    let runtime = rt();
+
+    // 1. Native-only wave finalize (`env-update` with `finalize: true`) must NOT
+    //    duplicate `resp.elogs` returned during shutdown finalization.
+    runtime
+        .block_on(provider.run_phase(
+            serde_json::json!({
+                "phase": "postinst",
+                "cpv": "app-misc/demo-1.0",
+                "slot": "0",
+                "merge_type": "binary",
+            }),
+            "app-misc/demo-1.0",
+        ))
+        .unwrap();
+    let fin1 = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
+    assert_eq!(fin1.elogs.len(), 1, "elogs={:?}", fin1.elogs);
+    assert_eq!(
+        fin1.elogs[0].messages,
+        vec!["  * [LOG] hello once"],
+        "finalize env-update must not double-record resp.elogs"
+    );
+
+    // 2. Mixed wave: BOTH native bridge (`run_phase`) AND fallback (`unmerge`)
+    //    are live simultaneously before `finalize_wave`. Finalization must send
+    //    `quit` to the native bridge (`extra_to_shutdown`) AND to the fallback.
+    fs::write(&event_log, "").unwrap();
+    runtime
+        .block_on(provider.run_phase(
+            serde_json::json!({
+                "phase": "postinst",
+                "cpv": "app-misc/demo-1.0",
+                "slot": "0",
+                "merge_type": "binary",
+            }),
+            "app-misc/demo-1.0",
+        ))
+        .unwrap();
+    runtime
+        .block_on(provider.unmerge("app-misc/old-1.0", "test"))
+        .unwrap();
+    let fin2 = runtime.block_on(provider.finalize_wave(&[], &[])).unwrap();
+    assert_eq!(fin2.notices, vec!["fallback"]);
+
+    let events: Vec<String> = fs::read_to_string(&event_log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert!(
+        events.iter().any(|e| e == "quit:native"),
+        "expected extra native worker to receive quit in mixed wave: {events:?}"
+    );
+    assert!(
+        events.iter().any(|e| e == "quit:fallback"),
+        "expected fallback worker to receive quit in mixed wave: {events:?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

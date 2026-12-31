@@ -25,7 +25,7 @@ pub use hooks::{
 };
 pub use manifest::{Binpkg, Digests, Distfile, FetchManifest, Restrict, Settings, SignaturePolicy};
 pub use report::{FetchReport, ItemKind, ItemReport, Outcome};
-pub use request::ResolveRequest;
+pub use request::{BinpkgPolicy, GraphPolicy, ResolveRequest, SelectionPolicy, UpgradePolicy};
 pub use resolve::{
     ActionKind, BlockerKind, ChangeKind, ConfigChange, ConfigFixHint, ConflictReason,
     ConflictReport, DepEdgeKind, KeywordTag, LicenseAlternative, NomergeDep, NomergeNode,
@@ -155,9 +155,9 @@ mod tests {
         // (matching Portage 3.0.83) and omits `dynamic_deps` when re-serialized.
         let legacy_req: ResolveRequest =
             serde_json::from_str(r#"{"targets":["@world"],"update":true}"#).unwrap();
-        assert!(legacy_req.dynamic_deps);
-        assert_eq!(legacy_req.rebuilt_binaries, None);
-        assert_eq!(legacy_req.binpkg_changed_deps, None);
+        assert!(legacy_req.graph.dynamic_deps);
+        assert_eq!(legacy_req.binpkg.rebuilt_binaries, None);
+        assert_eq!(legacy_req.binpkg.binpkg_changed_deps, None);
         let legacy_val = serde_json::to_value(&legacy_req).unwrap();
         assert!(legacy_val.get("dynamic_deps").is_none());
         assert!(legacy_val.get("rebuilt_binaries").is_none());
@@ -165,13 +165,22 @@ mod tests {
 
         let req = ResolveRequest {
             targets: vec!["@world".into()],
-            update: true,
-            deep: true,
-            newuse: true,
-            with_bdeps: Some(false),
-            rebuilt_binaries: Some(false),
-            binpkg_changed_deps: Some(true),
-            dynamic_deps: false,
+            upgrade: UpgradePolicy {
+                update: true,
+                deep: true,
+                newuse: true,
+                ..Default::default()
+            },
+            binpkg: BinpkgPolicy {
+                rebuilt_binaries: Some(false),
+                binpkg_changed_deps: Some(true),
+                ..Default::default()
+            },
+            graph: GraphPolicy {
+                with_bdeps: Some(false),
+                dynamic_deps: false,
+                ..Default::default()
+            },
             ..ResolveRequest::default()
         };
         let req_json = serde_json::to_string(&req).unwrap();

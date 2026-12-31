@@ -144,9 +144,9 @@ fn sat2_emptytree_partial_target_guards_kept_vdb_rdeps() {
 
         for update in [false, true] {
             let mut r = req(&["app-misc/lib"]);
-            r.empty_tree = true;
-            r.deep = true;
-            r.update = update;
+            r.upgrade.empty_tree = true;
+            r.upgrade.deep = true;
+            r.upgrade.update = update;
             let plan = Engine::resolve_loaded(&data, &r);
             assert!(
                 plan.is_resolved(),
@@ -255,8 +255,8 @@ fn sat4_deferred_required_use_post_selection_and_autounmask() {
         .required_use("^^ ( a b )");
     eco2.world(&["app-misc/foo"]);
     let mut r_ud = req(&["@world"]);
-    r_ud.update = true;
-    r_ud.deep = true;
+    r_ud.upgrade.update = true;
+    r_ud.upgrade.deep = true;
     let p2 = Engine::resolve_loaded(&eco2.build(), &r_ud);
     assert_eq!(
         p2.status,
@@ -317,8 +317,8 @@ fn sat4_deferred_required_use_post_selection_and_autounmask() {
 #[test]
 fn sat5_installed_vdb_visibility_permits_visible_downgrades() {
     let mut r_ud = req(&["@world"]);
-    r_ud.update = true;
-    r_ud.deep = true;
+    r_ud.upgrade.update = true;
+    r_ud.upgrade.deep = true;
 
     // (a) package.mask on installed foo-2.0 -> downgrade to visible foo-1.0.
     let mut eco_mask = EcoBuilder::new();
@@ -425,8 +425,8 @@ fn sat6_prune_speculative_rebuilds_after_multislot_union_tightening() {
         eco.world(world_targets);
 
         let mut r = req(&["@world"]);
-        r.update = true;
-        r.deep = true;
+        r.upgrade.update = true;
+        r.upgrade.deep = true;
         let plan = Engine::resolve_loaded(&eco.build(), &r);
         assert!(plan.is_resolved(), "{:?}", plan.conflict);
         let got = cpvs(&plan);
@@ -463,10 +463,10 @@ fn sat7_changed_deps_includes_depend_and_bdepend_under_bdeps_auto() {
         (true, true, false),
     ] {
         let mut r = req(&["@world"]);
-        r.update = update;
-        r.deep = deep;
-        r.dynamic_deps = dyn_deps;
-        r.changed_deps = true;
+        r.upgrade.update = update;
+        r.upgrade.deep = deep;
+        r.graph.dynamic_deps = dyn_deps;
+        r.upgrade.changed_deps = true;
         let plan = Engine::resolve_loaded(&data, &r);
         assert!(plan.is_resolved(), "{:?}", plan.conflict);
         let got = cpvs(&plan);
@@ -480,8 +480,8 @@ fn sat7_changed_deps_includes_depend_and_bdepend_under_bdeps_auto() {
 
     // With explicit `--with-bdeps=n`, DEPEND/BDEPEND changes must NOT trigger rebuild.
     let mut r_no = req(&["@world"]);
-    r_no.changed_deps = true;
-    r_no.with_bdeps = Some(false);
+    r_no.upgrade.changed_deps = true;
+    r_no.graph.with_bdeps = Some(false);
     let p_no = Engine::resolve_loaded(&data, &r_no);
     assert!(p_no.is_resolved(), "{:?}", p_no.conflict);
     assert!(p_no.actions.is_empty(), "{:?}", cpvs(&p_no));
@@ -509,8 +509,8 @@ fn sat8_local_pkgdir_shadows_remote_and_build_time_beats_binrepo_priority() {
         .build_time(1_700_000_100)
         .remote("remote-hi", "https://hi.example/bin", None);
     let mut r = req(&["app-misc/foo"]);
-    r.usepkg = true;
-    r.getbinpkg = true;
+    r.binpkg.usepkg = true;
+    r.binpkg.getbinpkg = true;
     let plan = Engine::resolve_loaded(&eco.build(), &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     assert_eq!(plan.actions[0].kind, ActionKind::Binpkg);
@@ -651,7 +651,7 @@ fn sat10_changed_slot_without_update_requires_equiv_ebuild() {
 
     for target in ["@world", "app-misc/foo"] {
         let mut r = req(&[target]);
-        r.changed_slot = true;
+        r.upgrade.changed_slot = true;
         let plan = Engine::resolve_loaded(&data, &r);
         assert!(plan.is_resolved(), "{:?}", plan.conflict);
         assert!(
@@ -667,7 +667,7 @@ fn sat10_changed_slot_without_update_requires_equiv_ebuild() {
     eco_eq.repo("app-misc/foo-1.0").slot("2/2");
     eco_eq.world(&["app-misc/foo"]);
     let mut r = req(&["@world"]);
-    r.changed_slot = true;
+    r.upgrade.changed_slot = true;
     let p_eq = Engine::resolve_loaded(&eco_eq.build(), &r);
     assert!(p_eq.is_resolved(), "{:?}", p_eq.conflict);
     assert_eq!(cpvs(&p_eq), ["app-misc/foo-1.0"]);
@@ -823,9 +823,9 @@ fn sat14_unslotted_world_single_installed_slot_installs_only_new_slot() {
 
     for (deep, newuse) in [(false, false), (true, false), (true, true)] {
         let mut r = req(&["@world"]);
-        r.update = true;
-        r.deep = deep;
-        r.newuse = newuse;
+        r.upgrade.update = true;
+        r.upgrade.deep = deep;
+        r.upgrade.newuse = newuse;
         let plan = Engine::resolve_loaded(&data, &r);
         assert!(plan.is_resolved(), "{:?}", plan.conflict);
         assert_eq!(

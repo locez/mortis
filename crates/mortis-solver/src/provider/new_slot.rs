@@ -159,7 +159,7 @@ impl PortageProvider<'_> {
             }
         }
         if let Some(vi) = self.canonical_vdb_idx_for_slot(cpn, slot)
-            && !self.request.empty_tree
+            && !self.request.upgrade.empty_tree
         {
             let vm = self.cached_vdb_meta(vi);
             if vm.cpv.version > *min_exclusive_ver
@@ -745,8 +745,11 @@ mod tests {
         };
         let req = ResolveRequest {
             targets: vec!["@world".into()],
-            update: true,
-            deep: true,
+            upgrade: mortis_plan::UpgradePolicy {
+                update: true,
+                deep: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let (filters, _) = ResolveFilters::from_request(&req).unwrap();
@@ -780,7 +783,7 @@ mod tests {
 
         // Explicit `rebuild_if_new_slot = Some(false)` suppresses the rebuild cleanly.
         let mut req_off = req;
-        req_off.rebuild_if_new_slot = Some(false);
+        req_off.upgrade.rebuild_if_new_slot = Some(false);
         let env_off = SolveEnv::build(&uni, &req_off, filters, &mut set_cache).unwrap();
         assert!(!env_off.rebuild_if_new_slot);
         let (res_off, _) = solve_and_order(&env_off);

@@ -349,15 +349,17 @@ impl ResolveFilters {
     pub(crate) fn from_request(
         request: &ResolveRequest,
     ) -> Result<(Self, Vec<String>), TargetError> {
-        let exclude = FilterSet::from_raw_list(&request.exclude, "--exclude")?;
-        let usepkg_exclude = FilterSet::from_raw_list(&request.usepkg_exclude, "--usepkg-exclude")?;
-        let usepkg_include = FilterSet::from_raw_list(&request.usepkg_include, "--usepkg-include")?;
+        let exclude = FilterSet::from_raw_list(&request.selection.exclude, "--exclude")?;
+        let usepkg_exclude =
+            FilterSet::from_raw_list(&request.selection.usepkg_exclude, "--usepkg-exclude")?;
+        let usepkg_include =
+            FilterSet::from_raw_list(&request.selection.usepkg_include, "--usepkg-include")?;
         let getbinpkg_exclude =
-            FilterSet::from_raw_list(&request.getbinpkg_exclude, "--getbinpkg-exclude")?;
+            FilterSet::from_raw_list(&request.selection.getbinpkg_exclude, "--getbinpkg-exclude")?;
         let getbinpkg_include =
-            FilterSet::from_raw_list(&request.getbinpkg_include, "--getbinpkg-include")?;
+            FilterSet::from_raw_list(&request.selection.getbinpkg_include, "--getbinpkg-include")?;
         let buildpkg_exclude =
-            FilterSet::from_raw_list(&request.buildpkg_exclude, "--buildpkg-exclude")?;
+            FilterSet::from_raw_list(&request.selection.buildpkg_exclude, "--buildpkg-exclude")?;
 
         let mut warnings = Vec::new();
         let (usepkg_exclude, usepkg_include) = cancel_exact_overlaps(
@@ -377,7 +379,7 @@ impl ResolveFilters {
 
         // Portage `emerge` / `depgraph._select_pkg_highest_available_imp` (`VIS-02`):
         // `--usepkg-exclude-live` defaults to disabled (`false`) unless explicitly enabled.
-        let usepkg_exclude_live = request.usepkg_exclude_live.unwrap_or(false);
+        let usepkg_exclude_live = request.selection.usepkg_exclude_live.unwrap_or(false);
 
         Ok((
             Self {

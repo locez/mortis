@@ -201,9 +201,9 @@ fn world_update_hydrates_installed_vdb_overlay_upgrade() {
     let engine = engine_with(Arc::clone(&hydrator));
 
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
-    r.newuse = true;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
+    r.upgrade.newuse = true;
     let plan = engine.resolve_with_hydration(&mut data, &r, 5);
 
     assert!(plan.is_resolved(), "{:?}", plan.conflict);

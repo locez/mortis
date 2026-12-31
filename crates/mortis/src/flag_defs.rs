@@ -1,11 +1,38 @@
 //! Canonical CLI flag table (`FLAGS`) shared by `flag_spec`, `flag_help`,
-//! `args`, and dynamic shell completions.
+//! `args_solver`, `default_opts`, `resume_opts`, and dynamic shell completions.
 
 use super::{
-    ALL_OUTPUT, AUTOUNMASK_CONTINUE_VALUES, COLOR_VALUES, COMMON, CONFIG, DEPS, DESELECT, DOCTOR,
-    EXEC, FETCH, FETCH_OWNED, FlagSpec, FlagTier, MERGE_VALUES, PRUNE, QUERY, REPLAY, RESOLVE,
-    SEARCH, SOLVER, SOLVER_VALUES, SYNC, UPGRADE, USE, ValueKind, WHY,
+    ALL_OUTPUT, AUTOUNMASK_CONTINUE_VALUES, BinpkgFlag, COLOR_VALUES, COMMON, CONFIG, DEPS,
+    DESELECT, DOCTOR, EXEC, FETCH, FETCH_OWNED, FieldLens, FlagSpec, FlagTier, MERGE_VALUES,
+    MyoptFormat, OptBinding, PRUNE, QUERY, REPLAY, RESOLVE, ResumePolicy, SEARCH, SOLVER,
+    SOLVER_VALUES, SYNC, UPGRADE, USE, ValueKind, WHY,
 };
+
+macro_rules! lens {
+    ($grp:ident . $field:ident) => {
+        lens!($grp.$field, $field)
+    };
+    ($grp:ident . $field:ident, $exp:ident) => {
+        FieldLens {
+            get: |r| &r.$grp.$field,
+            get_mut: |r| &mut r.$grp.$field,
+            exp: |e| e.$exp,
+            mark: |e| e.$exp = true,
+        }
+    };
+}
+
+macro_rules! rb {
+    ($grp:ident . $field:ident) => {
+        OptBinding::ReqBool(lens!($grp.$field))
+    };
+}
+
+macro_rules! rob {
+    ($grp:ident . $field:ident) => {
+        OptBinding::ReqOptBool(lens!($grp.$field))
+    };
+}
 
 const fn flag(
     short: Option<char>,
@@ -24,6 +51,8 @@ const fn flag(
         scopes,
         tier,
         help,
+        binding: None,
+        resume: ResumePolicy::Unmanaged,
     }
 }
 
@@ -72,6 +101,8 @@ const fn atom_flag(
     scopes: u32,
     tier: FlagTier,
     help: &'static str,
+    idx: u8,
+    lens: FieldLens<Vec<String>>,
 ) -> FlagSpec {
     flag(
         None,
@@ -81,6 +112,10 @@ const fn atom_flag(
         scopes,
         tier,
         help,
+    )
+    .opt(
+        OptBinding::AtomList(idx, lens),
+        ResumePolicy::Persist(MyoptFormat::AtomList),
     )
 }
 
@@ -100,6 +135,14 @@ const fn opt_yn_adv(long: &'static str, scopes: u32, help: &'static str) -> Flag
     opt_yn(None, long, scopes, FlagTier::Advanced, help)
 }
 
+const fn au_bool(
+    long: &'static str,
+    help: &'static str,
+    lens: FieldLens<Option<bool>>,
+) -> FlagSpec {
+    opt_yn_adv(long, SOLVER, help).bind(OptBinding::ReqOptBool(lens))
+}
+
 const fn text_flag(long: &'static str, scopes: u32, help: &'static str) -> FlagSpec {
     flag(
         None,
@@ -113,8 +156,12 @@ const fn text_flag(long: &'static str, scopes: u32, help: &'static str) -> FlagS
 }
 
 use FlagTier::{Advanced as Adv, Common as Com};
+use MyoptFormat::{AlwaysYn, Bool as MvBool, Deep as MvDeep, OptBoolPortage, OptU64, OptYn};
+use OptBinding as Ob;
+use ResumePolicy::{Ephemeral, Persist, RestoreOnly};
 
-/// Canonical flag table (single source of truth for help, args, and completions).
+/// Canonical flag table (single source of truth for help, args, default_opts,
+/// resume_opts, and shell completions).
 pub(crate) const FLAGS: &[FlagSpec] = &[
     // --- Common solver & execution options ---
     bare(
@@ -123,7 +170,8 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         SOLVER | FETCH_OWNED | PRUNE | DESELECT | SYNC,
         Com,
         "Preview only (weave: clean plan; prune/fetch/sync/deselect: dry-run)",
-    ),
+    )
+    .opt(Ob::Pretend, Ephemeral),
     bare(
         None,
         "sync",
@@ -144,7 +192,8 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         EXEC,
         Com,
         "Write Portage config fixes on fixable conflicts [default: n]",
-    ),
+    )
+    .bind(Ob::AutounmaskWrite),
     flag(
         None,
         "autounmask-continue",
@@ -153,28 +202,32 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         EXEC,
         Com,
         "Continue after --autounmask-write [default: auto (y with --ask, else n)]",
-    ),
+    )
+    .bind(Ob::AutounmaskContinue),
     opt_yn(
         Some('a'),
         "ask",
         EXEC | PRUNE | DESELECT | CONFIG,
         Com,
         "Prompt before merging, unmerging or configuring",
-    ),
+    )
+    .opt(Ob::Ask, Ephemeral),
     bare(
         Some('y'),
         "yes",
         EXEC | PRUNE | DESELECT | CONFIG,
         Com,
         "Skip confirmation prompt (overrides EMERGE_DEFAULT_OPTS --ask)",
-    ),
+    )
+    .bind(Ob::Yes),
     bare(
         Some('u'),
         "update",
         SOLVER,
         Com,
         "Update packages to best available versions",
-    ),
+    )
+    .opt(rb!(upgrade.update), Persist(MvBool)),
     flag(
         Some('D'),
         "deep",
@@ -183,89 +236,102 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         SOLVER,
         Com,
         "Traverse entire dependency tree (or up to depth N)",
-    ),
+    )
+    .opt(Ob::Deep, Persist(MvDeep)),
     bare(
         Some('N'),
         "newuse",
         SOLVER,
         Com,
         "Rebuild packages whose USE flags changed",
-    ),
+    )
+    .opt(rb!(upgrade.newuse), Persist(MvBool)),
     bare(
         None,
         "newrepo",
         SOLVER,
         Adv,
         "Rebuild when the preferred repository changes",
-    ),
+    )
+    .opt(rb!(upgrade.newrepo), Persist(MvBool)),
     bare(
         Some('U'),
         "changed-use",
         SOLVER,
         Com,
         "Rebuild on effective USE flag changes only",
-    ),
+    )
+    .opt(rb!(upgrade.changed_use), Persist(MvBool)),
     opt_yn(
         Some('k'),
         "usepkg",
         SOLVER,
         Com,
         "Prefer local binary packages",
-    ),
+    )
+    .opt(Ob::Binpkg(BinpkgFlag::Usepkg), Persist(MvBool)),
     opt_yn(
         Some('g'),
         "getbinpkg",
         SOLVER,
         Com,
         "Fetch remote binary packages from binhosts",
-    ),
+    )
+    .opt(Ob::Binpkg(BinpkgFlag::Getbinpkg), Persist(MvBool)),
     opt_yn(
         Some('K'),
         "usepkgonly",
         SOLVER,
         Com,
         "Use binary packages only",
-    ),
+    )
+    .opt(Ob::Binpkg(BinpkgFlag::Usepkgonly), Persist(MvBool)),
     opt_yn(
         Some('G'),
         "getbinpkgonly",
         SOLVER,
         Com,
         "Fetch and use remote binary packages only",
-    ),
+    )
+    .opt(Ob::Binpkg(BinpkgFlag::Getbinpkgonly), Persist(MvBool)),
     bare(
         Some('1'),
         "oneshot",
         SOLVER,
         Com,
         "Do not add targets to @selected",
-    ),
+    )
+    .opt(rb!(selection.oneshot), Persist(MvBool)),
     opt_yn_adv(
         "select",
         SOLVER,
         "Add targets to @selected [default: y; =n implies --oneshot]",
-    ),
+    )
+    .opt(Ob::Select, RestoreOnly),
     opt_yn(
         Some('t'),
         "tree",
         RESOLVE | EXEC | REPLAY,
         Com,
         "Display dependency plan as an indented tree",
-    ),
+    )
+    .opt(Ob::Tree, Ephemeral),
     bare(
         None,
         "resume",
         EXEC,
         Com,
         "Resume the last interrupted weave/upgrade from /var/cache/edb/mtimedb",
-    ),
+    )
+    .with_resume(Ephemeral),
     bare(
         None,
         "skipfirst",
         EXEC,
         Com,
         "With --resume, skip the first remaining package and its dependents",
-    ),
+    )
+    .with_resume(Ephemeral),
     bare(
         Some('f'),
         "fetchonly",
@@ -281,7 +347,8 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         EXEC,
         Com,
         "Concurrent source builds [bare: CPUs; default: EMERGE_DEFAULT_OPTS or auto (1..8 by CPU/RAM)]",
-    ),
+    )
+    .bind(Ob::Jobs),
     flag(
         Some('j'),
         "jobs",
@@ -290,7 +357,8 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         FETCH | FETCH_OWNED,
         Com,
         "Concurrent downloads [bare: CPUs; default: 8]",
-    ),
+    )
+    .bind(Ob::Jobs),
     flag(
         Some('j'),
         "jobs",
@@ -327,6 +395,8 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         SOLVER | FETCH_OWNED | PRUNE,
         Com,
         "Exclude matching package atom from merge/removal (repeatable)",
+        0,
+        lens!(selection.exclude),
     ),
     // --- Search common options ---
     bare(
@@ -434,14 +504,16 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         ALL_OUTPUT | CONFIG | REPLAY,
         Com,
         "Verbose output (full USE flags, detailed chains)",
-    ),
+    )
+    .opt(Ob::Verbose, Ephemeral),
     opt_yn(
         Some('q'),
         "quiet",
         ALL_OUTPUT | CONFIG | REPLAY,
         Com,
         "Quiet/compact output",
-    ),
+    )
+    .opt(Ob::Quiet, Ephemeral),
     flag(
         None,
         "color",
@@ -450,7 +522,8 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         ALL_OUTPUT | CONFIG,
         Com,
         "Color output (auto, y/always, n/never) [inherits EMERGE_DEFAULT_OPTS]",
-    ),
+    )
+    .opt(Ob::Color, Ephemeral),
     flag(
         None,
         "color",
@@ -474,79 +547,78 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         SOLVER,
         Adv,
         "Assume no packages are installed",
-    ),
+    )
+    .opt(rb!(upgrade.empty_tree), Persist(MvBool)),
     bare(
         Some('n'),
         "noreplace",
         SOLVER,
         Adv,
         "Skip already-installed targets",
-    ),
-    opt_yn(
-        None,
-        "changed-slot",
-        SOLVER,
-        Adv,
-        "Rebuild on slot/subslot changes",
-    ),
-    opt_yn(
-        None,
+    )
+    .opt(rb!(selection.noreplace), Persist(MvBool)),
+    opt_yn_adv("changed-slot", SOLVER, "Rebuild on slot/subslot changes")
+        .opt(rb!(upgrade.changed_slot), Persist(MvBool)),
+    opt_yn_adv(
         "changed-deps",
         SOLVER,
-        Adv,
         "Rebuild installed packages whose dependencies changed [default: n]",
-    ),
-    opt_yn(
-        None,
+    )
+    .opt(rb!(upgrade.changed_deps), Persist(MvBool)),
+    opt_yn_adv(
         "complete-graph",
         SOLVER,
-        Adv,
         "Include reverse dependencies of updated packages in the calculation",
-    ),
-    opt_yn(
-        None,
+    )
+    .opt(rob!(graph.complete_graph), Persist(OptBoolPortage)),
+    opt_yn_adv(
         "selective",
         SOLVER,
-        Adv,
         "Avoid reinstalling already-installed targets [default: auto]",
-    ),
+    )
+    .opt(rob!(selection.selective), Persist(OptBoolPortage)),
     bool_yn(
         "with-bdeps",
         SOLVER | PRUNE,
         "Include build-time dependencies for installed pkgs",
-    ),
+    )
+    .opt(rob!(graph.with_bdeps), Persist(OptYn)),
     bool_yn(
         "with-bdeps-auto",
         SOLVER,
         "Enable automatic --with-bdeps under --deep [default: y]",
-    ),
+    )
+    .opt(rob!(graph.with_bdeps_auto), Persist(OptYn)),
     opt_yn_adv(
         "rebuild-if-new-slot",
         SOLVER,
         "Rebuild := consumers onto newly available higher slots [default: y]",
-    ),
+    )
+    .opt(rob!(upgrade.rebuild_if_new_slot), Persist(OptYn)),
     opt_yn_adv(
         "ignore-built-slot-operator-deps",
         SOLVER,
         "Ignore built := slot-operator deps on VDB/binpkgs [default: n]",
-    ),
+    )
+    .opt(rb!(upgrade.ignore_built_slot_operator_deps), Persist(MvBool)),
     bool_yn(
         "binpkg-respect-use",
         SOLVER,
         "Require binpkg USE flags to match",
-    ),
+    )
+    .opt(rob!(binpkg.binpkg_respect_use), Persist(OptYn)),
     opt_yn_adv(
         "binpkg-respect-user-patches",
         SOLVER,
         "Require binpkg USER_PATCHES to match /etc/portage/patches [default: y]",
-    ),
-    opt_yn(
-        None,
+    )
+    .opt(rob!(binpkg.binpkg_respect_user_patches), Persist(OptYn)),
+    opt_yn_adv(
         "rebuilt-binaries",
         SOLVER,
-        Adv,
         "Replace installed pkgs with rebuilt binpkgs [default: auto on -uDK/-uDG]",
-    ),
+    )
+    .opt(rob!(binpkg.rebuilt_binaries), Persist(OptBoolPortage)),
     flag(
         None,
         "rebuilt-binaries-timestamp",
@@ -555,63 +627,74 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         SOLVER,
         Adv,
         "Only replace installed pkgs with binpkgs built at or after UNIX timestamp <SECS>",
-    ),
-    opt_yn(
-        None,
+    )
+    .opt(Ob::RebuiltBinariesTimestamp, Persist(OptU64)),
+    opt_yn_adv(
         "binpkg-changed-deps",
         SOLVER,
-        Adv,
         "Ignore binpkgs whose deps differ from live ebuilds [default: auto unless -K/-G]",
-    ),
+    )
+    .opt(rob!(binpkg.binpkg_changed_deps), Persist(OptYn)),
     atom_flag(
         "usepkg-exclude",
         SOLVER | FETCH_OWNED,
         Adv,
         "Ignore binary packages matching atom (repeatable)",
+        1,
+        lens!(selection.usepkg_exclude),
     ),
     atom_flag(
         "usepkg-include",
         SOLVER | FETCH_OWNED,
         Adv,
         "Only allow binary packages matching atom (repeatable)",
+        2,
+        lens!(selection.usepkg_include),
     ),
     atom_flag(
         "getbinpkg-exclude",
         SOLVER | FETCH_OWNED,
         Adv,
         "Ignore remote binary packages matching atom (repeatable)",
+        3,
+        lens!(selection.getbinpkg_exclude),
     ),
     atom_flag(
         "getbinpkg-include",
         SOLVER | FETCH_OWNED,
         Adv,
         "Only allow remote binary packages matching atom (repeatable)",
+        4,
+        lens!(selection.getbinpkg_include),
     ),
     atom_flag(
         "buildpkg-exclude",
         SOLVER,
         Adv,
         "Exclude matching atoms from proactive binary package builds (repeatable)",
+        5,
+        lens!(selection.buildpkg_exclude),
     ),
-    opt_yn(
-        None,
+    opt_yn_adv(
         "usepkg-exclude-live",
         SOLVER | FETCH_OWNED,
-        Adv,
         "Ignore binary packages with PROPERTIES=live [default: n]",
-    ),
+    )
+    .opt(rob!(selection.usepkg_exclude_live), Persist(OptBoolPortage)),
     bool_yn(
         "dynamic-deps",
         SOLVER | PRUNE,
         "Use live repo deps for installed pkgs [default: y]",
-    ),
+    )
+    .opt(rb!(graph.dynamic_deps), Persist(AlwaysYn)),
     bare(
         None,
         "verbose-conflicts",
         SOLVER | REPLAY,
         Adv,
         "Show full expanded conflict and skipped-update details",
-    ),
+    )
+    .opt(rb!(graph.verbose_conflicts), Ephemeral),
     flag(
         None,
         "dump-snapshot",
@@ -643,14 +726,16 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         EXEC | PRUNE | DESELECT,
         Adv,
         "Plan execution / removal barrier schedule only",
-    ),
+    )
+    .opt(Ob::DryRun, Ephemeral),
     bare(
         None,
         "dry-run",
         FETCH | FETCH_OWNED,
         Com,
         "Report what would be fetched, download nothing",
-    ),
+    )
+    .bind(Ob::DryRun),
     bare(
         None,
         "dry-run",
@@ -658,46 +743,47 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         Com,
         "Report planned sync actions without modifying repositories",
     ),
-    opt_yn_adv(
+    au_bool(
         "autounmask",
-        SOLVER,
         "Allow autounmask proposals (pass =n to disable all autounmasking)",
+        lens!(autounmask.enabled, autounmask),
     ),
-    opt_yn_adv(
+    au_bool(
         "autounmask-license",
-        SOLVER,
         "Allow license changes during autounmask [default: y]",
+        lens!(autounmask.allow_license, autounmask_license),
     ),
-    opt_yn_adv(
+    au_bool(
         "autounmask-keep-masks",
-        SOLVER,
         "Prevent package.unmask and ** missing-keyword autounmask changes",
+        lens!(autounmask.keep_masks, autounmask_keep_masks),
     ),
-    opt_yn_adv(
+    au_bool(
         "autounmask-keep-keywords",
-        SOLVER,
         "Prevent package.accept_keywords autounmask changes",
+        lens!(autounmask.keep_keywords, autounmask_keep_keywords),
     ),
-    opt_yn_adv(
+    au_bool(
         "autounmask-use",
-        SOLVER,
         "Allow package.use changes during autounmask [default: y]",
+        lens!(autounmask.allow_use, autounmask_use),
     ),
-    opt_yn_adv(
+    au_bool(
         "autounmask-backtrack",
-        SOLVER,
         "Accepted for emerge compatibility (CDCL SAT needs no backtrack cutoff)",
+        lens!(autounmask.backtrack, autounmask_backtrack),
     ),
-    opt_yn_adv(
+    au_bool(
         "autounmask-unrestricted-atoms",
-        SOLVER,
         "Emit >= atoms instead of = atoms when possible for autounmask",
+        lens!(autounmask.unrestricted_atoms, autounmask_unrestricted_atoms),
     ),
     opt_yn_adv(
         "autounmask-only",
         EXEC,
         "Perform autounmask resolution/writing only without merging packages",
-    ),
+    )
+    .bind(Ob::AutounmaskOnly),
     text_flag(
         "accept-properties",
         SOLVER,
@@ -741,14 +827,14 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         EXEC,
         Adv,
         "Pause new builds above 1-min load average",
-    ),
-    opt_yn(
-        None,
+    )
+    .bind(Ob::LoadAverage),
+    opt_yn_adv(
         "keep-going",
         EXEC | PRUNE,
-        Adv,
         "Continue independent branches on failure",
-    ),
+    )
+    .opt(Ob::KeepGoing, Persist(MvBool)),
     flag(
         None,
         "merge",

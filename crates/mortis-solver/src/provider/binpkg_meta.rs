@@ -96,7 +96,7 @@ impl PortageProvider<'_> {
         if !want_update {
             return false;
         }
-        if self.request.usepkgonly {
+        if self.request.binpkg.usepkgonly {
             if live_sub.is_none() {
                 live_sub = self.dynamic_vdb_deps(vdb_idx);
             }
@@ -204,8 +204,8 @@ impl PortageProvider<'_> {
     /// Fast path: exits after one `BTreeSet::contains` lookup when
     /// `buildpkg-proactive` is unset.
     pub(super) fn vdb_needs_proactive_buildpkg(&self, vdb_meta: &CandidateMeta) -> bool {
-        if !self.request.update
-            || self.request.usepkgonly
+        if !self.request.upgrade.update
+            || self.request.binpkg.usepkgonly
             || !self.universe.config.features.contains("buildpkg-proactive")
         {
             return false;
@@ -329,8 +329,8 @@ impl PortageProvider<'_> {
                 .union(&eb_meta.eff_use.masked)
                 .cloned()
                 .collect();
-            let newuse_mode =
-                self.request.newuse || (self.binpkg_respect_use() && !self.request.changed_use);
+            let newuse_mode = self.request.upgrade.newuse
+                || (self.binpkg_respect_use() && !self.request.upgrade.changed_use);
             if !reinstall_for_flags(
                 newuse_mode,
                 &forced_or_masked,
@@ -396,25 +396,26 @@ impl PortageProvider<'_> {
         meta.slot = &eff_slot;
         let binpkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
         let check_changed_deps = self.binpkg_changed_deps_enabled();
-        let live_ebuild =
-            (!self.request.usepkgonly || check_changed_deps || self.request.changed_slot)
-                .then(|| {
-                    self.universe
-                        .repos
-                        .find(&eff_cpv, binpkg_repo)
-                        .or_else(|| self.universe.repos.find(&eff_cpv, None))
-                })
-                .flatten();
+        let live_ebuild = (!self.request.binpkg.usepkgonly
+            || check_changed_deps
+            || self.request.upgrade.changed_slot)
+            .then(|| {
+                self.universe
+                    .repos
+                    .find(&eff_cpv, binpkg_repo)
+                    .or_else(|| self.universe.repos.find(&eff_cpv, None))
+            })
+            .flatten();
         // Compare strictly explicit `IUSE`, and under `--usepkgonly` do not
         // consult `porttree` for `cur_iuse` (`VIS-08`).
-        let desired = if self.request.usepkgonly {
+        let desired = if self.request.binpkg.usepkgonly {
             self.universe.evaluator.eval_use(&meta)
         } else {
             live_ebuild
                 .map(|eb| self.universe.evaluator.eval_use(&PkgMeta::from(eb)))
                 .unwrap_or_else(|| self.universe.evaluator.eval_use(&meta))
         };
-        let desired_iuse = if self.request.usepkgonly {
+        let desired_iuse = if self.request.binpkg.usepkgonly {
             &built.iuse
         } else {
             &desired.iuse
@@ -423,7 +424,8 @@ impl PortageProvider<'_> {
         let forced_or_masked: BTreeSet<String> =
             desired.forced.union(&desired.masked).cloned().collect();
         let respect_use = self.binpkg_respect_use();
-        let newuse_mode = self.request.newuse || (respect_use && !self.request.changed_use);
+        let newuse_mode =
+            self.request.upgrade.newuse || (respect_use && !self.request.upgrade.changed_use);
         let use_diff = reinstall_for_flags(
             newuse_mode,
             &forced_or_masked,
@@ -439,7 +441,10 @@ impl PortageProvider<'_> {
             binpkg_idx,
             &eff_cpv,
             &eff_slot.slot,
-            self.request.binpkg_respect_user_patches.unwrap_or(true),
+            self.request
+                .binpkg
+                .binpkg_respect_user_patches
+                .unwrap_or(true),
         );
         let check_deps_differ =
             || live_ebuild.is_some_and(|eb| self.binpkg_deps_differ(pkg, eb, &built.enabled));
@@ -463,7 +468,7 @@ impl PortageProvider<'_> {
         )
         .into_parts();
 
-        let binpkg_no_equiv_ebuild = !self.request.usepkgonly
+        let binpkg_no_equiv_ebuild = !self.request.binpkg.usepkgonly
             && !self.has_visible_equiv_ebuild(&eff_cpv, &eff_cpn, binpkg_repo);
 
         let prio = pkg
@@ -565,7 +570,7 @@ impl PortageProvider<'_> {
             ],
             ebuild,
             enabled,
-            self.request.with_bdeps == Some(true),
+            self.request.graph.with_bdeps == Some(true),
         )
     }
 

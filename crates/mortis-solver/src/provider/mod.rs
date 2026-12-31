@@ -272,7 +272,7 @@ impl<'a> PortageProvider<'a> {
                     guard_reqs.push(ConditionalRequirement::from(Requirement::Single(vs)));
                 }
             }
-            if self.request.empty_tree {
+            if self.request.upgrade.empty_tree {
                 guard_reqs.extend(reqs);
                 reqs = guard_reqs;
             } else {
@@ -480,7 +480,10 @@ mod tests {
         let universe = PortageUniverse::from_snapshot(&snap, UniverseOptions::default());
         let filters = ResolveFilters::default();
         let req_on = ResolveRequest {
-            usepkg: true,
+            binpkg: mortis_plan::BinpkgPolicy {
+                usepkg: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let empty_sets = BTreeMap::new();

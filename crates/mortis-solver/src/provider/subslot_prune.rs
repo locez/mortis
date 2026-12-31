@@ -129,7 +129,7 @@ impl PortageProvider<'_> {
                     cands_for_rebuilt,
                     Some(vdb_meta),
                 ),
-                rebuilt_binaries_timestamp: self.request.rebuilt_binaries_timestamp,
+                rebuilt_binaries_timestamp: self.request.binpkg.rebuilt_binaries_timestamp,
             };
             if vdb_meta.excluded.is_some()
                 || !vdb_meta

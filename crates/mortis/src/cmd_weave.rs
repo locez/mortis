@@ -174,7 +174,6 @@ pub(crate) fn weave_cmd(args: WeaveArgs) -> Result<u8, String> {
 /// emits Portage's `_emerge/actions.py:4044-4052` warning when `--autounmask=n`
 /// disables an explicit `--autounmask-continue=y`.
 pub(crate) fn sync_autounmask_request(args: &mut WeaveArgs) {
-    args.request.autounmask_license = Some(args.autounmask.license);
     args.request.autounmask.allow_license = Some(args.autounmask.license);
     if args.request.autounmask.enabled == Some(false)
         && args.autounmask.continue_mode == AutounmaskContinue::Yes

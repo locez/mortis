@@ -92,7 +92,7 @@ impl PortageProvider<'_> {
                     // Under `--emptytree` (`docs/COMPATIBILITY.md` §5), skip force-rebuilt VDB
                     // entries so an already-in-graph slot (Tier 3) beats redundantly rebuilding
                     // an older installed slot, while Tier 4 still preserves standalone VDB slots.
-                    let vdb_hit = self.has_matching_vdb(atom, self.request.empty_tree);
+                    let vdb_hit = self.has_matching_vdb(atom, self.request.upgrade.empty_tree);
                     if !vdb_hit {
                         all_vdb = false;
                     }
@@ -128,7 +128,8 @@ impl PortageProvider<'_> {
                                 && self
                                     .canonical_vdb_idx_for_slot(&atom.cpn, s)
                                     .is_some_and(|vi| {
-                                        (!self.request.empty_tree || !self.is_vdb_force_rebuilt(vi))
+                                        (!self.request.upgrade.empty_tree
+                                            || !self.is_vdb_force_rebuilt(vi))
                                             && self.cached_vdb_meta(vi).matches_atom(atom)
                                     })
                         });
@@ -236,7 +237,7 @@ impl PortageProvider<'_> {
         }
         let owner_sid = branches[0].1;
         let is_root = owner_sid.is_none();
-        if self.request.empty_tree {
+        if self.request.upgrade.empty_tree {
             let mut scored: Vec<(AnyOfBranchKey, SolvableId)> = branches
                 .iter()
                 .map(|(sid, own, items, bidx)| (self.score_any_of_branch(*own, items, *bidx), *sid))
@@ -245,9 +246,9 @@ impl PortageProvider<'_> {
             return scored.into_iter().map(|(_, sid)| sid).collect();
         }
         let want_update = if is_root {
-            self.request.update
+            self.request.upgrade.update
         } else {
-            self.request.update && self.request.deep
+            self.request.upgrade.update && self.request.upgrade.deep
         };
 
         let mut cohort: Vec<AnyOfCohortEntry> = Vec::new();
@@ -472,7 +473,7 @@ impl PortageProvider<'_> {
     }
 
     fn preferred_bfs_candidate(&self, cpn: &Cpn, slot: &str) -> Option<BfsCandidate> {
-        let within_deep = self.request.deep && self.slot_within_deep_limit(cpn, slot);
+        let within_deep = self.request.upgrade.deep && self.slot_within_deep_limit(cpn, slot);
         self.preferred_bfs_candidate_with_scope(cpn, slot, within_deep)
     }
 
@@ -499,13 +500,18 @@ impl PortageProvider<'_> {
                     meta: Rc::clone(vdb_meta),
                 });
             }
-            if !self.request.empty_tree {
+            if !self.request.upgrade.empty_tree {
                 let force_rebuild = is_preserved || (is_reinstall_target && !self.is_selective());
                 let masked_downgrade = want_check
-                    && self.vdb_needs_visible_replacement(*vdb_idx, vdb_meta, self.request.update);
+                    && self.vdb_needs_visible_replacement(
+                        *vdb_idx,
+                        vdb_meta,
+                        self.request.upgrade.update,
+                    );
                 if !force_rebuild
                     && !masked_downgrade
-                    && !(want_check && (self.request.update || self.request.newrepo))
+                    && !(want_check
+                        && (self.request.upgrade.update || self.request.upgrade.newrepo))
                 {
                     return Some(BfsCandidate::Vdb {
                         vdb_idx: *vdb_idx,
@@ -515,7 +521,7 @@ impl PortageProvider<'_> {
                 let best_repl = self.best_visible_bfs_replacement(cpn, slot);
                 if !force_rebuild && !masked_downgrade {
                     let upgrade = best_repl.as_ref().is_some_and(|r| {
-                        (self.request.update && r.meta().cpv.version > vdb_meta.cpv.version)
+                        (self.request.upgrade.update && r.meta().cpv.version > vdb_meta.cpv.version)
                             || self.repo_change(vdb_meta, r.meta())
                     });
                     if !upgrade {
@@ -568,7 +574,7 @@ impl PortageProvider<'_> {
     ) {
         let cross_root = self.is_cross_root();
         let enabled = &cand.meta().eff_use.enabled;
-        let strip_built_slots = self.request.ignore_built_slot_operator_deps
+        let strip_built_slots = self.request.upgrade.ignore_built_slot_operator_deps
             && matches!(cand, BfsCandidate::Vdb { .. } | BfsCandidate::Binpkg { .. });
         let parse = |raw: &str, updates: &IndexedUpdates, out: &mut Vec<GroundedAtom>| {
             parse_unconditional_atoms_into(
@@ -589,7 +595,9 @@ impl PortageProvider<'_> {
             [(DepClass, &str); 5],
         ) = match cand {
             BfsCandidate::Vdb { vdb_idx, .. } => {
-                if !depth_scan && (!self.request.deep || !self.vdb_within_deep_limit(*vdb_idx)) {
+                if !depth_scan
+                    && (!self.request.upgrade.deep || !self.vdb_within_deep_limit(*vdb_idx))
+                {
                     return;
                 }
                 let vdb = &self.universe.vdb.packages[*vdb_idx];
@@ -708,7 +716,9 @@ impl PortageProvider<'_> {
             &atom.cpn,
             atom.slot.as_ref(),
             match deep_in_scope_override {
-                Some(in_scope) => !self.request.empty_tree && !(self.request.update && in_scope),
+                Some(in_scope) => {
+                    !self.request.upgrade.empty_tree && !(self.request.upgrade.update && in_scope)
+                }
                 None => self.prefer_installed_slot(false),
             },
         );
@@ -730,7 +740,7 @@ impl PortageProvider<'_> {
     }
 
     pub(super) fn ensure_deep_limit_depths(&self) {
-        let Some(limit) = self.request.deep_limit else {
+        let Some(limit) = self.request.upgrade.deep_limit else {
             return;
         };
         if self.state.borrow().deep_limit_depths.is_none() {
@@ -753,7 +763,7 @@ impl PortageProvider<'_> {
     /// Whether `(cpn, slot)` is within finite `--deep=<N>` upgrade/check scope
     /// (`depth <= N`; always `true` when `deep_limit` is unset or `--emptytree`).
     pub(crate) fn slot_within_deep_limit(&self, cpn: &Cpn, slot: &str) -> bool {
-        if self.request.deep_limit.is_none() || self.request.empty_tree {
+        if self.request.upgrade.deep_limit.is_none() || self.request.upgrade.empty_tree {
             return true;
         }
         self.deep_limit_slot_depth(cpn, slot).is_some()
@@ -761,7 +771,7 @@ impl PortageProvider<'_> {
 
     /// Whether any known slot of `cpn` is within finite `--deep=<N>` scope.
     pub(crate) fn cpn_within_deep_limit(&self, cpn: &Cpn) -> bool {
-        if self.request.deep_limit.is_none() || self.request.empty_tree {
+        if self.request.upgrade.deep_limit.is_none() || self.request.upgrade.empty_tree {
             return true;
         }
         self.ensure_deep_limit_depths();
@@ -781,7 +791,7 @@ impl PortageProvider<'_> {
     /// `depgraph._want_update_pkg`): an installed package at depth `d` from
     /// the arguments recurses only when `d + 1 <= N`.
     pub(crate) fn vdb_within_deep_limit(&self, vdb_idx: usize) -> bool {
-        let Some(limit) = self.request.deep_limit else {
+        let Some(limit) = self.request.upgrade.deep_limit else {
             return true;
         };
         let (eff_cpv, eff_slot) = self.universe.effective_vdb_cpv_slot(vdb_idx);

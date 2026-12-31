@@ -19,11 +19,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use flate2::Compression as GzLevel;
 use flate2::write::GzEncoder;
+use mortis_merge::elf::{PreservedLibEntry, PreservedLibRegistry};
+use mortis_merge::protect::ConfMem;
 use mortis_merge::{
     BinpkgMergeInput, LifecycleHook, MergeConfig, MergeEngine, MergeError, MergeFeatures,
     PhaseKind, PhaseRequest, StagedMergeInput,
 };
 use mortis_store::digest::HashAlgo;
+use mortis_store::lock::LockGuard;
 use mortis_store::vdb::load_vdb;
 
 const TAR_BLOCK: usize = 512;
@@ -92,18 +95,24 @@ fn make_config(base: &Path) -> MergeConfig {
     }
 }
 
+type FinalizeEnvCb = Box<dyn Fn(&Path) + Send + Sync>;
+
 struct FlexibleHook<F = fn(&PhaseRequest) -> Result<Vec<String>, MergeError>> {
     calls: Mutex<Vec<PhaseRequest>>,
+    finalize_env_calls: Mutex<usize>,
     fail_on: HashSet<PhaseKind>,
     on_call: Option<F>,
+    on_finalize_env: Option<FinalizeEnvCb>,
 }
 
 impl Default for FlexibleHook {
     fn default() -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
+            finalize_env_calls: Mutex::new(0),
             fail_on: HashSet::new(),
             on_call: None,
+            on_finalize_env: None,
         }
     }
 }
@@ -112,8 +121,10 @@ impl FlexibleHook {
     fn failing(phases: impl IntoIterator<Item = PhaseKind>) -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
+            finalize_env_calls: Mutex::new(0),
             fail_on: phases.into_iter().collect(),
             on_call: None,
+            on_finalize_env: None,
         }
     }
 }
@@ -125,15 +136,26 @@ where
     fn with_cb(cb: F) -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
+            finalize_env_calls: Mutex::new(0),
             fail_on: HashSet::new(),
             on_call: Some(cb),
+            on_finalize_env: None,
         }
+    }
+
+    fn with_finalize_env_cb(mut self, cb: impl Fn(&Path) + Send + Sync + 'static) -> Self {
+        self.on_finalize_env = Some(Box::new(cb));
+        self
     }
 }
 
 impl<F> FlexibleHook<F> {
     fn calls(&self) -> Vec<PhaseRequest> {
         self.calls.lock().unwrap().clone()
+    }
+
+    fn finalize_env_calls(&self) -> usize {
+        *self.finalize_env_calls.lock().unwrap()
     }
 }
 
@@ -155,7 +177,11 @@ where
         Ok(Vec::new())
     }
 
-    fn finalize_env(&self, _root: &Path) -> Result<Vec<String>, MergeError> {
+    fn finalize_env(&self, root: &Path) -> Result<Vec<String>, MergeError> {
+        *self.finalize_env_calls.lock().unwrap() += 1;
+        if let Some(cb) = &self.on_finalize_env {
+            cb(root);
+        }
         Ok(Vec::new())
     }
 }
@@ -818,4 +844,109 @@ fn binpkg_pretend_and_instprep_abort_before_touching_root_or_vdb() {
     );
     assert!(!cfg2.root.join("usr/bin/prep").exists());
     assert!(!cfg2.vdb_dir.join("app-misc/prep-1.0").exists());
+}
+
+#[test]
+fn durable_tx_releases_all_locks_before_every_lifecycle_hook_on_merge_upgrade_and_unmerge() {
+    let tmp = TempDir::new("durable-tx-hooks");
+    let cfg = make_config(&tmp.0);
+    let cm_path = cfg.eroot.join("var/lib/portage/config");
+    let reg_path = cfg.eroot.join("var/lib/portage/preserved_libs_registry");
+    ConfMem::default().store(&cm_path).unwrap();
+    PreservedLibRegistry::default().store(&reg_path).unwrap();
+
+    let (cm_probe, reg_probe, vdb_probe) = (cm_path.clone(), reg_path.clone(), cfg.vdb_dir.clone());
+    let (cm_env, reg_env, vdb_env) = (cm_path.clone(), reg_path.clone(), cfg.vdb_dir.clone());
+    let hook = FlexibleHook::with_cb(move |req| {
+        assert!(
+            LockGuard::try_acquire_direct(&cm_probe).unwrap().is_some(),
+            "confmem lock must be released during {:?}",
+            req.phase
+        );
+        assert!(
+            LockGuard::try_acquire_direct(&reg_probe).unwrap().is_some(),
+            "preserved_libs_registry lock must be released during {:?}",
+            req.phase
+        );
+        assert!(
+            LockGuard::try_acquire(&vdb_probe).unwrap().is_some(),
+            "vdb lock must be released during {:?}",
+            req.phase
+        );
+        Ok(Vec::new())
+    })
+    .with_finalize_env_cb(move |_| {
+        assert!(
+            LockGuard::try_acquire_direct(&cm_env).unwrap().is_some(),
+            "confmem lock must be released during finalize_env"
+        );
+        assert!(
+            LockGuard::try_acquire_direct(&reg_env).unwrap().is_some(),
+            "preserved_libs_registry lock must be released during finalize_env"
+        );
+        assert!(
+            LockGuard::try_acquire(&vdb_env).unwrap().is_some(),
+            "vdb lock must be released during finalize_env"
+        );
+    });
+
+    // Seed an existing preserved library so touching `/etc/env.d/` triggers Step 9.5 `finalize_env`.
+    fs::create_dir_all(cfg.root.join("usr/lib64")).unwrap();
+    fs::write(cfg.root.join("usr/lib64/libseed.so.1"), b"stub").unwrap();
+    let mut reg = PreservedLibRegistry::default();
+    reg.register(
+        "dev-libs/seed:0".into(),
+        PreservedLibEntry {
+            cpv: "dev-libs/seed-1.0".into(),
+            counter: 1,
+            paths: vec!["/usr/lib64/libseed.so.1".into()],
+        },
+    );
+    reg.store(&reg_path).unwrap();
+
+    let gpkg = build_gpkg_with_pax(
+        &tmp.0.join("pkgs/app-misc/txpkg-1.0-1.gpkg.tar"),
+        "app-misc/txpkg-1.0",
+        "pretend setup preinst postinst prerm postrm",
+        &[
+            ("/etc/txpkg.conf", 0o644, b"v1\n", &[]),
+            ("/etc/env.d/99txpkg", 0o644, b"TXPKG=1\n", &[]),
+        ],
+    );
+    let eng = MergeEngine::new(&cfg, &hook);
+    eng.merge_binpkg(&gpkg).unwrap();
+    assert!(
+        hook.finalize_env_calls() >= 1,
+        "expected Step 9.5 finalize_env to run with all locks released"
+    );
+
+    // Modify config so upgrade exercises `ConfMem::commit_and_unlock`.
+    fs::write(cfg.root.join("etc/txpkg.conf"), b"admin\n").unwrap();
+    eng.merge_staged(&stage_pkg(
+        &tmp.0,
+        "app-misc/txpkg-2.0",
+        "preinst postinst prerm postrm",
+        &[("/etc/txpkg.conf", 0o644, b"v2\n")],
+    ))
+    .unwrap();
+    assert!(!ConfMem::load(&cm_path).unwrap().entries.is_empty());
+
+    eng.unmerge("app-misc/txpkg-2.0", "test").unwrap();
+
+    let phases: Vec<PhaseKind> = hook.calls().iter().map(|c| c.phase).collect();
+    assert_eq!(
+        phases,
+        vec![
+            PhaseKind::Pretend,
+            PhaseKind::Setup,
+            PhaseKind::Preinst,
+            PhaseKind::Postinst,
+            PhaseKind::Preinst,
+            PhaseKind::Prerm,
+            PhaseKind::Postrm,
+            PhaseKind::Postinst,
+            PhaseKind::Prerm,
+            PhaseKind::Postrm,
+        ]
+    );
 }

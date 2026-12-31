@@ -94,7 +94,7 @@ fn old_repo_enabled_first_use_sort_and_use_expand_metadata() {
 
     let data = eco.build();
     let mut r = req(&["app-misc/tool"]);
-    r.update = true;
+    r.upgrade.update = true;
     let plan = Engine::resolve_loaded(&data, &r);
     assert_eq!(plan.status, ResolveStatus::Resolved);
     assert_eq!(
@@ -160,7 +160,7 @@ fn world_system_membership_and_oneshot_behavior() {
 
     // With `-1` / `--oneshot`: explicit target NOT in `@world` has `in_world == false`.
     let mut r1 = req(&["app-misc/explicit"]);
-    r1.oneshot = true;
+    r1.selection.oneshot = true;
     let plan1 = Engine::resolve_loaded(&data, &r1);
     let exp = plan1
         .actions
@@ -196,8 +196,8 @@ fn defined_phases_ebuild_path_and_strictly_acyclic_planned_deps() {
 
     let data = eco.build();
     let mut r = req(&["app-misc/app", "dev-build/tool"]);
-    r.update = true;
-    r.usepkg = true;
+    r.upgrade.update = true;
+    r.binpkg.usepkg = true;
     let plan = Engine::resolve_loaded(&data, &r);
     assert_eq!(plan.status, ResolveStatus::Resolved);
 
@@ -291,8 +291,8 @@ fn skipped_updates_pinpoints_masked_dep_and_reverse_holdback() {
 
     let data = eco.build();
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
     let plan = Engine::resolve_loaded(&data, &r);
     assert_eq!(plan.status, ResolveStatus::Resolved);
     assert!(plan.actions.is_empty(), "both updates should be held back");
@@ -377,8 +377,8 @@ fn rebuild_causes_groups_slot_rebuilds_by_upstream_trigger() {
 
     let data = eco.build();
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
     let plan = Engine::resolve_loaded(&data, &r);
     assert_eq!(plan.status, ResolveStatus::Resolved);
 
@@ -490,8 +490,8 @@ fn planned_action_populates_binhost_and_is_remote_binpkg_provenance() {
         "app-misc/remote-bin",
         "app-misc/blocker-owner",
     ]);
-    r.usepkg = true;
-    r.getbinpkg = true;
+    r.binpkg.usepkg = true;
+    r.binpkg.getbinpkg = true;
 
     let plan = Engine::resolve_loaded(&eco.build(), &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
@@ -872,8 +872,8 @@ fn verbose_conflicts_expands_skipped_updates_unsat_candidates_and_cycles() {
     let data = eco.build();
 
     let mut r_compact = req(&["@world"]);
-    r_compact.update = true;
-    r_compact.deep = true;
+    r_compact.upgrade.update = true;
+    r_compact.upgrade.deep = true;
     let p_compact = Engine::resolve_loaded(&data, &r_compact);
     assert_eq!(p_compact.status, ResolveStatus::Resolved);
 
@@ -911,7 +911,7 @@ fn verbose_conflicts_expands_skipped_updates_unsat_candidates_and_cycles() {
     );
 
     let mut r_verbose = r_compact;
-    r_verbose.verbose_conflicts = true;
+    r_verbose.graph.verbose_conflicts = true;
     let p_verbose = Engine::resolve_loaded(&data, &r_verbose);
     assert_eq!(p_verbose.status, ResolveStatus::Resolved);
 
@@ -996,7 +996,7 @@ fn verbose_conflicts_expands_skipped_updates_unsat_candidates_and_cycles() {
     );
 
     let mut req_vc = req(&["app-misc/bar"]);
-    req_vc.verbose_conflicts = true;
+    req_vc.graph.verbose_conflicts = true;
     let c_vc = Engine::resolve_loaded(&unsat_data, &req_vc)
         .conflict
         .unwrap();
@@ -1045,7 +1045,7 @@ fn verbose_conflicts_expands_skipped_updates_unsat_candidates_and_cycles() {
     assert_eq!(cyc_norm_hints.matches("mortis weave -1").count(), 3);
 
     let mut req_cyc_vc = req(&["cat/a"]);
-    req_cyc_vc.verbose_conflicts = true;
+    req_cyc_vc.graph.verbose_conflicts = true;
     let cyc_vc = Engine::resolve_loaded(&cyc_data, &req_cyc_vc)
         .conflict
         .unwrap();
@@ -1069,8 +1069,8 @@ fn skipped_updates_respect_cross_root_broot_and_include_idepend_in_single_root()
         .keywords("~amd64");
     eco_single.world(&["app-misc/app"]);
     let mut r_single = req(&["@world"]);
-    r_single.update = true;
-    r_single.deep = true;
+    r_single.upgrade.update = true;
+    r_single.upgrade.deep = true;
     let p_single = Engine::resolve_loaded(&eco_single.build(), &r_single);
     assert_eq!(p_single.status, ResolveStatus::Resolved);
     let sk_single = p_single

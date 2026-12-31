@@ -175,14 +175,20 @@ pub fn open_regular_nofollow(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Opens regular file `name` relative to `dir_fd` read-only with
-/// `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and verifies `S_ISREG`.
+/// Opens `name` relative to `dir_fd` with `flags | O_NOFOLLOW | O_CLOEXEC` and
+/// `mode`, retrying on `EINTR`.
 #[allow(unsafe_code)]
-pub fn openat_regular_nofollow(dir_fd: RawFd, name: &CStr) -> io::Result<File> {
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+pub fn openat_nofollow(
+    dir_fd: RawFd,
+    name: &CStr,
+    flags: libc::c_int,
+    mode: libc::mode_t,
+) -> io::Result<File> {
+    let full_flags = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let fd = loop {
-        // SAFETY: `dir_fd` is an open directory fd and `name` is NUL-terminated.
-        let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), flags) };
+        // SAFETY: `dir_fd` is an open directory fd, `name` is NUL-terminated,
+        // and `O_NOFOLLOW | O_CLOEXEC` are unconditionally OR'd in.
+        let fd = unsafe { libc::openat(dir_fd, name.as_ptr(), full_flags, mode) };
         if fd >= 0 {
             break fd;
         }
@@ -191,8 +197,14 @@ pub fn openat_regular_nofollow(dir_fd: RawFd, name: &CStr) -> io::Result<File> {
             return Err(err);
         }
     };
-    // SAFETY: `fd >= 0` is a freshly opened owned descriptor.
-    let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+    // SAFETY: `fd >= 0` is a freshly opened exclusively owned descriptor.
+    Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+/// Opens regular file `name` relative to `dir_fd` read-only with
+/// `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` and verifies `S_ISREG`.
+pub fn openat_regular_nofollow(dir_fd: RawFd, name: &CStr) -> io::Result<File> {
+    let file = openat_nofollow(dir_fd, name, libc::O_RDONLY | libc::O_NONBLOCK, 0)?;
     if !file.metadata()?.file_type().is_file() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,

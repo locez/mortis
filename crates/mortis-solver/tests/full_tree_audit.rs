@@ -371,7 +371,10 @@ fn run_full_tree_solve_audit(data: &Arc<SolverData>, max_threads: Option<usize>)
                     let expected_cpn = data_ref.config.updates.rewrite_cpn(cpn);
                     let request = ResolveRequest {
                         targets: vec![cpn_str.clone()],
-                        oneshot: true,
+                        selection: mortis_plan::SelectionPolicy {
+                            oneshot: true,
+                            ..Default::default()
+                        },
                         ..Default::default()
                     };
 

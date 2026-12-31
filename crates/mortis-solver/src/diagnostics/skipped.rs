@@ -28,7 +28,7 @@ pub(crate) fn compute_skipped_updates(
     // Always surface Layer-4B D1 (`SOLVE-07`) highlighted USE-config skipped
     // updates (including when `!request.update`, without altering `dag/mod.rs`).
     let mut out = solved.invalid_use_skipped.clone();
-    if !provider.request.update || provider.request.usepkgonly {
+    if !provider.request.upgrade.update || provider.request.binpkg.usepkgonly {
         return out;
     }
     let d1_slots: HashSet<String> = out.iter().map(|s| s.cp_slot.clone()).collect();
@@ -57,7 +57,7 @@ pub(crate) fn compute_skipped_updates(
         let in_upgrade_scope = if cur_meta.is_vdb {
             cur_meta.vdb_disposition.prefers_upgrade_ver()
         } else {
-            (provider.request.deep && provider.slot_within_deep_limit(&key.0, &key.1))
+            (provider.request.upgrade.deep && provider.slot_within_deep_limit(&key.0, &key.1))
                 || provider.root_target_slots.contains(key)
         };
         if !in_upgrade_scope {
@@ -142,7 +142,7 @@ fn diagnose_skipped_candidate(
     let mut blocker_hit: Option<SkipDiagnosis> = None;
     let mut conflict_hit: Option<SkipDiagnosis> = None;
 
-    let max_hops = if provider.request.verbose_conflicts {
+    let max_hops = if provider.request.graph.verbose_conflicts {
         3
     } else {
         1
@@ -449,7 +449,7 @@ fn inspect_single_atom(
             details.push(text);
         }
     }
-    if !provider.request.verbose_conflicts && details.len() > MAX_CANDIDATE_DETAILS {
+    if !provider.request.graph.verbose_conflicts && details.len() > MAX_CANDIDATE_DETAILS {
         let omitted = details.len() - MAX_CANDIDATE_DETAILS;
         details.truncate(MAX_CANDIDATE_DETAILS);
         details.push(format!(
@@ -507,7 +507,7 @@ fn diagnose_reverse_constraints(
 ) -> Option<SkipDiagnosis> {
     let data = provider.universe();
     let cand_cpn = cand_meta.cpv.cpn();
-    let verbose = provider.request.verbose_conflicts;
+    let verbose = provider.request.graph.verbose_conflicts;
 
     // 1. Check installed VDB bound sub-slot holdbacks (e.g. orphaned VDB pinning old sub-slot).
     let mut hypothetical_subslots: HashMap<(Cpn, String), String> = solved_by_slot

@@ -66,7 +66,7 @@ pub(crate) fn check_invalid_use_downgrade_guard(
     provider: &PortageProvider<'_>,
     solved: &mut SolveOutput,
 ) -> Result<(), Box<ConflictReport>> {
-    if provider.request.usepkgonly {
+    if provider.request.binpkg.usepkgonly {
         return Ok(());
     }
 
@@ -170,12 +170,12 @@ pub(crate) fn check_invalid_use_downgrade_guard(
         // - Installed `Vdb`: same-version repo switch applies ONLY under
         //   `-u --newrepo` when the VDB is in update/newrepo scope.
         let allow_same_ver_repo = if cur_meta.is_vdb {
-            provider.request.update
-                && provider.request.newrepo
+            provider.request.upgrade.update
+                && provider.request.upgrade.newrepo
                 && (cur_meta.vdb_disposition.prefers_exact_origin()
                     || cur_meta.vdb_disposition.prefers_upgrade_ver())
         } else if cur_meta.is_binpkg {
-            provider.request.newrepo
+            provider.request.upgrade.newrepo
         } else {
             true
         };
@@ -334,7 +334,7 @@ pub(crate) fn check_invalid_use_downgrade_guard(
     drop(ctx);
     let withheld_by = if !policy.enabled {
         "--autounmask=n"
-    } else if provider.request.binpkg_respect_use == Some(true) {
+    } else if provider.request.binpkg.binpkg_respect_use == Some(true) {
         "--binpkg-respect-use=y"
     } else if policy.use_disabled_by_flag {
         "--autounmask-use=n"

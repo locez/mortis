@@ -139,7 +139,7 @@ impl InvalidUseCtx<'_> {
             if vkey.0 == cpn && vkey.1 == slot {
                 continue;
             }
-            let partial_emptytree_guard = provider.request.empty_tree
+            let partial_emptytree_guard = provider.request.upgrade.empty_tree
                 && provider
                     .soundness
                     .complete_graph_guard_exprs

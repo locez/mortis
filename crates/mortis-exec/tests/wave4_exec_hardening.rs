@@ -71,9 +71,11 @@ fn seed_staged_ebuild(
 
 #[test]
 fn sec2_merge_helper_blocks_symlink_writes_hardlinks_fifos_bz2_bomb_and_symlink_chmod() {
-    let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/merge_helper.py");
+    // Part A: `portage_merge_fallback.py`'s `_write_file_nofollow` and `_rmtree_force`
+    // reject symlinks, dangling symlinks, hardlinks, FIFOs, and symlinked chmod targets.
+    let fallback_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/portage_merge_fallback.py");
     let script = r#"
-import bz2, errno, os, stat, sys, tempfile, shutil
+import errno, os, stat, sys, tempfile, shutil
 
 ns = {}
 with open(sys.argv[1], "r", encoding="utf-8") as fh:
@@ -81,9 +83,7 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
 
 _rmtree_force = ns["_rmtree_force"]
 _write_file_nofollow = ns["_write_file_nofollow"]
-_extract_phase_environment = ns["_extract_phase_environment"]
 _open_dir_nofollow = ns["_open_dir_nofollow"]
-assert ns["_MAX_ENV_BYTES"] == 64 * 1024 * 1024
 
 root = tempfile.mkdtemp(prefix="mortis-sec2-py-")
 try:
@@ -92,88 +92,10 @@ try:
         f.write(b"ORIGINAL_SECRET")
     os.chmod(victim, 0o600)
 
-    # 1. _extract_phase_environment rejects live & dangling symlinks, symlinked temp/, FIFOs, and bz2 bombs.
     bdir = os.path.join(root, "bdir")
-    os.makedirs(os.path.join(bdir, "temp"))
     os.makedirs(os.path.join(bdir, "build-info"))
-    with bz2.open(os.path.join(bdir, "build-info", "environment.bz2"), "wb") as f:
-        f.write(b"export FOO=bar\n")
 
-    # 1a. Live symlink at temp/environment
-    env_path = os.path.join(bdir, "temp", "environment")
-    os.symlink(victim, env_path)
-    try:
-        _extract_phase_environment(bdir, None, False)
-        raise AssertionError("must reject live symlink at temp/environment")
-    except OSError as exc:
-        assert exc.errno == errno.ELOOP, exc
-    assert open(victim, "rb").read() == b"ORIGINAL_SECRET"
-    os.unlink(env_path)
-
-    # 1b. Dangling symlink at temp/environment
-    dangling_target = os.path.join(root, "must-not-create")
-    os.symlink(dangling_target, env_path)
-    try:
-        _extract_phase_environment(bdir, None, False)
-        raise AssertionError("must reject dangling symlink at temp/environment")
-    except OSError as exc:
-        assert exc.errno == errno.ELOOP, exc
-    assert not os.path.exists(dangling_target)
-    os.unlink(env_path)
-
-    # 1c. Live symlink at temp/environment.raw (must not overwrite victim and must clean up temp/environment)
-    raw_path = os.path.join(bdir, "temp", "environment.raw")
-    os.symlink(victim, raw_path)
-    try:
-        _extract_phase_environment(bdir, None, False)
-        raise AssertionError("must reject live symlink at temp/environment.raw")
-    except OSError as exc:
-        assert exc.errno == errno.ELOOP, exc
-    assert open(victim, "rb").read() == b"ORIGINAL_SECRET"
-    assert not os.path.lexists(env_path), "partial temp/environment must be cleaned on error"
-    os.unlink(raw_path)
-
-    # 1d. FIFO at temp/environment must fail closed without blocking
-    os.mkfifo(env_path, 0o600)
-    try:
-        _extract_phase_environment(bdir, None, False)
-        raise AssertionError("must reject FIFO at temp/environment")
-    except OSError:
-        pass
-    os.unlink(env_path)
-
-    # 1e. Symlinked temp/ directory escaping build_dir
-    outside_dir = os.path.join(root, "outside-temp")
-    os.makedirs(outside_dir)
-    os.rmdir(os.path.join(bdir, "temp"))
-    os.symlink(outside_dir, os.path.join(bdir, "temp"))
-    try:
-        _extract_phase_environment(bdir, None, False)
-        raise AssertionError("must reject symlinked temp/")
-    except OSError as exc:
-        assert exc.errno in (errno.ELOOP, errno.ENOTDIR), exc
-    assert os.listdir(outside_dir) == []
-    os.unlink(os.path.join(bdir, "temp"))
-    os.makedirs(os.path.join(bdir, "temp"))
-
-    # 1f. bz2 decompression bomb exceeding cap fails closed and cleans up partial file
-    with bz2.open(os.path.join(bdir, "build-info", "environment.bz2"), "wb") as f:
-        f.write(b"A" * 200_000)
-    try:
-        _extract_phase_environment(bdir, None, False, max_bytes=65536)
-        raise AssertionError("must reject bz2 bomb exceeding max_bytes")
-    except ValueError as exc:
-        assert "exceeds" in str(exc), exc
-    assert not os.path.lexists(env_path), "oversized partial temp/environment must be unlinked"
-
-    # 1g. Valid environment.bz2 succeeds cleanly
-    with bz2.open(os.path.join(bdir, "build-info", "environment.bz2"), "wb") as f:
-        f.write(b"export OK=1\n")
-    _extract_phase_environment(bdir, None, False)
-    assert open(env_path, "rb").read() == b"export OK=1\n"
-    assert os.path.isfile(raw_path)
-
-    # 2. _write_file_nofollow rejects symlinks, dangling symlinks, hardlinks, and FIFOs.
+    # 1. _write_file_nofollow rejects symlinks, dangling symlinks, hardlinks, and FIFOs.
     bi_fd = _open_dir_nofollow(os.path.join(bdir, "build-info"))
     try:
         os.symlink(victim, os.path.join(bdir, "build-info", "BINPKGMD5"))
@@ -222,7 +144,7 @@ try:
     finally:
         os.close(bi_fd)
 
-    # 3. _rmtree_force removes nested 0000/0555 dirs without chmodding or descending into symlinks.
+    # 2. _rmtree_force removes nested 0000/0555 dirs without chmodding or descending into symlinks.
     ext_dir = os.path.join(root, "ext-ro-dir")
     os.makedirs(ext_dir)
     with open(os.path.join(ext_dir, "keep"), "wb") as f:
@@ -269,9 +191,9 @@ finally:
 
     let out = clean_python_cmd()
         .args(["-c", script])
-        .arg(&helper_path)
+        .arg(&fallback_path)
         .output()
-        .expect("spawn python3 for SEC-2 merge_helper test");
+        .expect("spawn python3 for SEC-2 portage_merge_fallback test");
     assert!(
         out.status.success(),
         "SEC-2 python test failed:\nstdout:\n{}\nstderr:\n{}",
@@ -279,6 +201,90 @@ finally:
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(String::from_utf8_lossy(&out.stdout).contains("SEC2_ALL_OK"));
+
+    // Part B: Pure-Rust `PortageMergeProvider::run_phase` rejects symlinked `temp/environment`
+    // BEFORE spawning Python, and cleans up its RAII temp `build_dir` even when the daemon fails!
+    let dir = temp_dir("sec2-run-phase-rust");
+    let victim = dir.join("victim.txt");
+    fs::write(&victim, b"ORIGINAL_SECRET").unwrap();
+    let bdir = dir.join("bdir");
+    fs::create_dir_all(bdir.join("temp")).unwrap();
+    std::os::unix::fs::symlink(&victim, bdir.join("temp/environment")).unwrap();
+
+    let never_spawn_prov =
+        mortis_exec::PortageMergeProvider::new(mortis_exec::PortageMergeConfig {
+            python_bin: PathBuf::from("/nonexistent/must-not-spawn"),
+            config_root: dir.clone(),
+            root: dir.clone(),
+            eprefix: String::new(),
+            binrepo_verify_signature: BTreeMap::new(),
+        });
+    let err = rt()
+        .block_on(never_spawn_prov.run_phase(
+            serde_json::json!({
+                "phase": "postinst",
+                "cpv": "app-misc/demo-1.0",
+                "build_dir": bdir,
+                "merge_type": "binary",
+            }),
+            "app-misc/demo-1.0",
+        ))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("failed to extract environment"),
+        "expected Rust phase_env rejection before spawning Python, got: {err}"
+    );
+    assert_eq!(fs::read(&victim).unwrap(), b"ORIGINAL_SECRET");
+
+    // Verify RAII temp build_dir created for `run_phase` without `build_dir` is cleaned up
+    // even when the daemon returns `ok=false`!
+    let captured_bdir = dir.join("captured-bdir.txt");
+    let fail_py = dir.join("fail-py.sh");
+    fs::write(
+        &fail_py,
+        format!(
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               case \"$line\" in\n\
+                 *'\"cmd\":\"quit\"'*) printf '{{\"ok\":true,\"notices\":[]}}\\n'; exit 0 ;;\n\
+                 *)\n\
+                   printf '%s\\n' \"$line\" > \"{}\"\n\
+                   printf '{{\"ok\":false,\"notices\":[],\"error\":\"simulated phase failure\"}}\\n'\n\
+                   ;;\n\
+               esac\n\
+             done\n",
+            captured_bdir.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fail_py, fs::Permissions::from_mode(0o755)).unwrap();
+    let fail_prov = mortis_exec::PortageMergeProvider::new(mortis_exec::PortageMergeConfig {
+        python_bin: fail_py,
+        config_root: dir.clone(),
+        root: dir.clone(),
+        eprefix: String::new(),
+        binrepo_verify_signature: BTreeMap::new(),
+    });
+    let err = rt()
+        .block_on(fail_prov.run_phase(
+            serde_json::json!({
+                "phase": "prerm",
+                "cpv": "app-misc/demo-1.0",
+                "merge_type": "binary",
+            }),
+            "app-misc/demo-1.0",
+        ))
+        .unwrap_err();
+    assert!(err.to_string().contains("simulated phase failure"), "{err}");
+    let req_json: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&captured_bdir).unwrap()).unwrap();
+    let staged_bdir = PathBuf::from(req_json["build_dir"].as_str().unwrap());
+    assert!(
+        !staged_bdir.exists(),
+        "RAII temp build_dir must be cleaned up on RPC failure: {}",
+        staged_bdir.display()
+    );
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

@@ -27,8 +27,8 @@ fn make_universe<'a>(data: &'a SolverData, req: &ResolveRequest) -> PortageUnive
         None,
         None,
         UniverseOptions {
-            propagate_binpkg_header: req.usepkgonly,
-            dynamic_deps: req.dynamic_deps,
+            propagate_binpkg_header: req.binpkg.usepkgonly,
+            dynamic_deps: req.graph.dynamic_deps,
         },
     )
 }
@@ -139,8 +139,11 @@ fn r2_mask2_binpkg_build_id_mask_excludes_only_matching_build() {
         ]),
     };
     let req = ResolveRequest {
-        usepkg: true,
-        usepkgonly: true,
+        binpkg: mortis_plan::BinpkgPolicy {
+            usepkg: true,
+            usepkgonly: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
@@ -165,7 +168,10 @@ fn r2_binpkg1_empty_keywords_does_not_inherit_live_ebuild_keywords() {
         binpkgs: BinpkgIndex::from_packages(vec![make_binpkg("app-misc/foo-1.0", Some(1), "")]),
     };
     let req = ResolveRequest {
-        usepkg: true,
+        binpkg: mortis_plan::BinpkgPolicy {
+            usepkg: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
@@ -209,8 +215,11 @@ fn h6_shadowing_requires_full_five_tuple_match() {
         ]),
     };
     let req = ResolveRequest {
-        usepkg: true,
-        getbinpkg: true,
+        binpkg: mortis_plan::BinpkgPolicy {
+            usepkg: true,
+            getbinpkg: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
@@ -251,8 +260,11 @@ fn m1_binpkg_respect_use_ignores_implicit_profile_flag_toggle() {
         binpkgs: BinpkgIndex::from_packages(vec![bin]),
     };
     let req = ResolveRequest {
-        usepkg: true,
-        binpkg_respect_use: Some(true),
+        binpkg: mortis_plan::BinpkgPolicy {
+            usepkg: true,
+            binpkg_respect_use: Some(true),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
@@ -282,8 +294,11 @@ fn m16_binpkg_allows_built_subslot_but_rejects_eapi0_iuse_default() {
         binpkgs: BinpkgIndex::from_packages(vec![valid_built, bad_eapi0]),
     };
     let req = ResolveRequest {
-        usepkg: true,
-        usepkgonly: true,
+        binpkg: mortis_plan::BinpkgPolicy {
+            usepkg: true,
+            usepkgonly: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
@@ -349,7 +364,10 @@ fn h7_check_binpkg_user_patches_handles_absent_matching_mismatched_and_disabled(
         binpkgs,
     };
     let req = ResolveRequest {
-        usepkg: true,
+        binpkg: mortis_plan::BinpkgPolicy {
+            usepkg: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
@@ -442,9 +460,15 @@ fn m21_vdb_chost_mismatch_triggers_replacement_only_under_usepkgonly_update() {
         binpkgs: BinpkgIndex::default(),
     };
     let req_pkgonly = ResolveRequest {
-        usepkg: true,
-        usepkgonly: true,
-        update: true,
+        binpkg: mortis_plan::BinpkgPolicy {
+            usepkg: true,
+            usepkgonly: true,
+            ..Default::default()
+        },
+        upgrade: mortis_plan::UpgradePolicy {
+            update: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (filters, _) = ResolveFilters::from_request(&req_pkgonly).unwrap();
@@ -459,7 +483,10 @@ fn m21_vdb_chost_mismatch_triggers_replacement_only_under_usepkgonly_update() {
 
     // Non-usepkgonly with visible equiv ebuild ignores VDB CHOST mask.
     let req_src = ResolveRequest {
-        update: true,
+        upgrade: mortis_plan::UpgradePolicy {
+            update: true,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (f2, _) = ResolveFilters::from_request(&req_src).unwrap();
@@ -521,10 +548,19 @@ fn m6_dynamic_deps_overlays_vdb_keywords_and_eapi_visibility() {
 
     for (dynamic_deps, expect_replace) in [(true, true), (false, false)] {
         let req = ResolveRequest {
-            usepkg: true,
-            usepkgonly: true,
-            update: true,
-            dynamic_deps,
+            binpkg: mortis_plan::BinpkgPolicy {
+                usepkg: true,
+                usepkgonly: true,
+                ..Default::default()
+            },
+            upgrade: mortis_plan::UpgradePolicy {
+                update: true,
+                ..Default::default()
+            },
+            graph: mortis_plan::GraphPolicy {
+                dynamic_deps,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let (filters, _) = ResolveFilters::from_request(&req).unwrap();
@@ -572,8 +608,11 @@ fn low_binpkg_changed_deps_respects_eapi_empty_any_of() {
         binpkgs: BinpkgIndex::from_packages(vec![bin7, bin6]),
     };
     let req = ResolveRequest {
-        usepkg: true,
-        binpkg_changed_deps: Some(true),
+        binpkg: mortis_plan::BinpkgPolicy {
+            usepkg: true,
+            binpkg_changed_deps: Some(true),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();

@@ -259,7 +259,7 @@ impl PortageProvider<'_> {
     /// packages not justified by any reachable active positive atom with
     /// `!self.atom_has_visible_ebuild(atom)` (`VIS-09`, `SOLVE-04`).
     fn find_unjustified_unequiv_binpkgs(&self, solution: &[SolvableId]) -> Vec<usize> {
-        if self.request.usepkgonly {
+        if self.request.binpkg.usepkgonly {
             return Vec::new();
         }
         let mut chosen_branch: HashMap<u32, SolvableId> = HashMap::new();

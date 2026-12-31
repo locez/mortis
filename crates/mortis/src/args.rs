@@ -29,11 +29,11 @@ mod solver;
 #[path = "args_sync.rs"]
 pub(crate) mod sync;
 
-pub(crate) use solver::{SolverMode, SolverParse, parse_solver_tokens};
+pub(crate) use solver::{SolverMode, SolverParse, opt_deep, parse_solver_tokens};
 
 pub(crate) use extra::{
-    BelongsArgs, DepsArgs, DoctorArgs, FilesArgs, Shell, UseArgs, push_filter_atoms,
-    sniff_color_choice,
+    BelongsArgs, DepsArgs, DoctorArgs, FilesArgs, Shell, UseArgs, parse_load_average,
+    push_filter_atoms, sniff_color_choice,
 };
 pub(crate) use fetch::has_fetchonly_flag_str;
 pub(crate) use prune::{
@@ -381,7 +381,7 @@ pub(crate) fn opt_yes_no(parser: &mut lexopt::Parser, flag: &str) -> Result<bool
     Ok(true)
 }
 
-fn opt_autounmask_continue(
+pub(crate) fn opt_autounmask_continue(
     parser: &mut lexopt::Parser,
 ) -> Result<AutounmaskContinue, lexopt::Error> {
     let raw_val = if let Some(v) = parser.optional_value() {
@@ -688,7 +688,7 @@ fn parse_weave(parser: lexopt::Parser, is_upgrade: bool) -> Result<Command, lexo
         SolverParse::Version => Ok(Command::Version),
         SolverParse::Ready(r) => {
             let mut r = *r;
-            r.exec.oneshot = r.request.oneshot;
+            r.exec.oneshot = r.request.selection.oneshot;
             if r.pretend || r.exec.dry_run {
                 r.ask = false;
             }

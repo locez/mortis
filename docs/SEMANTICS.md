@@ -43,22 +43,23 @@ CLI + EMERGE_DEFAULT_OPTS              resolve(&ResolveSnapshot, &ResolveRequest
   during resolution; `SolveIntent = Resolve(ResolveRequest) |
   Depclean(DepcleanRequest)` frames `--dump-snapshot` / `mortis replay`
   bundles for deterministic offline replay.
-- **`mortis-kernel` Cordis boundary:** `[current]` provides spatial pre-I/O
+- **`mortis-kernel` Cordis boundary `[current]`:** provides spatial pre-I/O
   `EffectPlan` collision checks (`mortis-solver/src/fetch_bridge.rs`,
   `mortis-fetch/src/effect.rs`, `mortis-exec/src/plan_dag.rs`), ephemeral LIFO
-  `Journal` cleanup (staging temp files, FIFO pipe), and CLI
-  `Capabilities`/`weave` DI. Durable on-disk crash-safety lives in
-  `mortis-merge`'s two-phase transactions. `[planned]` Cordis Option B adds a
-  minimal (<200L) domain-free compile-time typestate in `mortis-kernel` —
+  `Journal` cleanup (staging temp files, FIFO pipe), CLI `Capabilities`/`weave`
+  DI, and Cordis Option B compile-time two-phase persistence typestate
+  (`mortis-kernel/src/tx.rs`, <200L, zero external deps, zero Portage types):
   repeatable unlocked/locked windows (`DurableTx<Ctx>` + invariant HRTB
   `'s`-branded `LockScope<'s, MAX_RANK>` with conditional
   `lock_direct_if`/`advance::<R>()` + data-owning `DirectLock<'s, T, G, R>`
-  whose `commit_and_unlock` exclusively mints an opaque ZST `DirectCommitToken`
-  required by `store_unlocked` so mid-critical-section writes cannot bypass
-  `commit_and_unlock` via `Deref`, paired with `unchanged_unlock`) matching
-  `mortis-merge/src/transaction.rs` to enforce `AGENTS.md` §3 lock ordering
-  (`confmem -> preserved_libs_registry -> vdb_dir`), atomic rename immediately
-  before direct-lock release, and unlocked lifecycle hooks.
+  whose `commit_and_unlock` exclusively mints a single-use opaque ZST
+  `DirectCommitToken` required by `ConfMem::store_unlocked` and
+  `PreservedLibRegistry::store_unlocked` so mid-critical-section writes cannot
+  bypass `commit_and_unlock` via `Deref`, paired with `unchanged_unlock`).
+  Migrated across `mortis-merge/src/{transaction,transaction_unmerge,preserved,protect,elf/registry}.rs`
+  to enforce `AGENTS.md` §3 lock ordering (`CONFMEM(1) -> PLIB(2) -> VDB(3)`),
+  atomic rename immediately before direct-lock release, and unlocked lifecycle
+  hooks at compile time.
 
 ## 2. Universe Projection Pipeline (`PROJ-*`)
 

@@ -235,7 +235,7 @@ fn au1_keep_masks_keep_keywords_use_and_disabled_guards_enforce_portage_matrix()
     // 6. Explicit `--binpkg-respect-use=y` disables USE autounmask (Portage
     //    `create_depgraph_params.py:64-68`).
     let mut respect_use_req = req(&["app-misc/needuse"]);
-    respect_use_req.binpkg_respect_use = Some(true);
+    respect_use_req.binpkg.binpkg_respect_use = Some(true);
     let c_bru = Engine::resolve_loaded(&data, &respect_use_req)
         .conflict
         .unwrap();

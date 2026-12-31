@@ -7,6 +7,7 @@ use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
+use mortis_kernel::DurableTx;
 use mortis_pms::Cpv;
 use mortis_store::sys::root_path::{
     ParentKey, normalize_lexical, normalize_rel_path, parent_key_confined, resolve_in_root_rel,
@@ -19,8 +20,9 @@ use crate::elf::{
     parse_needed_elf_2_lenient,
 };
 use crate::fs_ops::{UnmergeReport, eprefix_for, is_eprefix_or_ancestor};
+use crate::lock_rank::{PLIB, VDB};
 use crate::preflight::InstalledInstance;
-use crate::transaction::acquire_vdb_lock;
+use crate::transaction::{MergeTxCtx, acquire_vdb_lock};
 use crate::unmerge_ops::ForeignVdbOwners;
 use crate::vdb_write::{
     ContentsEntry, commit_vdb_dir_with_notices, consolidate_metadata_file, parse_contents,
@@ -45,7 +47,30 @@ pub(crate) fn collect_slot_preserved_paths(
     out
 }
 
-pub(crate) fn prune_unused_preserved(
+/// Acquires `PLIB(2) -> VDB(3)` under [`DurableTx`], prunes any preserved
+/// libraries that no longer have live consumers in VDB, and commits or unlocks
+/// `preserved_libs_registry` cleanly.
+pub(crate) fn prune_unused_preserved_locked<H>(
+    tx: &mut DurableTx<MergeTxCtx, H>,
+) -> Result<bool, MergeError> {
+    tx.with_locked(|scope, ctx| {
+        let (scope, mut plib) = scope.lock_direct::<PLIB, _, _, _>(|| {
+            PreservedLibRegistry::load_locked(&ctx.config.root, &ctx.reg_path)
+        })?;
+        let (_scope, vdb) = scope.lock::<VDB, _, _>(|| acquire_vdb_lock(&ctx.config.vdb_dir))?;
+        let dirty = !plib.entries.is_empty()
+            && prune_unused_preserved(&ctx.config, &mut plib, &mut ctx.notices)?;
+        if dirty {
+            plib.commit_and_unlock(|reg, tok| reg.store_unlocked(&ctx.reg_path, tok))?;
+        } else {
+            let _ = plib.unchanged_unlock();
+        }
+        vdb.unlock();
+        Ok(dirty)
+    })
+}
+
+fn prune_unused_preserved(
     config: &MergeConfig,
     reg: &mut PreservedLibRegistry,
     notices: &mut Vec<String>,
@@ -181,13 +206,12 @@ pub(crate) fn prune_unused_preserved(
     Ok(true)
 }
 
-/// Phase 3 of `unmerge`: persists `preserved_libs_registry` (releasing its
-/// direct inode lock immediately after atomic rename) BEFORE removing `vdb_dir`
-/// and `fsync`ing the category directory while holding `_vdb_lock` (`M-01`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn commit_unmerge_vdb_and_preserved(
-    config: &MergeConfig,
-    reg_path: &Path,
+/// Phase 3 of `unmerge`: persists `preserved_libs_registry` via
+/// `commit_and_unlock` (releasing its direct inode lock strictly after atomic
+/// rename) BEFORE removing `vdb_dir` and `fsync`ing the category directory
+/// while `VDB(3)` stays held (`M-01`).
+pub(crate) fn commit_unmerge_vdb_and_preserved<H>(
+    tx: &mut DurableTx<MergeTxCtx, H>,
     vdb_dir: &Path,
     cp_slot: String,
     cpv: &str,
@@ -195,45 +219,49 @@ pub(crate) fn commit_unmerge_vdb_and_preserved(
     preserve_strings: Vec<String>,
     report: &mut UnmergeReport,
 ) -> Result<(bool, bool), MergeError> {
-    let (mut preserved_reg, reg_lock) = PreservedLibRegistry::load_locked(&config.root, reg_path)?;
-    let _vdb_lock = acquire_vdb_lock(&config.vdb_dir)?;
+    tx.with_locked(|scope, ctx| {
+        let (scope, mut plib) = scope.lock_direct::<PLIB, _, _, _>(|| {
+            PreservedLibRegistry::load_locked(&ctx.config.root, &ctx.reg_path)
+        })?;
+        let (_scope, vdb) = scope.lock::<VDB, _, _>(|| acquire_vdb_lock(&ctx.config.vdb_dir))?;
 
-    let before_reg = preserved_reg.entries.clone();
-    preserved_reg.prune_non_existing(&config.root);
-    let mut reg_dirty = preserved_reg.entries != before_reg;
-    if !preserve_strings.is_empty() {
-        preserved_reg.register(
-            cp_slot,
-            PreservedLibEntry {
-                cpv: cpv.to_owned(),
-                counter,
-                paths: preserve_strings,
-            },
-        );
-        reg_dirty = true;
-    }
-    let has_entries = !preserved_reg.entries.is_empty();
-    if reg_dirty {
-        preserved_reg.store_unlocked(reg_path)?;
-        report.touched_shared_libs = true;
-    }
-    drop(reg_lock);
+        let before_reg = plib.entries.clone();
+        plib.prune_non_existing(&ctx.config.root);
+        let mut reg_dirty = plib.entries != before_reg;
+        if !preserve_strings.is_empty() {
+            plib.register(
+                cp_slot,
+                PreservedLibEntry {
+                    cpv: cpv.to_owned(),
+                    counter,
+                    paths: preserve_strings,
+                },
+            );
+            reg_dirty = true;
+        }
+        let has_entries = !plib.entries.is_empty();
+        if reg_dirty {
+            plib.commit_and_unlock(|reg, tok| reg.store_unlocked(&ctx.reg_path, tok))?;
+            report.touched_shared_libs = true;
+        } else {
+            let _ = plib.unchanged_unlock();
+        }
 
-    remove_dir_all_writable(vdb_dir)?;
-    if let Some(cat_dir) = vdb_dir.parent()
-        && cat_dir.is_dir()
-    {
-        crate::sys_unix::fsync_dir(cat_dir).map_err(|e| io_err(cat_dir, e))?;
-    }
-    // Match Portage `vartree.py:2355-2445, 3552-3570` (`MERGE-6`): still prune
-    // already-tracked unused preserved libs whenever `has_entries` is true even
-    // when `FEATURES=-preserve-libs`.
-    Ok((report.touched_env_d && has_entries, has_entries))
+        remove_dir_all_writable(vdb_dir)?;
+        if let Some(cat_dir) = vdb_dir.parent()
+            && cat_dir.is_dir()
+        {
+            crate::sys_unix::fsync_dir(cat_dir).map_err(|e| io_err(cat_dir, e))?;
+        }
+        vdb.unlock();
+        // Match Portage `vartree.py:2355-2445, 3552-3570` (`MERGE-6`): still prune
+        // already-tracked unused preserved libs whenever `has_entries` is true even
+        // when `FEATURES=-preserve-libs`.
+        Ok((report.touched_env_d && has_entries, has_entries))
+    })
 }
 
 pub(crate) struct MergeCommitCtx<'a> {
-    pub(crate) config: &'a MergeConfig,
-    pub(crate) reg_path: &'a Path,
     pub(crate) cpv: &'a str,
     pub(crate) cp_slot: String,
     pub(crate) counter: u64,
@@ -247,46 +275,44 @@ pub(crate) struct MergeCommitCtx<'a> {
     pub(crate) slot_preserved: Vec<String>,
 }
 
-/// Two-phase Step 8 commit maintaining strict `plib -> vdb_dir` lock order (`M-01`):
-/// - **Step 8a:** persist any newly preserved libraries into `preserved_libs_registry`
-///   and immediately drop `_reg_lock` BEFORE committing `final_vdb_dir`, deleting
-///   cross-version old VDB dirs + `fsync_dir(cat_dir)`, and stripping soft blockers.
-/// - **Step 8b:** re-acquire `plib -> vdb_dir` to reconcile preserved-lib handoffs
-///   and prune non-existing paths post-VDB-commit.
-pub(crate) fn commit_merge_vdb_and_preserved(
+/// Two-phase Step 8 commit maintaining strict `PLIB(2) -> VDB(3)` lock order (`M-01`):
+/// - **Step 8a:** conditionally acquires `PLIB(2)` via `lock_direct_if`, acquires
+///   `VDB(3)`, persists newly preserved libraries via `commit_and_unlock` BEFORE
+///   committing `final_vdb_dir`, deleting cross-version old VDB dirs + `fsync_dir`,
+///   and stripping soft blockers while `VDB(3)` stays held.
+/// - **Step 8b:** opens a fresh `PLIB(2) -> VDB(3)` locked window to reconcile
+///   preserved-lib handoffs and prune non-existing paths post-VDB-commit.
+pub(crate) fn commit_merge_vdb_and_preserved<H>(
+    tx: &mut DurableTx<MergeTxCtx, H>,
     ctx: MergeCommitCtx<'_>,
     merging_guard_active: &mut bool,
-    notices: &mut Vec<String>,
 ) -> Result<(bool, bool, Vec<String>), MergeError> {
     let mut reg_dirty = false;
     let mut unmerged_old_cpvs = Vec::new();
+    let need_plib = !ctx.slot_preserved.is_empty();
+    let cp_slot = ctx.cp_slot;
+    let slot_preserved = ctx.slot_preserved;
 
-    {
-        let pending_reg = if !ctx.slot_preserved.is_empty() {
-            Some(PreservedLibRegistry::load_locked(
-                &ctx.config.root,
-                ctx.reg_path,
-            )?)
-        } else {
-            None
-        };
-        let _vdb_lock = acquire_vdb_lock(&ctx.config.vdb_dir)?;
+    tx.with_locked(|scope, tx_ctx| -> Result<(), MergeError> {
+        let (scope, pending_plib) = scope.lock_direct_if::<PLIB, _, _, _>(need_plib, || {
+            PreservedLibRegistry::load_locked(&tx_ctx.config.root, &tx_ctx.reg_path)
+        })?;
+        let (_scope, vdb) = scope.lock::<VDB, _, _>(|| acquire_vdb_lock(&tx_ctx.config.vdb_dir))?;
 
-        if let Some((mut preserved_reg, reg_lock)) = pending_reg {
-            preserved_reg.register(
-                ctx.cp_slot,
+        if let Some(mut plib) = pending_plib {
+            plib.register(
+                cp_slot,
                 PreservedLibEntry {
                     cpv: ctx.cpv.to_owned(),
                     counter: ctx.counter,
-                    paths: ctx.slot_preserved,
+                    paths: slot_preserved,
                 },
             );
-            preserved_reg.store_unlocked(ctx.reg_path)?;
+            plib.commit_and_unlock(|reg, tok| reg.store_unlocked(&tx_ctx.reg_path, tok))?;
             reg_dirty = true;
-            drop(reg_lock);
         }
 
-        commit_vdb_dir_with_notices(ctx.merging_dir, ctx.final_vdb_dir, notices)?;
+        commit_vdb_dir_with_notices(ctx.merging_dir, ctx.final_vdb_dir, &mut tx_ctx.notices)?;
         *merging_guard_active = false;
 
         let mut synced_cats: HashSet<PathBuf> = HashSet::new();
@@ -315,34 +341,40 @@ pub(crate) fn commit_merge_vdb_and_preserved(
                 .collect();
             for blocker_cpv in ctx.live_soft_blockers {
                 if blocker_cpv != ctx.cpv && !ctx.replacing_cpvs.contains(blocker_cpv) {
-                    remove_paths_from_vdb_contents(ctx.config, blocker_cpv, &merged_non_dirs)?;
+                    remove_paths_from_vdb_contents(&tx_ctx.config, blocker_cpv, &merged_non_dirs)?;
                 }
             }
         }
-    }
+        vdb.unlock();
+        Ok(())
+    })?;
 
-    let has_preserved_entries = {
-        let (mut preserved_reg, _reg_lock) =
-            PreservedLibRegistry::load_locked(&ctx.config.root, ctx.reg_path)?;
-        let _vdb_lock = acquire_vdb_lock(&ctx.config.vdb_dir)?;
+    let has_preserved_entries = tx.with_locked(|scope, tx_ctx| -> Result<bool, MergeError> {
+        let (scope, mut plib) = scope.lock_direct::<PLIB, _, _, _>(|| {
+            PreservedLibRegistry::load_locked(&tx_ctx.config.root, &tx_ctx.reg_path)
+        })?;
+        let (_scope, vdb) = scope.lock::<VDB, _, _>(|| acquire_vdb_lock(&tx_ctx.config.vdb_dir))?;
         let mut dirty = reconcile_preserved_handoffs(
-            ctx.config,
-            &mut preserved_reg,
+            &tx_ctx.config,
+            &mut plib,
             ctx.keep_contents,
             ctx.handoffs,
             ctx.cpv,
             ctx.replacing_cpvs,
         )?;
-        let before_prune = preserved_reg.entries.clone();
-        preserved_reg.prune_non_existing(&ctx.config.root);
-        dirty |= preserved_reg.entries != before_prune;
-        let has_entries = !preserved_reg.entries.is_empty();
+        let before_prune = plib.entries.clone();
+        plib.prune_non_existing(&tx_ctx.config.root);
+        dirty |= plib.entries != before_prune;
+        let has_entries = !plib.entries.is_empty();
         if dirty {
-            preserved_reg.store_unlocked(ctx.reg_path)?;
+            plib.commit_and_unlock(|reg, tok| reg.store_unlocked(&tx_ctx.reg_path, tok))?;
             reg_dirty = true;
+        } else {
+            let _ = plib.unchanged_unlock();
         }
-        has_entries
-    };
+        vdb.unlock();
+        Ok(has_entries)
+    })?;
 
     Ok((reg_dirty, has_preserved_entries, unmerged_old_cpvs))
 }

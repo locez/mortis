@@ -96,8 +96,8 @@ pub fn resolve(snap: &ResolveSnapshot, req: &ResolveRequest) -> ResolveOutcome {
     let universe = universe::PortageUniverse::from_snapshot(
         snap,
         universe::UniverseOptions {
-            propagate_binpkg_header: req.usepkgonly,
-            dynamic_deps: req.dynamic_deps,
+            propagate_binpkg_header: req.binpkg.usepkgonly,
+            dynamic_deps: req.graph.dynamic_deps,
         },
     );
     let mut set_cache = sets::SetExpansionCache::from_snapshot(
@@ -461,8 +461,8 @@ impl Engine {
                 phase0.user_patch_digests.as_ref(),
                 phase0.elf_linkage.as_ref(),
                 universe::UniverseOptions {
-                    propagate_binpkg_header: request.usepkgonly,
-                    dynamic_deps: request.dynamic_deps,
+                    propagate_binpkg_header: request.binpkg.usepkgonly,
+                    dynamic_deps: request.graph.dynamic_deps,
                 },
             );
             let mut set_cache = sets::SetExpansionCache::from_snapshot_with_errors(
@@ -694,8 +694,8 @@ fn resolve_loaded_internal(
             None,
             None,
             universe::UniverseOptions {
-                propagate_binpkg_header: request.usepkgonly,
-                dynamic_deps: request.dynamic_deps,
+                propagate_binpkg_header: request.binpkg.usepkgonly,
+                dynamic_deps: request.graph.dynamic_deps,
             },
         );
         let empty_sets = BTreeMap::new();
@@ -722,8 +722,8 @@ fn resolve_loaded_internal(
         phase0.user_patch_digests.as_ref(),
         phase0.elf_linkage.as_ref(),
         universe::UniverseOptions {
-            propagate_binpkg_header: request.usepkgonly,
-            dynamic_deps: request.dynamic_deps,
+            propagate_binpkg_header: request.binpkg.usepkgonly,
+            dynamic_deps: request.graph.dynamic_deps,
         },
     );
     let mut set_cache = sets::SetExpansionCache::from_snapshot_with_errors(

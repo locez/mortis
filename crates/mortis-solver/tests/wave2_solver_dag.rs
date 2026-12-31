@@ -383,7 +383,7 @@ fn d03_cross_root_broot_separation_and_depclean_excludes_bdepend() {
         .repo("app-misc/target-new-1.0")
         .rdepend("!dev-build/orphan-tool");
     let mut r_blk = req(&["app-misc/target-new"]);
-    r_blk.oneshot = true;
+    r_blk.selection.oneshot = true;
     let p_blk = Engine::resolve_loaded(&eco_blk.build(), &r_blk);
     assert!(
         p_blk.is_resolved(),
@@ -445,7 +445,7 @@ fn d05_rdepend_slot_op_unbreakable_for_ebuild_but_relaxable_for_binpkg() {
         .binpkg("app-misc/a-1.0", 1)
         .rdepend("app-misc/b:0/0=");
     let mut r = req(&["app-misc/a"]);
-    r.usepkg = true;
+    r.binpkg.usepkg = true;
     let plan_bin = Engine::resolve_loaded(&eco_bin.build(), &r);
     assert!(plan_bin.is_resolved(), "{:?}", plan_bin.conflict);
     assert!(
@@ -474,7 +474,7 @@ fn d06_same_slot_hard_blocker_and_build_time_soft_blocker_orientation() {
         .slot("0")
         .rdepend("!!<app-misc/pkg-2.0");
     let mut r = req(&["app-misc/pkg"]);
-    r.update = true;
+    r.upgrade.update = true;
     let plan_hard = Engine::resolve_loaded(&eco_hard.build(), &r);
     assert!(plan_hard.is_resolved(), "{:?}", plan_hard.conflict);
     assert_eq!(plan_hard.actions.len(), 2);
@@ -571,9 +571,9 @@ fn d07_single_installed_slot_superseded_by_newer_slot_matches_portage() {
     eco.repo("dev-lang/python-3.13.0").slot("3.13");
     eco.world(&["dev-lang/python"]);
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
-    r.newuse = true;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
+    r.upgrade.newuse = true;
     let plan = Engine::resolve_loaded(&eco.build(), &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     // Portage 3.0.83 (`emerge -pvuDN @world`) installs ONLY the new slot
@@ -591,9 +591,9 @@ fn d08_slot_implicit_vs_explicit_same_subslot_equivalence() {
     eco.repo("dev-libs/foo-1.0").slot("0/0");
     eco.world(&["dev-libs/foo"]);
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
-    r.changed_slot = true;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
+    r.upgrade.changed_slot = true;
     let plan = Engine::resolve_loaded(&eco.build(), &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     assert!(
@@ -607,8 +607,8 @@ fn d08_slot_implicit_vs_explicit_same_subslot_equivalence() {
     eco_bin.repo("dev-libs/foo-1.0").slot("0/0");
     eco_bin.binpkg("dev-libs/foo-1.0", 1).slot("0");
     let mut rb = req(&["dev-libs/foo"]);
-    rb.usepkg = true;
-    rb.changed_slot = true;
+    rb.binpkg.usepkg = true;
+    rb.upgrade.changed_slot = true;
     let plan_bin = Engine::resolve_loaded(&eco_bin.build(), &rb);
     assert!(plan_bin.is_resolved(), "{:?}", plan_bin.conflict);
     assert_eq!(plan_bin.actions[0].kind, ActionKind::Binpkg);
@@ -626,7 +626,7 @@ fn d13_binpkg_tie_breaker_ordering() {
         None,
     );
     let mut r = req(&["app-misc/pkg"]);
-    r.getbinpkg = true;
+    r.binpkg.getbinpkg = true;
     let plan = Engine::resolve_loaded(&eco.build(), &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     assert_eq!(plan.actions[0].build_id, Some(2));
@@ -650,15 +650,15 @@ fn d13_binpkg_tie_breaker_ordering() {
         .remote("main", "https://binhost.example", None);
     let built_use = eco_use.build();
     let mut ru_n = req(&["app-misc/pkg"]);
-    ru_n.getbinpkg = true;
-    ru_n.binpkg_respect_use = Some(false);
+    ru_n.binpkg.getbinpkg = true;
+    ru_n.binpkg.binpkg_respect_use = Some(false);
     let plan_use_n = Engine::resolve_loaded(&built_use, &ru_n);
     assert!(plan_use_n.is_resolved(), "{:?}", plan_use_n.conflict);
     assert_eq!(plan_use_n.actions[0].build_id, Some(2));
 
     let mut ru_y = req(&["app-misc/pkg"]);
-    ru_y.getbinpkg = true;
-    ru_y.binpkg_respect_use = Some(true);
+    ru_y.binpkg.getbinpkg = true;
+    ru_y.binpkg.binpkg_respect_use = Some(true);
     let plan_use_y = Engine::resolve_loaded(&built_use, &ru_y);
     assert!(plan_use_y.is_resolved(), "{:?}", plan_use_y.conflict);
     assert_eq!(plan_use_y.actions[0].build_id, Some(1));
@@ -725,13 +725,13 @@ fn d14_changed_deps_selective_complete_graph_and_pass_limit_fail_closed() {
     let data_cd = eco_cd.build();
 
     let mut r_no = req(&["@world"]);
-    r_no.update = true;
-    r_no.deep = true;
-    r_no.dynamic_deps = false;
+    r_no.upgrade.update = true;
+    r_no.upgrade.deep = true;
+    r_no.graph.dynamic_deps = false;
     assert!(Engine::resolve_loaded(&data_cd, &r_no).actions.is_empty());
 
     let mut r_yes = r_no.clone();
-    r_yes.changed_deps = true;
+    r_yes.upgrade.changed_deps = true;
     let plan_cd = Engine::resolve_loaded(&data_cd, &r_yes);
     assert!(plan_cd.is_resolved(), "{:?}", plan_cd.conflict);
     assert_eq!(cpvs(&plan_cd), ["dev-libs/b-1.0", "app-misc/app-1.0"]);
@@ -743,7 +743,7 @@ fn d14_changed_deps_selective_complete_graph_and_pass_limit_fail_closed() {
     let data_sel = eco_sel.build();
 
     let mut r_sel_y = req(&["app-misc/app"]);
-    r_sel_y.selective = Some(true);
+    r_sel_y.selection.selective = Some(true);
     assert!(
         Engine::resolve_loaded(&data_sel, &r_sel_y)
             .actions
@@ -751,8 +751,8 @@ fn d14_changed_deps_selective_complete_graph_and_pass_limit_fail_closed() {
     );
 
     let mut r_sel_n = req(&["app-misc/app"]);
-    r_sel_n.update = true;
-    r_sel_n.selective = Some(false);
+    r_sel_n.upgrade.update = true;
+    r_sel_n.selection.selective = Some(false);
     assert_eq!(
         cpvs(&Engine::resolve_loaded(&data_sel, &r_sel_n)),
         ["app-misc/app-1.0"]
@@ -771,12 +771,12 @@ fn d14_changed_deps_selective_complete_graph_and_pass_limit_fail_closed() {
     let data_cg = eco_cg.build();
 
     let mut r_cg_off = req(&["=dev-libs/lib-2.0"]);
-    r_cg_off.complete_graph = Some(false);
+    r_cg_off.graph.complete_graph = Some(false);
     let plan_off = Engine::resolve_loaded(&data_cg, &r_cg_off);
     assert!(plan_off.is_resolved(), "{:?}", plan_off.conflict);
 
     let mut r_cg_on = req(&["=dev-libs/lib-2.0"]);
-    r_cg_on.complete_graph = Some(true);
+    r_cg_on.graph.complete_graph = Some(true);
     let plan_on = Engine::resolve_loaded(&data_cg, &r_cg_on);
     assert_eq!(plan_on.status, ResolveStatus::Unsat);
 
@@ -798,7 +798,7 @@ fn d14_changed_deps_selective_complete_graph_and_pass_limit_fail_closed() {
         }
     }
     let mut r_lim = req(&["=dev-libs/hop0-2.0"]);
-    r_lim.update = true;
+    r_lim.upgrade.update = true;
     let plan_lim = Engine::resolve_loaded(&eco_lim.build(), &r_lim);
     assert_eq!(plan_lim.status, ResolveStatus::Unsat);
     let clim = plan_lim.conflict.as_ref().unwrap();

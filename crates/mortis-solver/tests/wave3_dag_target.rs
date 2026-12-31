@@ -70,9 +70,9 @@ fn d2_dynamic_os_headers_before_libc_and_implicit_ebuild_deps() {
     ]);
 
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
-    r.usepkg = true;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
+    r.binpkg.usepkg = true;
     let plan = Engine::resolve_loaded(&eco.build(), &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     assert_all_deps_acyclic(&plan);
@@ -288,8 +288,8 @@ fn d2_portage_rdepend_cycle_shield_running_root_vs_cross_root() {
         .depend(">=sys-apps/portage-3.0.84");
     eco_vdb_sat.world(&["sys-apps/portage", "dev-libs/portage-rt"]);
     let mut r_up = req(&["@world"]);
-    r_up.update = true;
-    r_up.deep = true;
+    r_up.upgrade.update = true;
+    r_up.upgrade.deep = true;
     let plan_vdb_sat = Engine::resolve_loaded(&eco_vdb_sat.build(), &r_up);
     assert!(plan_vdb_sat.is_resolved(), "{:?}", plan_vdb_sat.conflict);
     assert_all_deps_acyclic(&plan_vdb_sat);
@@ -503,8 +503,8 @@ fn d2_portage_cycle_breaker_ignores_already_relaxed_vdb_rdepend() {
         .rdepend("extra? ( app-misc/cycle-a ) app-misc/cycle-b");
 
     let mut r = req(&["sys-apps/portage"]);
-    r.update = true;
-    r.deep = true;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
     let plan = Engine::resolve_loaded(&eco.build(), &r);
     let conflict = plan.conflict.expect("expected strict cycle on portage");
     assert_eq!(conflict.reason, ConflictReason::Cycle);
@@ -548,7 +548,7 @@ fn d2_portage_shielded_rdepend_slot_op_omits_false_binpkg_hint() {
 
     // Retrying with `-k` confirms the cycle is genuinely NOT broken by portage's binpkg.
     let mut r_k = req(&["sys-apps/portage"]);
-    r_k.usepkg = true;
+    r_k.binpkg.usepkg = true;
     let plan_k = Engine::resolve_loaded(&data, &r_k);
     assert_eq!(
         plan_k.conflict.as_ref().map(|c| c.reason),
@@ -578,7 +578,7 @@ fn dag_cycle_diag_binpkg_applies_profiles_updates_move_for_use_guard() {
     eco.repo("dev-libs/new-dep-1.0").depend("app-misc/bin-a");
 
     let mut r = req(&["app-misc/bin-a"]);
-    r.usepkg = true;
+    r.binpkg.usepkg = true;
     let plan = Engine::resolve_loaded(&eco.build(), &r);
     let conflict = plan.conflict.expect("expected IDEPEND <-> DEPEND cycle");
     assert_eq!(conflict.reason, ConflictReason::Cycle);

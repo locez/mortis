@@ -56,8 +56,8 @@ impl PortageProvider<'_> {
             let kept_meta = self.cached_vdb_meta(kept_idx);
             let kept_cpn = kept_meta.cpv.cpn();
             let kept_key = (kept_cpn.clone(), kept_meta.slot.slot.clone());
-            let deep_in_scope = self.request.empty_tree
-                || (self.request.deep && self.vdb_within_deep_limit(kept_idx));
+            let deep_in_scope = self.request.upgrade.empty_tree
+                || (self.request.upgrade.deep && self.vdb_within_deep_limit(kept_idx));
             // Exempt `kept_idx` from static `ProtectedSlot(vdb_idx)` ONLY when:
             // 1. `kept_idx` is unconditionally in SAT with active runtime deps
             //    (root target in deep/emptytree scope whose slot unconditionally
@@ -81,11 +81,11 @@ impl PortageProvider<'_> {
                             && a.slot.as_ref().and_then(SlotDep::slot) == Some(kept_key.1.as_str())
                     }));
             let unconditionally_in_sat = (root_slot_unconditional && deep_in_scope)
-                || (!self.request.empty_tree
+                || (!self.request.upgrade.empty_tree
                     && self.soundness.complete_graph_vdb_idxs.contains(&kept_idx));
             let same_cpn_rebuildable_new_slot = deep_in_scope
                 && self.rebuild_if_new_slot
-                && self.request.complete_graph != Some(false)
+                && self.request.graph.complete_graph != Some(false)
                 && owner_cpn.as_ref() == Some(&vdb_cpn)
                 && owner_meta
                     .is_some_and(|om| self.vdb_replacement_accepts_candidate(kept_idx, om));

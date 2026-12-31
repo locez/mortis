@@ -444,7 +444,11 @@ fn preferred_visible_subslot_matches_disposition_on_same_ver_ge_and_rebuilt_want
     };
     let req = ResolveRequest {
         targets: vec!["dev-libs/liba".into()],
-        newuse: true, // Note: `update: false`!
+        upgrade: mortis_plan::UpgradePolicy {
+            newuse: true,
+            ..Default::default()
+        },
+        // Note: `update: false`!
         ..Default::default()
     };
     let (filters, _) = ResolveFilters::from_request(&req).unwrap();
@@ -507,9 +511,15 @@ fn preferred_visible_subslot_matches_disposition_on_same_ver_ge_and_rebuilt_want
     };
     let req_b = ResolveRequest {
         targets: vec!["app-misc/unrelated".into()],
-        usepkg: true,
-        rebuilt_binaries: Some(true),
-        deep: false,
+        binpkg: mortis_plan::BinpkgPolicy {
+            usepkg: true,
+            rebuilt_binaries: Some(true),
+            ..Default::default()
+        },
+        upgrade: mortis_plan::UpgradePolicy {
+            deep: false,
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (filters_b, _) = ResolveFilters::from_request(&req_b).unwrap();

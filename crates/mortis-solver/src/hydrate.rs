@@ -85,14 +85,14 @@ pub(crate) fn collect_initial_seeds(
         }
     }
 
-    if request.update
-        || request.deep
-        || request.newuse
-        || request.newrepo
-        || request.changed_use
-        || request.changed_deps
-        || request.changed_slot
-        || request.empty_tree
+    if request.upgrade.update
+        || request.upgrade.deep
+        || request.upgrade.newuse
+        || request.upgrade.newrepo
+        || request.upgrade.changed_use
+        || request.upgrade.changed_deps
+        || request.upgrade.changed_slot
+        || request.upgrade.empty_tree
     {
         for vdb in &data.vdb.packages {
             let repo = (!vdb.repo.is_empty()).then_some(vdb.repo.as_str());

@@ -791,11 +791,11 @@ fn missing_csh_env_triggers_initial_env_update_and_infopath_updates_extra_dirs()
         "app-misc/plain-1.0",
         "app-misc/plain",
     );
+    let daemon_log_txt = fs::read_to_string(&daemon_log).unwrap();
     assert!(
-        fs::read_to_string(&daemon_log)
-            .unwrap()
-            .contains("\"cmd\":\"finalize-wave\""),
-        "missing etc/csh.env must trigger initial env-update via daemon"
+        daemon_log_txt.contains("\"cmd\":\"env-update\"")
+            && daemon_log_txt.contains("\"finalize\":true"),
+        "missing etc/csh.env must trigger initial env-update via native bridge daemon: {daemon_log_txt}"
     );
     assert!(root.join("etc/csh.env").is_file());
 

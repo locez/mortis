@@ -105,7 +105,7 @@ pub(crate) fn replay_cmd(args: ReplayArgs) -> Result<u8, String> {
     match intent {
         SolveIntent::Resolve(mut req) => {
             if args.verbose_conflicts {
-                req.verbose_conflicts = true;
+                req.graph.verbose_conflicts = true;
             }
             match mortis_solver::resolve(&snap, &req) {
                 ResolveOutcome::Ready(plan) => {

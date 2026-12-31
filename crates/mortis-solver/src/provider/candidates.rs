@@ -82,7 +82,7 @@ impl<'a> PortageProvider<'a> {
         cpn: &Cpn,
         slot: Option<&'s str>,
     ) -> impl Iterator<Item = (usize, Rc<CandidateMeta>)> + use<'s, 'a> {
-        (!self.request.usepkgonly)
+        (!self.request.binpkg.usepkgonly)
             .then(|| self.universe.repos.by_cpn.get(cpn))
             .flatten()
             .into_iter()
@@ -122,7 +122,7 @@ impl<'a> PortageProvider<'a> {
         atom: &'s GroundedAtom,
         slot: Option<&'s str>,
     ) -> impl Iterator<Item = (usize, Rc<CandidateMeta>)> + use<'s, 'a> {
-        let ebuild_matched = !self.request.usepkgonly && self.atom_has_visible_ebuild(atom);
+        let ebuild_matched = !self.request.binpkg.usepkgonly && self.atom_has_visible_ebuild(atom);
         self.visible_binpkg_candidates(&atom.cpn, slot)
             .filter(move |(_, m)| {
                 m.matches_atom(atom)
@@ -138,8 +138,8 @@ impl<'a> PortageProvider<'a> {
         atom: &GroundedAtom,
         binary: &CandidateMeta,
     ) -> bool {
-        !self.request.newrepo
-            || self.request.usepkgonly
+        !self.request.upgrade.newrepo
+            || self.request.binpkg.usepkgonly
             || !binary.is_binpkg
             || self
                 .visible_repo_candidates(&atom.cpn, Some(&binary.slot.slot))
@@ -151,17 +151,17 @@ impl<'a> PortageProvider<'a> {
     /// Without a source ebuild, origin alone can trigger only a reinstall
     /// of the installed CPV. Other version changes need their own trigger.
     pub(super) fn repo_change(&self, installed: &CandidateMeta, best: &CandidateMeta) -> bool {
-        if !self.request.newrepo
+        if !self.request.upgrade.newrepo
             || best.repo == installed.repo
-            || ((self.request.usepkgonly || best.binpkg_no_equiv_ebuild)
+            || ((self.request.binpkg.usepkgonly || best.binpkg_no_equiv_ebuild)
                 && best.cpv != installed.cpv)
         {
             return false;
         }
         // Without -u an unslotted root checks the best ebuild across slots
         // once, rather than rebuilding every installed slot separately.
-        if !self.request.update
-            && !self.request.usepkgonly
+        if !self.request.upgrade.update
+            && !self.request.binpkg.usepkgonly
             && self
                 .known_slots
                 .get(&installed.cpv.cpn())
@@ -216,7 +216,7 @@ impl<'a> PortageProvider<'a> {
     /// `vdb_idx`'s exact equivalent CPV moved to a different main slot
     /// (`TRG-05`, Portage `depgraph._changed_slot`).
     pub(super) fn changed_main_slot_for_vdb(&self, vdb_idx: usize) -> Option<String> {
-        if !self.request.changed_slot || self.is_vdb_cli_excluded(vdb_idx) {
+        if !self.request.upgrade.changed_slot || self.is_vdb_cli_excluded(vdb_idx) {
             return None;
         }
         let vdb_meta = self.cached_vdb_meta(vdb_idx);
@@ -329,7 +329,7 @@ impl<'a> PortageProvider<'a> {
         if top_meta.cpv.version < vdb_meta.cpv.version {
             return false;
         }
-        if self.request.newuse || self.request.changed_use {
+        if self.request.upgrade.newuse || self.request.upgrade.changed_use {
             let cur_eff: Cow<'_, EffectiveUse> = if let Some(em) = equiv_cand {
                 Cow::Borrowed(&em.eff_use)
             } else {
@@ -342,7 +342,7 @@ impl<'a> PortageProvider<'a> {
             let forced_or_masked: BTreeSet<String> =
                 cur_eff.forced.union(&cur_eff.masked).cloned().collect();
             if !reinstall_for_flags(
-                self.request.newuse,
+                self.request.upgrade.newuse,
                 &forced_or_masked,
                 &vdb_meta.eff_use.enabled,
                 &vdb_meta.eff_use.iuse,
@@ -354,7 +354,7 @@ impl<'a> PortageProvider<'a> {
                 return true;
             }
         }
-        if self.request.changed_deps {
+        if self.request.upgrade.changed_deps {
             let vdb_pkg = &self.universe.vdb.packages[vdb_idx];
             let live_eb = self
                 .universe
@@ -367,7 +367,7 @@ impl<'a> PortageProvider<'a> {
                 return true;
             }
         }
-        if self.request.changed_slot
+        if self.request.upgrade.changed_slot
             && let Some(eb_slot) = self.same_cpv_visible_slot(&vdb_meta.cpv, &vdb_meta.repo)
             && eb_slot.slot == vdb_meta.slot.slot
             && !eb_slot.same_effective(&vdb_meta.slot)
@@ -386,7 +386,7 @@ impl<'a> PortageProvider<'a> {
         &self,
         visible_non_vdb: impl IntoIterator<Item = &'m CandidateMeta>,
     ) -> Option<&'m mortis_pms::Version> {
-        (!self.request.usepkgonly)
+        (!self.request.binpkg.usepkgonly)
             .then(|| {
                 visible_non_vdb
                     .into_iter()
@@ -413,7 +413,7 @@ impl<'a> PortageProvider<'a> {
                     && binpkg_matches_rebuilt_time(
                         m.build_time,
                         vdb_meta.build_time,
-                        self.request.rebuilt_binaries_timestamp,
+                        self.request.binpkg.rebuilt_binaries_timestamp,
                     )
                     && max_visible_ebuild.is_none_or(|ev| m.cpv.version >= *ev)
             })
@@ -438,16 +438,16 @@ impl<'a> PortageProvider<'a> {
         let is_root = self.root_target_slots.contains(slot_key);
         let is_reinstall_target = self.reinstall_target_slots.contains(slot_key);
         let is_preserved = self.preserved_slots.contains(slot_key);
-        let want_check = is_root || self.request.deep;
+        let want_check = is_root || self.request.upgrade.deep;
         let vdb_cli_excluded = self.is_vdb_cli_excluded(vdb_idx);
-        let is_emptytree_guard = self.request.empty_tree
+        let is_emptytree_guard = self.request.upgrade.empty_tree
             && self.soundness.complete_graph_vdb_idxs.contains(&vdb_idx)
             && !is_root;
 
         let force = VdbForceCtx {
             vdb_cli_excluded,
             is_emptytree_guard,
-            empty_tree: self.request.empty_tree,
+            empty_tree: self.request.upgrade.empty_tree,
             is_preserved,
             is_reinstall_target,
             is_selective: self.is_selective(),
@@ -473,10 +473,11 @@ impl<'a> PortageProvider<'a> {
         let can_rebuild = top_meta.cpv.version >= vdb_meta.cpv.version;
         let same_ver_rebuild = in_check_scope
             && self.has_same_ver_rebuild_trigger(vdb_idx, vdb_meta, top_meta, equiv_cand);
-        let upgrade_ver =
-            in_check_scope && self.request.update && top_meta.cpv.version > vdb_meta.cpv.version;
+        let upgrade_ver = in_check_scope
+            && self.request.upgrade.update
+            && top_meta.cpv.version > vdb_meta.cpv.version;
         let masked_downgrade = in_check_scope
-            && self.vdb_needs_visible_replacement(vdb_idx, vdb_meta, self.request.update);
+            && self.vdb_needs_visible_replacement(vdb_idx, vdb_meta, self.request.upgrade.update);
         let rebuilt_binpkg = in_check_scope && has_rebuilt_binpkg;
         let exact_origin =
             (in_check_scope && self.repo_change(vdb_meta, top_meta)).then_some(top_sid);
@@ -515,7 +516,7 @@ impl<'a> PortageProvider<'a> {
             vdb_version: &vdb_meta.cpv.version,
             vdb_build_time: vdb_meta.build_time,
             highest_visible_ebuild: max_visible_ebuild,
-            rebuilt_binaries_timestamp: self.request.rebuilt_binaries_timestamp,
+            rebuilt_binaries_timestamp: self.request.binpkg.rebuilt_binaries_timestamp,
         })
     }
 
@@ -617,7 +618,7 @@ impl<'a> PortageProvider<'a> {
         solvables: &[SolvableId],
         vdb_meta: Option<&CandidateMeta>,
     ) -> Option<&'s mortis_pms::Version> {
-        if self.request.usepkgonly
+        if self.request.binpkg.usepkgonly
             || !vdb_meta.is_some_and(|vm| vm.vdb_disposition.prefers_rebuilt_binpkg())
         {
             return None;
@@ -814,8 +815,8 @@ impl<'a> PortageProvider<'a> {
                 binpkg_use_mismatch: meta.binpkg_use_mismatch,
             },
             CandidateRankPolicy {
-                newrepo: self.request.newrepo,
-                usepkgonly: self.request.usepkgonly,
+                newrepo: self.request.upgrade.newrepo,
+                usepkgonly: self.request.binpkg.usepkgonly,
                 check_binpkg_use: self.should_check_binpkg_use(),
             },
         )
@@ -875,13 +876,13 @@ impl<'a> PortageProvider<'a> {
         let cpn = vdb_meta.cpv.cpn();
         let key = (cpn.clone(), vdb_meta.slot.slot.clone());
         let is_root = self.root_target_slots.contains(&key);
-        let is_emptytree_guard = self.request.empty_tree
+        let is_emptytree_guard = self.request.upgrade.empty_tree
             && self.soundness.complete_graph_vdb_idxs.contains(&vdb_idx)
             && !is_root;
         let is_preserved = self.preserved_slots.contains(&key);
         let is_reinstall_target = self.reinstall_target_slots.contains(&key);
         let is_selective = self.is_selective();
-        let has_replacement = if self.request.empty_tree {
+        let has_replacement = if self.request.upgrade.empty_tree {
             // `--emptytree` forces exclusion unconditionally (`TRG-01..09` Level 2).
             false
         } else if is_preserved || (is_reinstall_target && !is_selective) {
@@ -894,7 +895,7 @@ impl<'a> PortageProvider<'a> {
         eval_vdb_force_exclude(&VdbForceCtx {
             vdb_cli_excluded,
             is_emptytree_guard,
-            empty_tree: self.request.empty_tree,
+            empty_tree: self.request.upgrade.empty_tree,
             is_preserved,
             is_reinstall_target,
             is_selective,

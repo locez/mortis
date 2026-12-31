@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mortis_plan::ResolveRequest;
+use mortis_plan::{ResolveRequest, SelectionPolicy, UpgradePolicy};
 use mortis_solver::SolveIntent;
 use mortis_store::cache::load_repos;
 use mortis_store::config::{LoadOptions, PortageConfig};
@@ -864,7 +864,10 @@ fn replay_cross_root_broot_elf_depclean_and_conflict_filter_warnings() {
     // 1. Direct `serde_json` round-trip of `SolveIntent` variants.
     let intent_r = SolveIntent::Resolve(ResolveRequest {
         targets: vec!["app-misc/demo".into()],
-        update: true,
+        upgrade: UpgradePolicy {
+            update: true,
+            ..Default::default()
+        },
         ..Default::default()
     });
     let intent_d = SolveIntent::Depclean(DepcleanRequest {
@@ -989,8 +992,11 @@ fn replay_cross_root_broot_elf_depclean_and_conflict_filter_warnings() {
         &conflict_snap,
         &SolveIntent::Resolve(ResolveRequest {
             targets: vec!["app-misc/nonexistent".into()],
-            usepkg_exclude: vec!["app-misc/foo".into()],
-            usepkg_include: vec!["app-misc/foo".into()],
+            selection: SelectionPolicy {
+                usepkg_exclude: vec!["app-misc/foo".into()],
+                usepkg_include: vec!["app-misc/foo".into()],
+                ..Default::default()
+            },
             ..Default::default()
         }),
         &SnapshotSanitizeOptions::default(),
@@ -1043,5 +1049,95 @@ fn replay_cross_root_broot_elf_depclean_and_conflict_filter_warnings() {
                 .is_some_and(|s| s.contains("--usepkg-exclude") && s.contains("--usepkg-include"))
         }),
         "conflict replay must preserve filter_warnings: {c_doc}"
+    );
+}
+
+#[test]
+fn replay_accepts_legacy_flat_resolve_request_with_autounmask_license() {
+    let fx = ReplayFixture::new("legacy-v1-req");
+    let out_dir = TempDir::new("legacy-v1-req-out");
+    // Package requires a non-accepted proprietary license so we can verify
+    // legacy top-level `"autounmask_license": false` inside the bundle JSON
+    // is folded into `autounmask.allow_license` and withholds license changes.
+    let md5_dir = fx.repo.join("metadata/md5-cache/app-misc");
+    fs::create_dir_all(&md5_dir).unwrap();
+    fs::write(
+        md5_dir.join("eula-app-1.0"),
+        "EAPI=8\nSLOT=0\nKEYWORDS=amd64\nLICENSE=Proprietary-EULA\nDESCRIPTION=EULA test\n",
+    )
+    .unwrap();
+    fs::write(
+        fx.root.join("etc/portage/make.conf"),
+        "ACCEPT_KEYWORDS=\"amd64\"\nACCEPT_LICENSE=\"-* MIT\"\n",
+    )
+    .unwrap();
+
+    let cfg = PortageConfig::load(&LoadOptions {
+        config_root: fx.root.clone(),
+        root: fx.root.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    let repos = load_repos(&cfg).unwrap();
+    let snap = ResolveSnapshot::new(
+        cfg,
+        repos,
+        VdbIndex::default(),
+        None,
+        BinpkgIndex::default(),
+    );
+    // Construct a pre-Wave-4 internally-tagged `SolveIntent::Resolve` JSON
+    // with flat `ResolveRequest` fields and legacy top-level `"autounmask_license": false`
+    // (and NO nested `"autounmask"`).
+    let legacy_intent = serde_json::json!({
+        "kind": "resolve",
+        "targets": ["app-misc/eula-app"],
+        "update": true,
+        "deep": false,
+        "newuse": false,
+        "changed_use": false,
+        "with_bdeps": null,
+        "noreplace": false,
+        "changed_slot": false,
+        "usepkg": false,
+        "getbinpkg": false,
+        "usepkgonly": false,
+        "binpkg_respect_use": null,
+        "oneshot": false,
+        "empty_tree": false,
+        "autounmask_license": false
+    });
+    let legacy_bundle = out_dir.path().join("legacy-v1.json.zst");
+    write_snapshot_bundle(
+        &legacy_bundle,
+        &snap,
+        &legacy_intent,
+        &SnapshotSanitizeOptions::default(),
+    )
+    .unwrap();
+    fx.delete_fixture();
+
+    let replayed = run_mortis(
+        &["replay", "--json", legacy_bundle.to_str().unwrap()],
+        &[],
+        None,
+    );
+    assert_eq!(
+        replayed.status.code(),
+        Some(1),
+        "stderr={}",
+        String::from_utf8_lossy(&replayed.stderr)
+    );
+    let doc: Value = serde_json::from_slice(&replayed.stdout).unwrap();
+    assert_eq!(doc["status"], "unsat");
+    assert_eq!(
+        doc["conflict"]["withheld_license_conflict"], true,
+        "legacy top-level autounmask_license=false must withhold license changes on offline replay: {doc}"
+    );
+    assert!(
+        doc["conflict"]["config_changes"]
+            .as_array()
+            .is_none_or(|a| a.is_empty()),
+        "withheld license change must not appear in config_changes: {doc}"
     );
 }

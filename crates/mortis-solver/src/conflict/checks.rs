@@ -99,7 +99,7 @@ pub(super) fn autounmask_base_atom(
         }
     }
     if still_latest_in_slot
-        && !provider.request.usepkgonly
+        && !provider.request.binpkg.usepkgonly
         && let Some(idxs) = data.repos.by_cpn.get(&cpn)
     {
         for &ri in idxs {

@@ -737,16 +737,22 @@ mod tests {
 
         // 2b. `FEATURES="getbinpkg"` + explicit `--getbinpkg=n` (H5): must NOT refresh.
         let req_no_g = ResolveRequest {
-            no_getbinpkg: true,
+            binpkg: mortis_plan::BinpkgPolicy {
+                no_getbinpkg: true,
+                ..Default::default()
+            },
             ..ResolveRequest::default()
         };
         let (data_feat_no_g, _) = load(mk_cfg("feat-no-g", true), &req_no_g);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(data_feat_no_g.binpkgs.is_empty());
 
-        // 3. With `-g` (`request.getbinpkg == true`): refreshes into `<eroot>/var/cache/edb/binhost/...` and loads it!
+        // 3. With `-g` (`request.binpkg.getbinpkg == true`): refreshes into `<eroot>/var/cache/edb/binhost/...` and loads it!
         let req_g = ResolveRequest {
-            getbinpkg: true,
+            binpkg: mortis_plan::BinpkgPolicy {
+                getbinpkg: true,
+                ..Default::default()
+            },
             ..ResolveRequest::default()
         };
         let (data_g, _) = load(mk_cfg("cli-g", false), &req_g);

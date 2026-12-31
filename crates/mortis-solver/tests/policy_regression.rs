@@ -32,7 +32,7 @@ fn emptytree_with_zero_visible_replacement_fails_unsat_instead_of_keeping_vdb() 
     let data = eco.build();
 
     let mut r = req(&["app-misc/orphan"]);
-    r.empty_tree = true;
+    r.upgrade.empty_tree = true;
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(
         !plan.is_resolved(),
@@ -60,8 +60,8 @@ fn newrepo_update_falls_back_to_higher_version_but_not_same_ver_foreign_repo() {
     let data_a = eco_a.build();
 
     let mut r_a = req(&["app-misc/foo"]);
-    r_a.newrepo = true;
-    r_a.update = true;
+    r_a.upgrade.newrepo = true;
+    r_a.upgrade.update = true;
     let plan_a = Engine::resolve_loaded(&data_a, &r_a);
     assert!(plan_a.is_resolved(), "{:?}", plan_a.conflict);
     assert_eq!(cpvs(&plan_a), ["app-misc/foo-1.5"]);
@@ -82,8 +82,8 @@ fn newrepo_update_falls_back_to_higher_version_but_not_same_ver_foreign_repo() {
     let data_b = eco_b.build();
 
     let mut r_b = req(&["app-misc/foo"]);
-    r_b.newrepo = true;
-    r_b.update = true;
+    r_b.upgrade.newrepo = true;
+    r_b.upgrade.update = true;
     let plan_b = Engine::resolve_loaded(&data_b, &r_b);
     assert!(plan_b.is_resolved(), "{:?}", plan_b.conflict);
     assert!(
@@ -129,9 +129,9 @@ fn cross_root_binpkg_with_bdeps_drops_bdepend_and_checks_idepend_on_broot() {
     let data_ok = eco_ok.build();
 
     let mut r_ok = req(&["app-misc/pkg"]);
-    r_ok.usepkg = true;
-    r_ok.usepkgonly = true;
-    r_ok.with_bdeps = Some(true);
+    r_ok.binpkg.usepkg = true;
+    r_ok.binpkg.usepkgonly = true;
+    r_ok.graph.with_bdeps = Some(true);
     let plan_ok = Engine::resolve_loaded(&data_ok, &r_ok);
     assert!(
         plan_ok.is_resolved(),
@@ -178,11 +178,17 @@ fn trg08_rebuilt_binaries_timestamp_end_to_end_strict_gt_vdb_and_ge_ts() {
         let data = eco.build();
         let req = ResolveRequest {
             targets: vec!["app-misc/foo".into()],
-            usepkg: true,
-            usepkgonly: true,
-            update: true,
-            rebuilt_binaries: Some(true),
-            rebuilt_binaries_timestamp: Some(ts),
+            binpkg: mortis_plan::BinpkgPolicy {
+                usepkg: true,
+                usepkgonly: true,
+                rebuilt_binaries: Some(true),
+                rebuilt_binaries_timestamp: Some(ts),
+                ..Default::default()
+            },
+            upgrade: mortis_plan::UpgradePolicy {
+                update: true,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let plan = Engine::resolve_loaded(&data, &req);
@@ -219,7 +225,7 @@ fn newuse_higher_version_subslot_change_triggers_consumer_rebuild_without_update
     let data = eco.build();
 
     let mut r = req(&["dev-libs/liba"]);
-    r.newuse = true; // update = false!
+    r.upgrade.newuse = true; // update = false!
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     assert_eq!(cpvs(&plan), ["dev-libs/liba-2.0", "app-misc/consumer-1.0"]);
@@ -279,7 +285,7 @@ fn cross_root_bdepend_blocker_does_not_suppress_subslot_rebuild() {
     // `root_target_slots`, forcing `binding_dep_blocks_vdb` -> `dep_blocks_vdb`
     // to inspect `dev-libs/liba-2.0`'s cross-root `BDEPEND` blocker directly.
     let mut r = req(&["dev-libs/liba"]);
-    r.update = true;
+    r.upgrade.update = true;
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     assert_eq!(cpvs(&plan), ["dev-libs/liba-2.0", "app-misc/consumer-1.0"]);
@@ -312,10 +318,10 @@ fn cross_root_vdb_dynamic_deps_uses_effective_eapi_for_depend_routing() {
     data.config.broot = Some(broot);
 
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
-    r.dynamic_deps = true;
-    r.with_bdeps = Some(true);
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
+    r.graph.dynamic_deps = true;
+    r.graph.with_bdeps = Some(true);
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     assert_eq!(cpvs(&plan), ["dev-libs/target-hdr-1.0"]);
@@ -353,10 +359,10 @@ fn speculative_rebuild_pruning_checks_highest_visible_ebuild_for_rebuilt_binpkg(
     let data = eco.build();
 
     let mut r = req(&["@world"]);
-    r.update = true;
-    r.deep = true;
-    r.usepkg = true;
-    r.rebuilt_binaries = Some(true);
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
+    r.binpkg.usepkg = true;
+    r.binpkg.rebuilt_binaries = Some(true);
     let plan = Engine::resolve_loaded(&data, &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
     assert!(
@@ -470,10 +476,10 @@ fn sf8_newrepo_plus_rebuilt_binaries_falls_back_to_rebuilt_binpkg_over_vdb() {
 
     for (target, deep) in [("app-misc/foo::gentoo", false), ("app-misc/parent", true)] {
         let mut r = req(&[target]);
-        r.newrepo = true;
-        r.deep = deep;
-        r.usepkg = true;
-        r.rebuilt_binaries = Some(true);
+        r.upgrade.newrepo = true;
+        r.upgrade.deep = deep;
+        r.binpkg.usepkg = true;
+        r.binpkg.rebuilt_binaries = Some(true);
         // Disable USE autounmask to verify fixed-USE SAT fallback (`foo-1.0::ovl`
         // has adjustable `-feat`, which under `--autounmask=y` triggers D1
         // Portage bug #350254 below).
@@ -487,10 +493,10 @@ fn sf8_newrepo_plus_rebuilt_binaries_falls_back_to_rebuilt_binpkg_over_vdb() {
     // Under default `--autounmask=y`, Portage bug #350254 refuses silently
     // bypassing higher-priority `foo-1.0::ovl` solely due to adjustable `-feat`.
     let mut r_au = req(&["app-misc/parent"]);
-    r_au.newrepo = true;
-    r_au.deep = true;
-    r_au.usepkg = true;
-    r_au.rebuilt_binaries = Some(true);
+    r_au.upgrade.newrepo = true;
+    r_au.upgrade.deep = true;
+    r_au.binpkg.usepkg = true;
+    r_au.binpkg.rebuilt_binaries = Some(true);
     let c_au = Engine::resolve_loaded(&data, &r_au)
         .conflict
         .expect("default autounmask must refuse bypassing higher-priority foo-1.0::ovl");
@@ -531,10 +537,10 @@ fn sf8_speculative_pruning_respects_active_positive_atoms_and_reverts_cross_vers
     let data_a = eco_a.build();
 
     let mut r_a = req(&["@world"]);
-    r_a.update = true;
-    r_a.deep = true;
-    r_a.usepkg = true;
-    r_a.rebuilt_binaries = Some(true);
+    r_a.upgrade.update = true;
+    r_a.upgrade.deep = true;
+    r_a.binpkg.usepkg = true;
+    r_a.binpkg.rebuilt_binaries = Some(true);
     let plan_a = Engine::resolve_loaded(&data_a, &r_a);
     assert!(plan_a.is_resolved(), "{:?}", plan_a.conflict);
     assert_eq!(
@@ -568,7 +574,7 @@ fn sf8_speculative_pruning_respects_active_positive_atoms_and_reverts_cross_vers
     let data_b = eco_b.build();
 
     let mut r_b = req(&["dev-libs/liba", "app-misc/pin"]);
-    r_b.update = true;
+    r_b.upgrade.update = true;
     // Note: `consumer` is NOT in targets and `deep = false`, so its ONLY trigger
     // is `speculative_subslot` (preferring `2.0` over VDB `1.0`).
     let plan_b = Engine::resolve_loaded(&data_b, &r_b);
@@ -623,8 +629,8 @@ fn sf8_uncollected_user_patch_digests_preserve_cycle_binpkg_hints_and_move_skips
     let data_b = eco_b.build();
 
     let mut r_b = req(&["dev-build/newpkg"]);
-    r_b.usepkg = true;
-    r_b.binpkg_respect_user_patches = Some(true);
+    r_b.binpkg.usepkg = true;
+    r_b.binpkg.binpkg_respect_user_patches = Some(true);
     let plan_b = Engine::resolve_loaded(&data_b, &r_b);
     assert!(plan_b.is_resolved(), "{:?}", plan_b.conflict);
     assert_eq!(cpvs(&plan_b), ["dev-build/newpkg-1.0"]);
@@ -650,8 +656,8 @@ fn sf7_subslot_bindings_use_dynamic_deps_and_blocker_safety_filters_eapi4_use() 
     let mut data_a1 = eco_a1.build();
     data_a1.vdb.packages[1].rdepend = "dev-libs/liba:0/1= (".into();
     let mut r_a1 = req(&["app-misc/app"]);
-    r_a1.update = true;
-    r_a1.dynamic_deps = true;
+    r_a1.upgrade.update = true;
+    r_a1.graph.dynamic_deps = true;
     let plan_a1 = Engine::resolve_loaded(&data_a1, &r_a1);
     assert!(
         plan_a1.is_resolved(),
@@ -691,9 +697,9 @@ fn sf7_subslot_bindings_use_dynamic_deps_and_blocker_safety_filters_eapi4_use() 
         .depend("dev-libs/liba:=");
     let data_a2 = eco_a2.build();
     let mut r_a2 = req(&["dev-libs/liba"]);
-    r_a2.update = true;
-    r_a2.dynamic_deps = true;
-    r_a2.with_bdeps = Some(true);
+    r_a2.upgrade.update = true;
+    r_a2.graph.dynamic_deps = true;
+    r_a2.graph.with_bdeps = Some(true);
     let plan_a2 = Engine::resolve_loaded(&data_a2, &r_a2);
     assert!(plan_a2.is_resolved(), "{:?}", plan_a2.conflict);
     assert_eq!(
@@ -757,7 +763,7 @@ fn sf8_speculative_pruning_preserves_anyof_upgrade_and_recovers_on_batch_unsat()
     let data_a = eco_a.build();
 
     let mut r_a = req(&["dev-libs/liba", "app-misc/pin", "app-misc/app"]);
-    r_a.update = true;
+    r_a.upgrade.update = true;
     let plan_a = Engine::resolve_loaded(&data_a, &r_a);
     assert!(plan_a.is_resolved(), "{:?}", plan_a.conflict);
     let cpvs_a = cpvs(&plan_a);
@@ -797,7 +803,7 @@ fn sf8_speculative_pruning_preserves_anyof_upgrade_and_recovers_on_batch_unsat()
     let data_b1 = eco_b1.build();
 
     let mut r_b1 = req(&["dev-libs/liba", "app-misc/pin", "app-misc/app"]);
-    r_b1.update = true;
+    r_b1.upgrade.update = true;
     let plan_b1 = Engine::resolve_loaded(&data_b1, &r_b1);
     assert!(plan_b1.is_resolved(), "{:?}", plan_b1.conflict);
     let cpvs_b1 = cpvs(&plan_b1);
@@ -839,7 +845,7 @@ fn sf8_speculative_pruning_preserves_anyof_upgrade_and_recovers_on_batch_unsat()
     let data_b2 = eco_b2.build();
 
     let mut r_b2 = req(&["dev-libs/liba", "app-misc/pin", "app-misc/app"]);
-    r_b2.update = true;
+    r_b2.upgrade.update = true;
     let plan_b2 = Engine::resolve_loaded(&data_b2, &r_b2);
     assert!(plan_b2.is_resolved(), "{:?}", plan_b2.conflict);
     let cpvs_b2 = cpvs(&plan_b2);

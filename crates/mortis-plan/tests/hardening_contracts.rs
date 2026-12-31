@@ -4,9 +4,10 @@
 
 use mortis_plan::{
     ActionKind, ChangeKind, ConflictReason, ConflictReport, DepEdgeKind, DepcleanEntry,
-    DepcleanPlan, ExecOptions, FetchManifest, FetchReport, ItemKind, ItemReport, NomergeDep,
-    NomergeNode, NomergeTarget, Outcome, PlanError, PlannedAction, PlannedDep, ResolvePlan,
-    ResolveRequest, ResolveStats, ResolveStatus, SCHEMA_VERSION,
+    DepcleanPlan, ExecOptions, FetchManifest, FetchReport, GraphPolicy, ItemKind, ItemReport,
+    NomergeDep, NomergeNode, NomergeTarget, Outcome, PlanError, PlannedAction, PlannedDep,
+    ResolvePlan, ResolveRequest, ResolveStats, ResolveStatus, SCHEMA_VERSION, SelectionPolicy,
+    UpgradePolicy,
 };
 
 fn sample_action(cpv: &str, deps: Vec<usize>) -> PlannedAction {
@@ -228,16 +229,16 @@ fn fetch_manifest_rejects_unsafe_distfile_filenames_and_binpkg_paths() {
 fn resolve_request_filters_and_d14_fields_round_trip() {
     let legacy: ResolveRequest =
         serde_json::from_str(r#"{"targets":["@world"],"update":true}"#).unwrap();
-    assert!(legacy.exclude.is_empty());
-    assert!(legacy.usepkg_exclude.is_empty());
-    assert!(legacy.usepkg_include.is_empty());
-    assert!(legacy.getbinpkg_exclude.is_empty());
-    assert!(legacy.getbinpkg_include.is_empty());
-    assert_eq!(legacy.usepkg_exclude_live, None);
-    assert!(!legacy.verbose_conflicts);
-    assert!(!legacy.changed_deps);
-    assert_eq!(legacy.complete_graph, None);
-    assert_eq!(legacy.selective, None);
+    assert!(legacy.selection.exclude.is_empty());
+    assert!(legacy.selection.usepkg_exclude.is_empty());
+    assert!(legacy.selection.usepkg_include.is_empty());
+    assert!(legacy.selection.getbinpkg_exclude.is_empty());
+    assert!(legacy.selection.getbinpkg_include.is_empty());
+    assert_eq!(legacy.selection.usepkg_exclude_live, None);
+    assert!(!legacy.graph.verbose_conflicts);
+    assert!(!legacy.upgrade.changed_deps);
+    assert_eq!(legacy.graph.complete_graph, None);
+    assert_eq!(legacy.selection.selective, None);
 
     let legacy_val = serde_json::to_value(&legacy).unwrap();
     for key in [
@@ -257,16 +258,25 @@ fn resolve_request_filters_and_d14_fields_round_trip() {
 
     let req = ResolveRequest {
         targets: vec!["@world".into()],
-        changed_deps: true,
-        complete_graph: Some(true),
-        selective: Some(false),
-        exclude: vec!["dev-lang/rust".into()],
-        usepkg_exclude: vec!["app-misc/foo".into()],
-        usepkg_include: vec!["app-misc/*".into()],
-        getbinpkg_exclude: vec!["dev-libs/bar".into()],
-        getbinpkg_include: vec!["*/*".into()],
-        usepkg_exclude_live: Some(true),
-        verbose_conflicts: true,
+        upgrade: UpgradePolicy {
+            changed_deps: true,
+            ..Default::default()
+        },
+        graph: GraphPolicy {
+            complete_graph: Some(true),
+            verbose_conflicts: true,
+            ..Default::default()
+        },
+        selection: SelectionPolicy {
+            selective: Some(false),
+            exclude: vec!["dev-lang/rust".into()],
+            usepkg_exclude: vec!["app-misc/foo".into()],
+            usepkg_include: vec!["app-misc/*".into()],
+            getbinpkg_exclude: vec!["dev-libs/bar".into()],
+            getbinpkg_include: vec!["*/*".into()],
+            usepkg_exclude_live: Some(true),
+            ..Default::default()
+        },
         ..ResolveRequest::default()
     };
     let json = serde_json::to_string(&req).unwrap();

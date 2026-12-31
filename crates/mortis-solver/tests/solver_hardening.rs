@@ -284,7 +284,7 @@ fn p0_changed_slot_main_slot_upgrades_and_never_downgrades() {
     let data = eco.build();
 
     let mut r_direct = req(&["app-misc/foo"]);
-    r_direct.changed_slot = true;
+    r_direct.upgrade.changed_slot = true;
     let p_direct = Engine::resolve_loaded(&data, &r_direct);
     assert!(p_direct.is_resolved(), "{:?}", p_direct.conflict);
     assert_eq!(cpvs(&p_direct), ["app-misc/foo-1.0"]);
@@ -292,9 +292,9 @@ fn p0_changed_slot_main_slot_upgrades_and_never_downgrades() {
     assert_eq!(p_direct.actions[0].change, ChangeKind::NewSlot);
 
     let mut r_world = req(&["@world"]);
-    r_world.update = true;
-    r_world.deep = true;
-    r_world.changed_slot = true;
+    r_world.upgrade.update = true;
+    r_world.upgrade.deep = true;
+    r_world.upgrade.changed_slot = true;
     let p_world = Engine::resolve_loaded(&data, &r_world);
     assert!(p_world.is_resolved(), "{:?}", p_world.conflict);
     assert_eq!(cpvs(&p_world), ["app-misc/foo-1.0"]);
@@ -304,7 +304,7 @@ fn p0_changed_slot_main_slot_upgrades_and_never_downgrades() {
     // (b) Even if a pinned slotted target `app-misc/foo:0` exists, `--changed-slot`
     //     must NEVER downgrade `foo-1.0:0` to `foo-0.9:0`.
     let mut r_pinned = req(&["app-misc/foo:0"]);
-    r_pinned.changed_slot = true;
+    r_pinned.upgrade.changed_slot = true;
     let p_pinned = Engine::resolve_loaded(&data, &r_pinned);
     assert!(p_pinned.is_resolved(), "{:?}", p_pinned.conflict);
     assert!(
@@ -360,8 +360,8 @@ fn p0_disjunctive_anyof_bound_subslots_not_flattened() {
 
     // Non-deep `-u dev-libs/a` upgrades `a` to `2.0:0/2` without failing on orphaned `app-1.0`!
     let mut r_a = req(&["dev-libs/a"]);
-    r_a.update = true;
-    r_a.dynamic_deps = true;
+    r_a.upgrade.update = true;
+    r_a.graph.dynamic_deps = true;
     let p_a = Engine::resolve_loaded(&data, &r_a);
     assert!(p_a.is_resolved(), "{:?}", p_a.conflict);
     assert_eq!(cpvs(&p_a), ["dev-libs/a-2.0"]);
@@ -380,7 +380,7 @@ fn p0_disjunctive_anyof_bound_subslots_not_flattened() {
     eco_active.repo("dev-libs/a-2.0").slot("0/2");
     eco_active.repo("dev-libs/b-1.0");
     let mut r_active = req(&["dev-libs/a"]);
-    r_active.update = true;
+    r_active.upgrade.update = true;
     let p_active = Engine::resolve_loaded(&eco_active.build(), &r_active);
     assert!(p_active.is_resolved(), "{:?}", p_active.conflict);
     assert_eq!(cpvs(&p_active), ["dev-libs/a-2.0", "app-misc/app-1.0"]);
@@ -408,7 +408,7 @@ fn p0_disjunctive_anyof_bound_subslots_not_flattened() {
     assert_eq!(cpvs(&p_only_a), ["dev-libs/a-2.0"]);
 
     let mut r_both = req(&["dev-libs/a", "dev-libs/b"]);
-    r_both.update = true;
+    r_both.upgrade.update = true;
     let p_both = Engine::resolve_loaded(&dual_data, &r_both);
     assert!(p_both.is_resolved(), "{:?}", p_both.conflict);
     let got_both = cpvs(&p_both);
@@ -443,7 +443,7 @@ fn p0_duplicate_same_slot_vdb_no_ghost_solvables() {
     eco2.repo("app-misc/dup-3.0").slot("0");
     eco2.world(&["app-misc/dup"]);
     let mut ru = req(&["@world"]);
-    ru.update = true;
+    ru.upgrade.update = true;
     let p_up = Engine::resolve_loaded(&eco2.build(), &ru);
     assert!(p_up.is_resolved(), "{:?}", p_up.conflict);
     assert_eq!(cpvs(&p_up), ["app-misc/dup-3.0"]);
@@ -492,8 +492,8 @@ fn p1_multi_slot_world_and_emptytree_upgrade_every_installed_slot_and_filter_mas
 
     // `-uD @world` upgrades EVERY installed slot across @system, @profile, and @selected.
     let mut r_ud = req(&["@world"]);
-    r_ud.update = true;
-    r_ud.deep = true;
+    r_ud.upgrade.update = true;
+    r_ud.upgrade.deep = true;
     let p_ud = Engine::resolve_loaded(&data, &r_ud);
     assert!(p_ud.is_resolved(), "{:?}", p_ud.conflict);
     let mut got_ud = cpvs(&p_ud);
@@ -512,7 +512,7 @@ fn p1_multi_slot_world_and_emptytree_upgrade_every_installed_slot_and_filter_mas
 
     // `-e @world` rebuilds EVERY installed slot too.
     let mut r_e = req(&["@world"]);
-    r_e.empty_tree = true;
+    r_e.upgrade.empty_tree = true;
     let p_e = Engine::resolve_loaded(&data, &r_e);
     assert!(p_e.is_resolved(), "{:?}", p_e.conflict);
     assert_eq!(p_e.actions.len(), 6, "{:?}", cpvs(&p_e));
@@ -735,8 +735,8 @@ fn p1_eprefix_variable_set_use_anyof_self_block_and_profiles_updates() {
     let upd_data = eco_upd.build();
 
     let mut r_upd = req(&["@world"]);
-    r_upd.update = true;
-    r_upd.deep = true;
+    r_upd.upgrade.update = true;
+    r_upd.upgrade.deep = true;
     let p_upd = Engine::resolve_loaded(&upd_data, &r_upd);
     assert!(p_upd.is_resolved(), "{:?}", p_upd.conflict);
     assert_eq!(cpvs(&p_upd), ["dev-libs/new-foo-2.0"]);

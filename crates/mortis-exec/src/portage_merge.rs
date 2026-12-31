@@ -25,18 +25,19 @@ use mortis_store::sys::root_path::resolve_in_root_path;
 use tokio::sync::Mutex;
 
 use crate::native_finalize::{build_record_atoms, extract_wave_merge_context, merge_elogs};
+use crate::phase_env::stage_phase_build_dir;
 use crate::seam::{
     BinpkgMergeTask, BoxFuture, ExecError, FinalizeOutcome, MergeOutcome, MergeProvider,
     MergedSummary, StagedBuild,
 };
 
-#[cfg(test)]
-use worker::MERGE_HELPER_PY;
 pub use worker::resolve_emerge;
 use worker::{
-    HelperResponse, MAX_RPC_RESPONSE_BYTES, MergeWorker, ResponseLine, format_crash_error,
-    parse_elogs_field, parse_helper_response,
+    HelperResponse, HelperScript, MAX_RPC_RESPONSE_BYTES, MergeWorker, ResponseLine,
+    format_crash_error, parse_elogs_field, parse_helper_response,
 };
+#[cfg(test)]
+use worker::{MERGE_HELPER_PY, PORTAGE_MERGE_FALLBACK_PY};
 
 /// Default per-RPC timeout protecting against a wedged Portage daemon while
 /// remaining generous for heavy `dblink.merge` / `pkg_postinst` hooks.
@@ -118,14 +119,30 @@ fn dir_mtime_ns(path: &Path) -> Option<(i64, i64)> {
         .map(|m| (m.mtime(), m.mtime_nsec()))
 }
 
+#[derive(Debug, Default)]
+struct WorkerPool {
+    native: Option<MergeWorker>,
+    fallback: Option<MergeWorker>,
+}
+
+impl WorkerPool {
+    fn slot_mut(&mut self, script: HelperScript) -> &mut Option<MergeWorker> {
+        match script {
+            HelperScript::NativeBridge => &mut self.native,
+            HelperScript::PortageFallback => &mut self.fallback,
+        }
+    }
+}
+
 /// Serialized [`MergeProvider`] backed by Portage 3.0.83's native
-/// `dblink.merge` / `gpkg` / `unmerge` / `env_update` via a persistent
-/// embedded Python daemon.
+/// `dblink.merge` / `gpkg` / `unmerge` / `env_update` via persistent
+/// embedded Python daemons (`merge_helper.py` for native lifecycle hooks and
+/// `portage_merge_fallback.py` for cold-path `--merge=portage` fallback).
 #[derive(Debug, Clone)]
 pub struct PortageMergeProvider {
     config: PortageMergeConfig,
     rpc_timeout: Duration,
-    worker: Arc<Mutex<Option<MergeWorker>>>,
+    workers: Arc<Mutex<WorkerPool>>,
     wave_state: Arc<StdMutex<WaveMutationState>>,
 }
 
@@ -135,7 +152,7 @@ impl PortageMergeProvider {
         Self {
             config,
             rpc_timeout: DEFAULT_RPC_TIMEOUT,
-            worker: Arc::new(Mutex::new(None)),
+            workers: Arc::new(Mutex::new(WorkerPool::default())),
             wave_state: Arc::new(StdMutex::new(WaveMutationState::default())),
         }
     }
@@ -198,7 +215,7 @@ impl PortageMergeProvider {
             .unwrap_or_default()
     }
 
-    /// Runs daemon `finalize-wave` without triggering `PortageMergeProvider`'s
+    /// Runs daemon finalization without triggering `PortageMergeProvider`'s
     /// standalone `regen_info_dirs` hook (used when [`crate::NativeMergeProvider`]
     /// coordinates exact `touched_info_dir` regeneration itself).
     pub(crate) async fn finalize_wave_daemon_only(
@@ -207,15 +224,43 @@ impl PortageMergeProvider {
         deselect: &[String],
     ) -> Result<FinalizeOutcome, ExecError> {
         let _ = self.take_mutation_flags();
-        self.invoke_finalize_wave(merged, deselect)
+        self.invoke_finalize_wave(merged, deselect, true)
             .await
             .map(|(outcome, _)| outcome)
+    }
+
+    async fn select_finalize_script(&self, prefer_native_bridge: bool) -> HelperScript {
+        let (script, extra_to_shutdown) = {
+            let mut pool = self.workers.lock().await;
+            if pool.native.as_mut().is_some_and(MergeWorker::has_exited)
+                && let Some(dead) = pool.native.take()
+            {
+                let _ = dead.reap_crashed().await;
+            }
+            if pool.fallback.as_mut().is_some_and(MergeWorker::has_exited)
+                && let Some(dead) = pool.fallback.take()
+            {
+                let _ = dead.reap_crashed().await;
+            }
+            if pool.fallback.is_some() {
+                (HelperScript::PortageFallback, pool.native.take())
+            } else if pool.native.is_some() || prefer_native_bridge {
+                (HelperScript::NativeBridge, None)
+            } else {
+                (HelperScript::PortageFallback, None)
+            }
+        };
+        if let Some(extra) = extra_to_shutdown {
+            extra.shutdown().await;
+        }
+        script
     }
 
     async fn invoke_finalize_wave(
         &self,
         merged: &[MergedSummary],
         deselect: &[String],
+        prefer_native_bridge: bool,
     ) -> Result<(FinalizeOutcome, HelperResponse), ExecError> {
         let items: Vec<serde_json::Value> = merged
             .iter()
@@ -228,15 +273,32 @@ impl PortageMergeProvider {
                 })
             })
             .collect();
-        let payload = serde_json::json!({
-            "merged": items,
-            "deselect": deselect,
-            "config_root": self.config.config_root,
-            "root": self.config.root,
-            "eprefix": self.config.eprefix,
-        });
+        let script = self.select_finalize_script(prefer_native_bridge).await;
+        let (subcommand, payload) = match script {
+            HelperScript::NativeBridge => (
+                "env-update",
+                serde_json::json!({
+                    "finalize": true,
+                    "merged": items,
+                    "deselect": deselect,
+                    "config_root": self.config.config_root,
+                    "root": self.config.root,
+                    "eprefix": self.config.eprefix,
+                }),
+            ),
+            HelperScript::PortageFallback => (
+                "finalize-wave",
+                serde_json::json!({
+                    "merged": items,
+                    "deselect": deselect,
+                    "config_root": self.config.config_root,
+                    "root": self.config.root,
+                    "eprefix": self.config.eprefix,
+                }),
+            ),
+        };
         let resp = self
-            .invoke_helper("finalize-wave", "wave", payload, true)
+            .invoke_helper(script, subcommand, "wave", payload, true)
             .await?;
 
         let elogs = merge_elogs(self.take_elogs().into_iter().chain(resp.elogs.clone()));
@@ -369,9 +431,15 @@ impl PortageMergeProvider {
             "root": self.config.root,
             "eprefix": self.config.eprefix,
         });
-        self.invoke_helper("env-update", cpv_label, payload, false)
-            .await
-            .map(|r| r.notices)
+        self.invoke_helper(
+            HelperScript::NativeBridge,
+            "env-update",
+            cpv_label,
+            payload,
+            false,
+        )
+        .await
+        .map(|r| r.notices)
     }
 
     /// Runs `portage.elog.elog_process` over the warm persistent daemon for a
@@ -395,19 +463,59 @@ impl PortageMergeProvider {
             "root": self.config.root,
             "eprefix": self.config.eprefix,
         });
-        self.invoke_helper("elog-process", cpv, payload, false)
-            .await
-            .map(|r| r.notices)
+        self.invoke_helper(
+            HelperScript::NativeBridge,
+            "elog-process",
+            cpv,
+            payload,
+            false,
+        )
+        .await
+        .map(|r| r.notices)
     }
 
     /// Executes a single ebuild lifecycle phase (`setup`, `preinst`,
-    /// `postinst`, `prerm`, `postrm`) over the warm persistent daemon.
+    /// `postinst`, `prerm`, `postrm`) over the warm persistent native bridge
+    /// daemon, staging `PORTAGE_BUILDDIR` and decompressing `environment.bz2`
+    /// in pure Rust with RAII temporary-directory cleanup (`SEC-2`).
     pub async fn run_phase(
         &self,
         mut req: serde_json::Value,
         cpv_label: &str,
     ) -> Result<Vec<String>, ExecError> {
+        let phase = req
+            .get("phase")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_owned();
+        let is_rm = matches!(phase.as_str(), "prerm" | "postrm");
+        let build_dir = req
+            .get("build_dir")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let vdb_dir = req
+            .get("vdb_dir")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let cpv_err = cpv_label.to_owned();
+        let phase_err = phase.clone();
+        let staged = tokio::task::spawn_blocking(move || {
+            stage_phase_build_dir(build_dir.as_deref(), vdb_dir.as_deref(), is_rm)
+        })
+        .await
+        .map_err(|e| ExecError::Merge {
+            cpv: cpv_err.clone(),
+            message: format!("phase environment staging task panicked: {e}"),
+        })?
+        .map_err(|e| ExecError::Merge {
+            cpv: cpv_err,
+            message: format!("failed to extract environment for {phase_err} ({cpv_label}): {e}"),
+        })?;
+
         if let Some(obj) = req.as_object_mut() {
+            obj.insert("build_dir".to_owned(), serde_json::json!(staged.path()));
             obj.entry("config_root")
                 .or_insert_with(|| serde_json::json!(self.config.config_root));
             obj.entry("root")
@@ -415,13 +523,25 @@ impl PortageMergeProvider {
             obj.entry("eprefix")
                 .or_insert_with(|| serde_json::json!(self.config.eprefix));
         }
-        self.invoke_helper("run-phase", cpv_label, req, false)
+        let res = self
+            .invoke_helper(
+                HelperScript::NativeBridge,
+                "run-phase",
+                cpv_label,
+                req,
+                false,
+            )
             .await
-            .map(|r| r.notices)
+            .map(|r| r.notices);
+        // Clean up owned temp dir off the async executor on normal completion;
+        // `Drop` still guarantees cleanup on async cancellation or panic.
+        let _ = tokio::task::spawn_blocking(move || drop(staged)).await;
+        res
     }
 
     async fn invoke_helper(
         &self,
+        script: HelperScript,
         subcommand: &str,
         cpv_label: &str,
         mut payload: serde_json::Value,
@@ -439,19 +559,20 @@ impl PortageMergeProvider {
         })?;
         body.push(b'\n');
 
-        let mut guard = self.worker.lock().await;
-        if guard.as_mut().is_some_and(MergeWorker::has_exited)
-            && let Some(dead) = guard.take()
+        let mut pool = self.workers.lock().await;
+        let slot = pool.slot_mut(script);
+        if slot.as_mut().is_some_and(MergeWorker::has_exited)
+            && let Some(dead) = slot.take()
         {
             let _ = dead.reap_crashed().await;
         }
         // Take ownership of the worker out of the mutex BEFORE starting I/O so
         // if this RPC future is cancelled/dropped mid-flight, `worker` drops
-        // (closing stdin + killing child) and `*guard` stays `None` — guaranteeing
+        // (closing stdin + killing child) and `*slot` stays `None` — guaranteeing
         // the next RPC spawns a fresh daemon with zero stdout desync!
-        let mut worker = match guard.take() {
+        let mut worker = match slot.take() {
             Some(w) => w,
-            None => MergeWorker::spawn(&self.config, subcommand, cpv_label)?,
+            None => MergeWorker::spawn(&self.config, script, subcommand, cpv_label)?,
         };
         worker.clear_stderr();
 
@@ -519,7 +640,7 @@ impl PortageMergeProvider {
                 let ok = parsed.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                 if ok {
                     let resp = parse_helper_response(&parsed);
-                    if subcommand != "finalize-wave" && !resp.elogs.is_empty() {
+                    if !shutdown_after && !resp.elogs.is_empty() {
                         self.record_elogs(resp.elogs.clone());
                     }
                     Ok(resp)
@@ -566,7 +687,7 @@ impl PortageMergeProvider {
         if shutdown_after {
             worker.shutdown().await;
         } else {
-            *guard = Some(worker);
+            *slot = Some(worker);
         }
         outcome
     }
@@ -601,7 +722,13 @@ impl MergeProvider for PortageMergeProvider {
                 "eprefix": self.config.eprefix,
             });
             let resp = self
-                .invoke_helper("merge-ebuild", &staged.cpv, payload, false)
+                .invoke_helper(
+                    HelperScript::PortageFallback,
+                    "merge-ebuild",
+                    &staged.cpv,
+                    payload,
+                    false,
+                )
                 .await?;
             self.mark_mutated();
             Ok(MergeOutcome {
@@ -640,7 +767,13 @@ impl MergeProvider for PortageMergeProvider {
                 "eprefix": self.config.eprefix,
             });
             let resp = self
-                .invoke_helper("merge-binpkg", &task.cpv, payload, false)
+                .invoke_helper(
+                    HelperScript::PortageFallback,
+                    "merge-binpkg",
+                    &task.cpv,
+                    payload,
+                    false,
+                )
                 .await?;
             self.mark_mutated();
             Ok(MergeOutcome {
@@ -667,7 +800,15 @@ impl MergeProvider for PortageMergeProvider {
                 "root": self.config.root,
                 "eprefix": self.config.eprefix,
             });
-            let resp = self.invoke_helper("unmerge", cpv, payload, false).await?;
+            let resp = self
+                .invoke_helper(
+                    HelperScript::PortageFallback,
+                    "unmerge",
+                    cpv,
+                    payload,
+                    false,
+                )
+                .await?;
             self.mark_mutated();
             Ok(MergeOutcome {
                 elapsed_ms: t0.elapsed().as_millis() as u64,
@@ -685,7 +826,7 @@ impl MergeProvider for PortageMergeProvider {
     ) -> BoxFuture<'a, Result<FinalizeOutcome, ExecError>> {
         Box::pin(async move {
             let (had_mutation, pre_info_mtime) = self.take_mutation_flags();
-            let (outcome, resp) = self.invoke_finalize_wave(merged, deselect).await?;
+            let (outcome, resp) = self.invoke_finalize_wave(merged, deselect, false).await?;
             let eroot = resp.eroot.unwrap_or_else(|| self.config.eroot());
             if !resp.noinfo && (!merged.is_empty() || had_mutation) {
                 let info_dirs = crate::native_finalize::resolve_info_dirs(

@@ -229,26 +229,31 @@ fn mixed_ebuild_binary_resume_excludes_ebuild_from_usepkg_and_getbinpkg() {
         crate::args::Command::Weave(w) => w,
         other => panic!("expected Weave, got {other:?}"),
     };
-    args.request.usepkg = true;
-    args.request.getbinpkg = true;
-    args.request.usepkg_include = vec!["dev-libs/*".into(), "=dev-libs/src-1.0".into()];
-    args.request.getbinpkg_include = vec!["=dev-libs/src-1.0 dev-libs/*".into()];
-    args.request.deep = true;
-    args.request.deep_limit = Some(2);
+    args.request.binpkg.usepkg = true;
+    args.request.binpkg.getbinpkg = true;
+    args.request.selection.usepkg_include = vec!["dev-libs/*".into(), "=dev-libs/src-1.0".into()];
+    args.request.selection.getbinpkg_include = vec!["=dev-libs/src-1.0 dev-libs/*".into()];
+    args.request.upgrade.deep = true;
+    args.request.upgrade.deep_limit = Some(2);
 
     let entries = vec![
         mk_entry(ResumePkgType::Ebuild, "/", "dev-libs/src-1.0"),
         mk_entry(ResumePkgType::Binary, "/", "dev-libs/bin-1.0"),
     ];
     let req = build_resume_resolve_request(&data, &entries, &[], &args, &[]);
-    assert!(req.usepkg_exclude.contains(&"=dev-libs/src-1.0".to_owned()));
     assert!(
-        req.getbinpkg_exclude
+        req.selection
+            .usepkg_exclude
             .contains(&"=dev-libs/src-1.0".to_owned())
     );
-    assert_eq!(req.usepkg_include, vec!["dev-libs/*"]);
-    assert_eq!(req.getbinpkg_include, vec!["dev-libs/*"]);
-    assert!(!req.deep && req.deep_limit.is_none());
+    assert!(
+        req.selection
+            .getbinpkg_exclude
+            .contains(&"=dev-libs/src-1.0".to_owned())
+    );
+    assert_eq!(req.selection.usepkg_include, vec!["dev-libs/*"]);
+    assert_eq!(req.selection.getbinpkg_include, vec!["dev-libs/*"]);
+    assert!(!req.upgrade.deep && req.upgrade.deep_limit.is_none());
 }
 
 #[test]

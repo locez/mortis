@@ -468,7 +468,7 @@ impl GraphEval<'_> {
     /// If `atom` has NO matching VDB package and EXACTLY ONE visible non-VDB
     /// ebuild matching it, probes that ebuild's direct conjunctive dependencies.
     fn probe_unique_visible_target_deps(&mut self, atom: &GroundedAtom) -> Option<FixResult> {
-        if atom.blocker.is_blocker() || self.provider.request.usepkgonly {
+        if atom.blocker.is_blocker() || self.provider.request.binpkg.usepkgonly {
             return None;
         }
         let data = self.provider.universe();

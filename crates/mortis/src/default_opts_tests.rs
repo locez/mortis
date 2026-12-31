@@ -118,11 +118,15 @@ fn weave_inherits_make_conf_defaults_and_honors_cli_overrides() {
     assert!(w1.ask && w1.exec.keep_going && w1.tree);
     assert_eq!(w1.verbosity, Verbosity::Verbose);
     assert_eq!(w1.color, ColorChoice::Always);
-    assert!(w1.request.getbinpkg && w1.request.usepkg && w1.request.with_bdeps == Some(true));
+    assert!(
+        w1.request.binpkg.getbinpkg
+            && w1.request.binpkg.usepkg
+            && w1.request.graph.with_bdeps == Some(true)
+    );
 
     // 2. Explicit CLI flags override EMERGE_DEFAULT_OPTS.
     let mut b2 = base_weave();
-    b2.request.with_bdeps = Some(false);
+    b2.request.graph.with_bdeps = Some(false);
     b2.exec.jobs = 8;
     b2.exec.load_average = Some(12.0);
     b2.verbosity = Verbosity::Quiet;
@@ -144,7 +148,7 @@ fn weave_inherits_make_conf_defaults_and_honors_cli_overrides() {
     assert!(!w2.ask && !w2.exec.keep_going && !w2.tree);
     assert_eq!(w2.verbosity, Verbosity::Quiet);
     assert_eq!(w2.color, ColorChoice::Never);
-    assert_eq!(w2.request.with_bdeps, Some(false));
+    assert_eq!(w2.request.graph.with_bdeps, Some(false));
 
     // 3. Inherited --ask is suppressed on --dry-run and --json/--ndjson.
     for (dry, out) in [
@@ -167,7 +171,7 @@ fn weave_inherits_make_conf_defaults_and_honors_cli_overrides() {
     let w4 = replay_weave_defaults(&b4, &cfg, false);
     assert_eq!(w4.exec.jobs, mortis_exec::auto_build_jobs());
     assert_eq!(w4.exec.load_average, None);
-    assert!(!w4.ask && !w4.request.getbinpkg && !w4.tree);
+    assert!(!w4.ask && !w4.request.binpkg.getbinpkg && !w4.tree);
     assert_eq!(w4.verbosity, Verbosity::Normal);
     assert_eq!(w4.color, ColorChoice::Auto);
 }
@@ -189,7 +193,7 @@ fn binpkg_cli_negations_clear_inherited_g_k_and_big_g() {
             &cfg,
         );
         assert!(
-            !req.usepkg && !req.getbinpkg && !req.usepkgonly,
+            !req.binpkg.usepkg && !req.binpkg.getbinpkg && !req.binpkg.usepkgonly,
             "opts={default_opts:?} -> {req:?}"
         );
     }
@@ -207,7 +211,7 @@ fn binpkg_cli_negations_clear_inherited_g_k_and_big_g() {
         &exp_ng,
         &cfg_with("-G"),
     );
-    assert!(!req_g.usepkg && !req_g.getbinpkg && !req_g.usepkgonly);
+    assert!(!req_g.binpkg.usepkg && !req_g.binpkg.getbinpkg && !req_g.binpkg.usepkgonly);
 
     let (req_kg, _, _) = replay_solver_defaults(
         &ResolveRequest::default(),
@@ -216,7 +220,7 @@ fn binpkg_cli_negations_clear_inherited_g_k_and_big_g() {
         &exp_ng,
         &cfg_with("-k -G"),
     );
-    assert!(req_kg.usepkg && !req_kg.getbinpkg && !req_kg.usepkgonly);
+    assert!(req_kg.binpkg.usepkg && !req_kg.binpkg.getbinpkg && !req_kg.binpkg.usepkgonly);
 }
 
 #[test]
@@ -231,17 +235,20 @@ fn resolve_inherits_solver_only_and_handles_short_clusters() {
         &ExplicitFlags::default(),
         &cfg,
     );
-    assert!(req.update && req.deep && req.newuse);
-    assert_eq!(req.binpkg_respect_use, Some(true));
-    assert_eq!(req.rebuilt_binaries, Some(false));
-    assert_eq!(req.binpkg_changed_deps, Some(false));
+    assert!(req.upgrade.update && req.upgrade.deep && req.upgrade.newuse);
+    assert_eq!(req.binpkg.binpkg_respect_use, Some(true));
+    assert_eq!(req.binpkg.rebuilt_binaries, Some(false));
+    assert_eq!(req.binpkg.binpkg_changed_deps, Some(false));
     assert_eq!(verb, Verbosity::Quiet);
     assert_eq!(color, ColorChoice::Never);
 
     // Explicit CLI overrides EMERGE_DEFAULT_OPTS for --rebuilt-binaries & --binpkg-changed-deps.
     let base_ov = ResolveRequest {
-        rebuilt_binaries: Some(true),
-        binpkg_changed_deps: Some(true),
+        binpkg: mortis_plan::BinpkgPolicy {
+            rebuilt_binaries: Some(true),
+            binpkg_changed_deps: Some(true),
+            ..Default::default()
+        },
         ..Default::default()
     };
     let (req_ov, _, _) = replay_solver_defaults(
@@ -255,8 +262,8 @@ fn resolve_inherits_solver_only_and_handles_short_clusters() {
         },
         &cfg,
     );
-    assert_eq!(req_ov.rebuilt_binaries, Some(true));
-    assert_eq!(req_ov.binpkg_changed_deps, Some(true));
+    assert_eq!(req_ov.binpkg.rebuilt_binaries, Some(true));
+    assert_eq!(req_ov.binpkg.binpkg_changed_deps, Some(true));
 
     let w = replay_weave_defaults(&base_weave(), &cfg, false);
     assert_eq!(w.exec.jobs, 6);
@@ -339,9 +346,9 @@ fn solver_and_weave_inherit_dynamic_deps_with_true_default_and_cli_override() {
         &ExplicitFlags::default(),
         &cfg_with("--jobs 4 --verbose"),
     );
-    assert!(req_plain.dynamic_deps);
+    assert!(req_plain.graph.dynamic_deps);
     let w_plain = replay_weave_defaults(&base_weave(), &cfg_with("--jobs 4 --verbose"), false);
-    assert!(w_plain.request.dynamic_deps);
+    assert!(w_plain.request.graph.dynamic_deps);
 
     // `--dynamic-deps=n` and space-separated `--dynamic-deps n` override default `true` -> `false`.
     for raw in ["--dynamic-deps=n", "--dynamic-deps n"] {
@@ -353,18 +360,18 @@ fn solver_and_weave_inherit_dynamic_deps_with_true_default_and_cli_override() {
             &ExplicitFlags::default(),
             &cfg,
         );
-        assert!(!req_r.dynamic_deps, "resolve should inherit {raw}");
+        assert!(!req_r.graph.dynamic_deps, "resolve should inherit {raw}");
 
         let w = replay_weave_defaults(&base_weave(), &cfg, false);
-        assert!(!w.request.dynamic_deps, "weave should inherit {raw}");
+        assert!(!w.request.graph.dynamic_deps, "weave should inherit {raw}");
 
         // Explicit CLI `--dynamic-deps=y` overrides `EMERGE_DEFAULT_OPTS="--dynamic-deps=n"` back to `true`.
         let mut b_ov = base_weave();
-        b_ov.request.dynamic_deps = true;
+        b_ov.request.graph.dynamic_deps = true;
         b_ov.explicit.dynamic_deps = true;
         let w_ov = replay_weave_defaults(&b_ov, &cfg, false);
         assert!(
-            w_ov.request.dynamic_deps,
+            w_ov.request.graph.dynamic_deps,
             "CLI --dynamic-deps=y must override {raw}"
         );
 
@@ -373,7 +380,7 @@ fn solver_and_weave_inherit_dynamic_deps_with_true_default_and_cli_override() {
         b_ign.explicit.ignore_default_opts = true;
         let w_ign = replay_weave_defaults(&b_ign, &cfg, false);
         assert!(
-            w_ign.request.dynamic_deps,
+            w_ign.request.graph.dynamic_deps,
             "--ignore-default-opts must keep default true for {raw}"
         );
     }
@@ -382,11 +389,11 @@ fn solver_and_weave_inherit_dynamic_deps_with_true_default_and_cli_override() {
     for raw in ["--dynamic-deps=y", "--dynamic-deps y"] {
         let cfg = cfg_with(raw);
         let mut b_ov = base_weave();
-        b_ov.request.dynamic_deps = false;
+        b_ov.request.graph.dynamic_deps = false;
         b_ov.explicit.dynamic_deps = true;
         let w_ov = replay_weave_defaults(&b_ov, &cfg, false);
         assert!(
-            !w_ov.request.dynamic_deps,
+            !w_ov.request.graph.dynamic_deps,
             "CLI --dynamic-deps=n must override {raw}"
         );
     }
@@ -448,11 +455,11 @@ fn exclude_include_and_live_filters_inherit_with_portage_prepend_order() {
 
     // 1. Weave prepends EMERGE_DEFAULT_OPTS filter atoms before CLI atoms so both apply.
     let mut b_weave = base_weave();
-    b_weave.request.exclude = vec!["app-misc/cli".into()];
-    b_weave.request.usepkg_exclude = vec!["sys-apps/cli".into()];
+    b_weave.request.selection.exclude = vec!["app-misc/cli".into()];
+    b_weave.request.selection.usepkg_exclude = vec!["sys-apps/cli".into()];
     let w1 = replay_weave_defaults(&b_weave, &cfg, false);
     assert_eq!(
-        w1.request.exclude,
+        w1.request.selection.exclude,
         [
             "dev-lang/rust",
             "sys-kernel/gentoo-sources",
@@ -460,22 +467,28 @@ fn exclude_include_and_live_filters_inherit_with_portage_prepend_order() {
             "app-misc/cli",
         ]
     );
-    assert_eq!(w1.request.usepkg_exclude, ["sys-apps/a", "sys-apps/cli"]);
-    assert_eq!(w1.request.usepkg_include, ["dev-libs/b", "dev-libs/c"]);
-    assert_eq!(w1.request.getbinpkg_exclude, ["net-misc/d"]);
-    assert_eq!(w1.request.getbinpkg_include, ["net-misc/e"]);
-    assert_eq!(w1.request.usepkg_exclude_live, Some(true));
+    assert_eq!(
+        w1.request.selection.usepkg_exclude,
+        ["sys-apps/a", "sys-apps/cli"]
+    );
+    assert_eq!(
+        w1.request.selection.usepkg_include,
+        ["dev-libs/b", "dev-libs/c"]
+    );
+    assert_eq!(w1.request.selection.getbinpkg_exclude, ["net-misc/d"]);
+    assert_eq!(w1.request.selection.getbinpkg_include, ["net-misc/e"]);
+    assert_eq!(w1.request.selection.usepkg_exclude_live, Some(true));
 
     // Replaying against untouched pristine baseline stays idempotent (no duplicates).
     let w2 = replay_weave_defaults(&b_weave, &cfg, false);
-    assert_eq!(w2.request.exclude, w1.request.exclude);
+    assert_eq!(w2.request.selection.exclude, w1.request.selection.exclude);
 
     // 2. Explicit CLI `--usepkg-exclude-live=n` wins over EMERGE_DEFAULT_OPTS.
     let mut b_live = base_weave();
-    b_live.request.usepkg_exclude_live = Some(false);
+    b_live.request.selection.usepkg_exclude_live = Some(false);
     b_live.explicit.usepkg_exclude_live = true;
     let w_live = replay_weave_defaults(&b_live, &cfg, false);
-    assert_eq!(w_live.request.usepkg_exclude_live, Some(false));
+    assert_eq!(w_live.request.selection.usepkg_exclude_live, Some(false));
 
     // Bare and space-separated `--usepkg-exclude-live` forms in EMERGE_DEFAULT_OPTS.
     let (r_bare, _, _) = replay_solver_defaults(
@@ -485,7 +498,7 @@ fn exclude_include_and_live_filters_inherit_with_portage_prepend_order() {
         &ExplicitFlags::default(),
         &cfg_with("--usepkg-exclude-live"),
     );
-    assert_eq!(r_bare.usepkg_exclude_live, Some(true));
+    assert_eq!(r_bare.selection.usepkg_exclude_live, Some(true));
     let (r_sp, _, _) = replay_solver_defaults(
         &ResolveRequest::default(),
         Verbosity::Normal,
@@ -493,16 +506,16 @@ fn exclude_include_and_live_filters_inherit_with_portage_prepend_order() {
         &ExplicitFlags::default(),
         &cfg_with("--usepkg-exclude-live n"),
     );
-    assert_eq!(r_sp.usepkg_exclude_live, Some(false));
+    assert_eq!(r_sp.selection.usepkg_exclude_live, Some(false));
 
     // 3. `--ignore-default-opts` suppresses all inherited filter atoms and live toggle.
     let mut b_ign = b_weave.clone();
     b_ign.explicit.ignore_default_opts = true;
     let w_ign = replay_weave_defaults(&b_ign, &cfg, false);
-    assert_eq!(w_ign.request.exclude, ["app-misc/cli"]);
-    assert_eq!(w_ign.request.usepkg_exclude, ["sys-apps/cli"]);
-    assert!(w_ign.request.usepkg_include.is_empty());
-    assert_eq!(w_ign.request.usepkg_exclude_live, None);
+    assert_eq!(w_ign.request.selection.exclude, ["app-misc/cli"]);
+    assert_eq!(w_ign.request.selection.usepkg_exclude, ["sys-apps/cli"]);
+    assert!(w_ign.request.selection.usepkg_include.is_empty());
+    assert_eq!(w_ign.request.selection.usepkg_exclude_live, None);
 
     // 4. Prune inherits `--exclude` from EMERGE_DEFAULT_OPTS prepended before CLI `--exclude`.
     let mut b_prune = base_prune();
@@ -623,7 +636,7 @@ fn weave_jobs_precedence_and_clustered_short_j_in_default_opts() {
 
     let w_ujv = replay_weave_defaults(&base_weave(), &cfg_with("-ujv"), false);
     assert_eq!(w_ujv.exec.jobs, cpus);
-    assert!(w_ujv.request.update && w_ujv.verbosity == Verbosity::Verbose);
+    assert!(w_ujv.request.upgrade.update && w_ujv.verbosity == Verbosity::Verbose);
 
     // 5. End-to-end CLI parse + EMERGE_DEFAULT_OPTS="-j4":
     //    bare clustered CLI `-ja @world` overrides EMERGE_DEFAULT_OPTS to CPUs and sets ask;
@@ -655,7 +668,7 @@ fn space_separated_negations_reinstall_changed_use_autounmask_and_pretend() {
         &ExplicitFlags::default(),
         &cfg_with("-G --usepkg n --getbinpkg n --usepkgonly n --getbinpkgonly n"),
     );
-    assert!(!r_bin.usepkg && !r_bin.getbinpkg && !r_bin.usepkgonly);
+    assert!(!r_bin.binpkg.usepkg && !r_bin.binpkg.getbinpkg && !r_bin.binpkg.usepkgonly);
 
     // 2. `=n` and space-separated `n` negate solver traversal flags.
     let (r_neg, _, _) = replay_solver_defaults(
@@ -669,13 +682,13 @@ fn space_separated_negations_reinstall_changed_use_autounmask_and_pretend() {
         ),
     );
     assert!(
-        !r_neg.update
-            && !r_neg.deep
-            && !r_neg.newuse
-            && !r_neg.changed_use
-            && !r_neg.oneshot
-            && !r_neg.noreplace
-            && !r_neg.changed_slot
+        !r_neg.upgrade.update
+            && !r_neg.upgrade.deep
+            && !r_neg.upgrade.newuse
+            && !r_neg.upgrade.changed_use
+            && !r_neg.selection.oneshot
+            && !r_neg.selection.noreplace
+            && !r_neg.upgrade.changed_slot
     );
 
     // 3. `--reinstall=changed-use` (and space-separated) sets `changed_use = true`.
@@ -687,7 +700,10 @@ fn space_separated_negations_reinstall_changed_use_autounmask_and_pretend() {
             &ExplicitFlags::default(),
             &cfg_with(raw),
         );
-        assert!(r_re.changed_use, "expected changed_use=true for {raw}");
+        assert!(
+            r_re.upgrade.changed_use,
+            "expected changed_use=true for {raw}"
+        );
     }
 
     // 4. `--autounmask=n` disables inherited `--autounmask-write` regardless of order,
@@ -728,14 +744,14 @@ fn verbose_conflicts_and_backtrack_default_opts_inheritance_and_ignore() {
     ] {
         let cfg = cfg_with(raw);
         let r = replay_resolve_defaults(&base_resolve(), &cfg);
-        assert!(r.request.verbose_conflicts, "resolve {raw:?}");
+        assert!(r.request.graph.verbose_conflicts, "resolve {raw:?}");
         assert_eq!(
             r.backtrack, None,
             "EMERGE_DEFAULT_OPTS must never set CLI backtrack: {raw:?}"
         );
 
         let w = replay_weave_defaults(&base_weave(), &cfg, false);
-        assert!(w.request.verbose_conflicts, "weave {raw:?}");
+        assert!(w.request.graph.verbose_conflicts, "weave {raw:?}");
         assert_eq!(w.backtrack, None, "weave {raw:?}");
 
         let (f_req, _, _) = replay_solver_defaults(
@@ -745,7 +761,7 @@ fn verbose_conflicts_and_backtrack_default_opts_inheritance_and_ignore() {
             &ExplicitFlags::default(),
             &cfg,
         );
-        assert!(f_req.verbose_conflicts, "fetch {raw:?}");
+        assert!(f_req.graph.verbose_conflicts, "fetch {raw:?}");
 
         // Non-solver commands cleanly ignore both flags in EMERGE_DEFAULT_OPTS.
         let p = replay_prune_defaults(&base_prune(), &cfg, false);
@@ -757,6 +773,7 @@ fn verbose_conflicts_and_backtrack_default_opts_inheritance_and_ignore() {
         assert!(
             !replay_resolve_defaults(&r_ign, &cfg)
                 .request
+                .graph
                 .verbose_conflicts
         );
 
@@ -765,6 +782,7 @@ fn verbose_conflicts_and_backtrack_default_opts_inheritance_and_ignore() {
         assert!(
             !replay_weave_defaults(&w_ign, &cfg, false)
                 .request
+                .graph
                 .verbose_conflicts
         );
     }
@@ -778,9 +796,9 @@ fn verbose_conflicts_and_backtrack_default_opts_inheritance_and_ignore() {
         &cfg_with("--verbose-conflicts --backtrack=50"),
         false,
     );
-    assert!(pass1.request.verbose_conflicts && pass1.backtrack == Some(30));
+    assert!(pass1.request.graph.verbose_conflicts && pass1.backtrack == Some(30));
     let pass2 = replay_weave_defaults(&b_cli, &cfg_with("--backtrack 50"), false);
-    assert!(!pass2.request.verbose_conflicts && pass2.backtrack == Some(30));
+    assert!(!pass2.request.graph.verbose_conflicts && pass2.backtrack == Some(30));
 }
 
 #[test]
@@ -789,24 +807,24 @@ fn d14_and_o17_default_opts_cover_solver_modes_and_deps_with_bdeps() {
         cfg_with("--newrepo --changed-deps=y --complete-graph=y --selective=n --with-bdeps=y");
 
     let w = replay_weave_defaults(&base_weave(), &cfg, false);
-    assert!(w.request.newrepo);
-    assert!(w.request.changed_deps);
-    assert_eq!(w.request.complete_graph, Some(true));
-    assert_eq!(w.request.selective, Some(false));
-    assert_eq!(w.request.with_bdeps, Some(true));
+    assert!(w.request.upgrade.newrepo);
+    assert!(w.request.upgrade.changed_deps);
+    assert_eq!(w.request.graph.complete_graph, Some(true));
+    assert_eq!(w.request.selection.selective, Some(false));
+    assert_eq!(w.request.graph.with_bdeps, Some(true));
 
     // Explicit CLI overrides take precedence over EMERGE_DEFAULT_OPTS.
     let mut w_cli = base_weave();
-    w_cli.request.changed_deps = false;
+    w_cli.request.upgrade.changed_deps = false;
     w_cli.explicit.changed_deps = true;
-    w_cli.request.complete_graph = Some(false);
+    w_cli.request.graph.complete_graph = Some(false);
     w_cli.explicit.complete_graph = true;
-    w_cli.request.selective = Some(true);
+    w_cli.request.selection.selective = Some(true);
     w_cli.explicit.selective = true;
     let w2 = replay_weave_defaults(&w_cli, &cfg, false);
-    assert!(!w2.request.changed_deps);
-    assert_eq!(w2.request.complete_graph, Some(false));
-    assert_eq!(w2.request.selective, Some(true));
+    assert!(!w2.request.upgrade.changed_deps);
+    assert_eq!(w2.request.graph.complete_graph, Some(false));
+    assert_eq!(w2.request.selection.selective, Some(true));
 
     // O-17: `mortis deps` inherits `--with-bdeps=y` from EMERGE_DEFAULT_OPTS
     // unless explicitly overridden on the CLI.
@@ -883,7 +901,7 @@ fn newrepo_default_is_a_switch_and_ignores_invalid_assignments() {
         ("--newrepo --newrepo=n", true),
     ] {
         let w = replay_weave_defaults(&base_weave(), &cfg_with(opts), false);
-        assert_eq!(w.request.newrepo, expected, "{opts}");
+        assert_eq!(w.request.upgrade.newrepo, expected, "{opts}");
     }
 }
 
@@ -904,7 +922,7 @@ fn round2_autounmask_safety_guards_and_accept_opts_in_emerge_default_opts() {
     assert_eq!(w.request.autounmask.keep_keywords, Some(true));
     assert_eq!(w.request.autounmask.allow_use, Some(false));
     assert_eq!(w.request.autounmask.allow_license, Some(false));
-    assert_eq!(w.request.autounmask_license, Some(false));
+    assert_eq!(w.request.autounmask.allow_license, Some(false));
     assert_eq!(w.request.autounmask.backtrack, Some(true));
     assert_eq!(w.request.autounmask.unrestricted_atoms, Some(true));
 
@@ -944,7 +962,10 @@ fn round2_autounmask_safety_guards_and_accept_opts_in_emerge_default_opts() {
         false,
     );
     assert!(
-        !acc.request.noreplace && !acc.tree && !acc.ask && acc.verbosity == Verbosity::Normal,
+        !acc.request.selection.noreplace
+            && !acc.tree
+            && !acc.ask
+            && acc.verbosity == Verbosity::Normal,
         "accept-* value leaked into short flags: {acc:?}"
     );
 }

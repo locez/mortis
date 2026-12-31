@@ -155,32 +155,35 @@ fn e3_05_e3_08_run_phase_blocks_ambient_replace_vars_and_sysroot_root_slash() {
         "rm phase must unset REPLACING_VERSIONS and clear REPLACED_BY_VERSION:\n{dumped}"
     );
 
-    // E3-08: merge_helper.py started with ROOT=/ and ambient SYSROOT=/mnt/cross-bad
-    // MUST sanitize SYSROOT=/ instead of crashing with InvalidLocation!
-    let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/merge_helper.py");
-    let out = clean_python_cmd()
-        .env("ROOT", "/")
-        .env("PORTAGE_CONFIGROOT", &env.cfg_root)
-        .env("SYSROOT", "/mnt/cross-bad")
-        .args([
-            "-c",
-            "import os, runpy, sys\n\
-             ns = runpy.run_path(sys.argv[1], run_name='merge_helper')\n\
-             ns['_sanitize_sysroot']()\n\
-             import portage\n\
-             assert portage.settings['ROOT'] == '/', portage.settings['ROOT']\n\
-             assert portage.settings['SYSROOT'] == '/', portage.settings['SYSROOT']\n\
-             print('E308_OK')\n",
-        ])
-        .arg(&helper_path)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("E308_OK"),
-        "E3-08 SYSROOT sanitization failed: stdout={} stderr={}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    // E3-08: BOTH `merge_helper.py` AND `portage_merge_fallback.py` started with
+    // ROOT=/ and ambient SYSROOT=/mnt/cross-bad MUST sanitize SYSROOT=/ instead
+    // of crashing with InvalidLocation!
+    for rel in ["src/merge_helper.py", "src/portage_merge_fallback.py"] {
+        let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let out = clean_python_cmd()
+            .env("ROOT", "/")
+            .env("PORTAGE_CONFIGROOT", &env.cfg_root)
+            .env("SYSROOT", "/mnt/cross-bad")
+            .args([
+                "-c",
+                "import os, runpy, sys\n\
+                 ns = runpy.run_path(sys.argv[1], run_name='merge_helper')\n\
+                 ns['_sanitize_sysroot']()\n\
+                 import portage\n\
+                 assert portage.settings['ROOT'] == '/', portage.settings['ROOT']\n\
+                 assert portage.settings['SYSROOT'] == '/', portage.settings['SYSROOT']\n\
+                 print('E308_OK')\n",
+            ])
+            .arg(&helper_path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains("E308_OK"),
+            "E3-08 SYSROOT sanitization failed for {rel}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 #[test]
@@ -190,8 +193,10 @@ fn e3_09_and_e3_13_persistent_daemon_hygiene_custom_build_dir_and_subslot_replac
     }
     let env = RealPortageEnv::new("w3-e309-e313", "").with_main_repo();
     let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/merge_helper.py");
+    let fallback_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/portage_merge_fallback.py");
 
-    // 1. E3-09(a)(b)(c)(d) + E3-13(subslot) verified directly in a single live daemon session:
+    // 1. E3-09(a)(b)(c)(d) + E3-13(subslot) verified directly across BOTH
+    //    `merge_helper.py` (native bridge) and `portage_merge_fallback.py` (cold fallback):
     //    (a) env.d reload updates CONFIG_PROTECT after _cmd_env_update & _cmd_finalize_wave
     //    (b) vardb._clear_cache() observes out-of-band VDB writes
     //    (c) _restore_initial_portdir_overlay prevents overlay leak across config_root switches
@@ -212,19 +217,20 @@ fn e3_09_and_e3_13_persistent_daemon_hygiene_custom_build_dir_and_subslot_replac
 
     let py = r#"
 import os, runpy, sys
-helper_path, cfg1, root1, cfg2, root2, ov_eb, ov_root = sys.argv[1:8]
+helper_path, fallback_path, cfg1, root1, cfg2, root2, ov_eb, ov_root = sys.argv[1:9]
 ns = runpy.run_path(helper_path, run_name="merge_helper")
+fb = runpy.run_path(fallback_path, run_name="portage_merge_fallback")
 ns["_apply_roots"]({"config_root": cfg1, "root": root1, "eprefix": ""})
 portage = ns["_import_portage"]()
 
-# E3-13(b): _set_replacing_versions strips subslot `0/3.13` -> matches installed `0/3.12`
+# E3-13(b): _set_replacing_versions (in fallback) strips subslot `0/3.13` -> matches installed `0/3.12`
 vardb = portage.db[portage.settings["EROOT"]]["vartree"].dbapi
 s = portage.config(clone=portage.settings)
 s["EAPI"] = "8"
-ns["_set_replacing_versions"](portage, s, vardb, "app-misc/subdemo-2.0", "0/3.13")
+fb["_set_replacing_versions"](portage, s, vardb, "app-misc/subdemo-2.0", "0/3.13")
 assert s.get("REPLACING_VERSIONS") == "1.0", f"subslot replace mismatch: {s.get('REPLACING_VERSIONS')!r}"
 
-# E3-09(a): _cmd_env_update reloads portage.settings so new env.d CONFIG_PROTECT is visible!
+# E3-09(a): _cmd_env_update (in merge_helper) reloads portage.settings so new env.d CONFIG_PROTECT is visible!
 envd = os.path.join(root1, "etc/env.d")
 os.makedirs(envd, exist_ok=True)
 with open(os.path.join(envd, "99mortistest"), "w", encoding="utf-8") as f:
@@ -243,11 +249,11 @@ for k, v in (("CATEGORY", "app-misc"), ("PF", "oob-1.0"), ("SLOT", "0"), ("EAPI"
 ns["_clear_vardb_cache"](vardb)
 assert vardb.cpv_exists("app-misc/oob-1.0"), "vardb cache stayed stale after _clear_vardb_cache"
 
-# E3-09(d): orphaned elog _msgbuffer entry drained on failed _cmd_merge_ebuild
+# E3-09(d): orphaned elog _msgbuffer entry drained on failed _cmd_merge_ebuild (in fallback)
 import portage.elog.messages as em
 em.einfo("orphan-msg-should-be-drained", phase="setup", key="app-misc/ovpkg-1.0")
 assert "app-misc/ovpkg-1.0" in em._msgbuffer
-ok_fail, _, _ = ns["_cmd_merge_ebuild"](portage, {
+ok_fail, _, _ = fb["_cmd_merge_ebuild"](portage, {
     "cpv": "app-misc/ovpkg-1.0",
     "ebuild_path": ov_eb,
     "build_dir": "/nonexistent/missing-build-dir",
@@ -258,8 +264,8 @@ assert "app-misc/ovpkg-1.0" not in em._msgbuffer, f"orphaned elog leaked: {em._m
 
 # E3-09(c): overlay injected into root1 must NOT leak into root2 after restore + reset
 assert os.path.realpath(ov_root) in portage.portdb.porttrees
-ns["_restore_initial_portdir_overlay"]()
-ns["_apply_roots"]({"config_root": cfg2, "root": root2, "eprefix": ""})
+fb["_restore_initial_portdir_overlay"]()
+fb["_apply_roots"]({"config_root": cfg2, "root": root2, "eprefix": ""})
 portage._reset_legacy_globals()
 assert os.path.realpath(ov_root) not in portage.portdb.porttrees, portage.portdb.porttrees
 print("E309_ALL_OK")
@@ -267,6 +273,7 @@ print("E309_ALL_OK")
     let out = clean_python_cmd()
         .args(["-c", py])
         .arg(&helper_path)
+        .arg(&fallback_path)
         .arg(&env.cfg_root)
         .arg(&env.root)
         .arg(&env2.cfg_root)

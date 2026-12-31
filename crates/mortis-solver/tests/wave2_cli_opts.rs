@@ -13,8 +13,8 @@ use mortis_solver::Engine;
 
 fn req_ud(targets: &[&str]) -> ResolveRequest {
     let mut r = req(targets);
-    r.update = true;
-    r.deep = true;
+    r.upgrade.update = true;
+    r.upgrade.deep = true;
     r
 }
 
@@ -44,7 +44,7 @@ fn h5_no_getbinpkg_blocks_features_getbinpkg_and_restores_with_bdeps_auto() {
     // (2) Explicit --getbinpkg=n (`no_getbinpkg = true`): blocks FEATURES="getbinpkg",
     // builds target from source, AND restores --with-bdeps=auto (pulling dev-build/tool).
     let mut r_off = req_ud(&["@world"]);
-    r_off.no_getbinpkg = true;
+    r_off.binpkg.no_getbinpkg = true;
     let plan_off = Engine::resolve_loaded(&data, &r_off);
     assert!(plan_off.is_resolved(), "{:?}", plan_off.conflict);
     assert_eq!(
@@ -61,13 +61,13 @@ fn h5_no_getbinpkg_blocks_features_getbinpkg_and_restores_with_bdeps_auto() {
     // (3) `--with-bdeps-auto=n` disables automatic bdeps when `--with-bdeps` is unset,
     // while explicit `--with-bdeps=y` overrides it (`create_depgraph_params.py:98-103`).
     let mut r_bdeps_auto_off = r_off.clone();
-    r_bdeps_auto_off.with_bdeps_auto = Some(false);
+    r_bdeps_auto_off.graph.with_bdeps_auto = Some(false);
     let plan_no_auto = Engine::resolve_loaded(&data, &r_bdeps_auto_off);
     assert!(plan_no_auto.is_resolved(), "{:?}", plan_no_auto.conflict);
     assert_eq!(cpvs(&plan_no_auto), ["app-misc/target-1.0"]);
 
     let mut r_bdeps_y = r_bdeps_auto_off;
-    r_bdeps_y.with_bdeps = Some(true);
+    r_bdeps_y.graph.with_bdeps = Some(true);
     let plan_explicit = Engine::resolve_loaded(&data, &r_bdeps_y);
     assert!(plan_explicit.is_resolved(), "{:?}", plan_explicit.conflict);
     assert_eq!(
@@ -104,7 +104,7 @@ fn h3_rebuild_if_new_slot_request_toggle_and_rebuild_causes() {
 
     // Explicit `--rebuild-if-new-slot=n` (`Some(false)`): suppresses the rebuild.
     let mut r_off = req_ud(&["@world"]);
-    r_off.rebuild_if_new_slot = Some(false);
+    r_off.upgrade.rebuild_if_new_slot = Some(false);
     let plan_off = Engine::resolve_loaded(&data, &r_off);
     assert!(plan_off.is_resolved(), "{:?}", plan_off.conflict);
     assert!(plan_off.actions.is_empty(), "{:?}", plan_off.actions);
@@ -132,8 +132,8 @@ fn m17_usepkgonly_propagates_packages_header_iuse_and_arch() {
 
     let mut data = eco.build();
     let mut r_only = req(&["app-misc/app"]);
-    r_only.usepkg = true;
-    r_only.usepkgonly = true;
+    r_only.binpkg.usepkg = true;
+    r_only.binpkg.usepkgonly = true;
 
     // (1) Without propagated_header: `elibc_musl` is undeclared -> rejected as UNSAT.
     assert_eq!(
@@ -165,7 +165,7 @@ fn m17_usepkgonly_propagates_packages_header_iuse_and_arch() {
 
     // (3) Without `--usepkgonly` (`-k` only): header is NOT propagated -> still UNSAT.
     let mut r_usepkg = req(&["app-misc/app"]);
-    r_usepkg.usepkg = true;
+    r_usepkg.binpkg.usepkg = true;
     assert_eq!(
         Engine::resolve_loaded(&data, &r_usepkg).status,
         ResolveStatus::Unsat
@@ -189,7 +189,7 @@ fn ignore_built_slot_operator_deps_skips_vdb_and_binpkg_slot_operator_rebuilds()
     assert_eq!(cpvs(&p_def), ["dev-libs/foo-2.0", "app-misc/bar-1.0"]);
 
     let mut r_ign = req_ud(&["@world"]);
-    r_ign.ignore_built_slot_operator_deps = true;
+    r_ign.upgrade.ignore_built_slot_operator_deps = true;
     let p_ign = Engine::resolve_loaded(&data, &r_ign);
     assert!(p_ign.is_resolved(), "{:?}", p_ign.conflict);
     assert_eq!(cpvs(&p_ign), ["dev-libs/foo-2.0"]);
@@ -218,14 +218,14 @@ fn ignore_built_slot_operator_deps_skips_vdb_and_binpkg_slot_operator_rebuilds()
     let data_bin = eco_bin.build();
 
     let mut r_bin = req(&["app-misc/consumer"]);
-    r_bin.usepkg = true;
-    r_bin.usepkgonly = true;
+    r_bin.binpkg.usepkg = true;
+    r_bin.binpkg.usepkgonly = true;
     assert_eq!(
         Engine::resolve_loaded(&data_bin, &r_bin).status,
         ResolveStatus::Unsat
     );
 
-    r_bin.ignore_built_slot_operator_deps = true;
+    r_bin.upgrade.ignore_built_slot_operator_deps = true;
     let p_bin_ok = Engine::resolve_loaded(&data_bin, &r_bin);
     assert!(p_bin_ok.is_resolved(), "{:?}", p_bin_ok.conflict);
     assert_eq!(cpvs(&p_bin_ok), ["app-misc/consumer-1.0"]);
@@ -264,7 +264,7 @@ fn finite_deep_limit_matches_portage_depth_boundaries_and_rebuilt_binaries_gate(
         ),
     ] {
         let mut r = req_ud(&["app-misc/top"]);
-        r.deep_limit = limit;
+        r.upgrade.deep_limit = limit;
         let plan = Engine::resolve_loaded(&d1, &r);
         assert!(plan.is_resolved(), "limit={limit:?}: {:?}", plan.conflict);
         assert_eq!(cpvs(&plan), expected, "limit={limit:?}");
@@ -278,10 +278,10 @@ fn finite_deep_limit_matches_portage_depth_boundaries_and_rebuilt_binaries_gate(
     // Case 2: mid unchanged -> --deep=1 stops at mid (d=1), --deep=2 reaches leaf (d=2).
     let d2 = mk_chain(false, "");
     let mut r1 = req_ud(&["app-misc/top"]);
-    r1.deep_limit = Some(1);
+    r1.upgrade.deep_limit = Some(1);
     assert!(Engine::resolve_loaded(&d2, &r1).actions.is_empty());
     let mut r2 = req_ud(&["app-misc/top"]);
-    r2.deep_limit = Some(2);
+    r2.upgrade.deep_limit = Some(2);
     assert_eq!(
         cpvs(&Engine::resolve_loaded(&d2, &r2)),
         ["app-misc/leaf-2.0"]
@@ -302,14 +302,14 @@ fn finite_deep_limit_matches_portage_depth_boundaries_and_rebuilt_binaries_gate(
     let d_rb = eco_rb.build();
 
     let mut r_unlim = req_ud(&["@world"]);
-    r_unlim.usepkg = true;
-    r_unlim.usepkgonly = true;
+    r_unlim.binpkg.usepkg = true;
+    r_unlim.binpkg.usepkgonly = true;
     assert_eq!(
         cpvs(&Engine::resolve_loaded(&d_rb, &r_unlim)),
         ["app-misc/pkg-1.0"]
     );
     let mut r_lim = r_unlim.clone();
-    r_lim.deep_limit = Some(1);
+    r_lim.upgrade.deep_limit = Some(1);
     assert!(
         Engine::resolve_loaded(&d_rb, &r_lim).actions.is_empty(),
         "finite --deep=1 must not auto-enable --rebuilt-binaries"
@@ -375,8 +375,8 @@ fn h13_cross_root_eapi6_depend_consistency_in_skipped_and_nomerge() {
     eco_nm.world(&["app-misc/eapi6-root", "app-misc/eapi8-root"]);
 
     let mut r_nm = req_ud(&["@world"]);
-    r_nm.dynamic_deps = false;
-    r_nm.with_bdeps = Some(true);
+    r_nm.graph.dynamic_deps = false;
+    r_nm.graph.with_bdeps = Some(true);
     let plan_nm = Engine::resolve_loaded(&eco_nm.build(), &r_nm);
     assert!(plan_nm.is_resolved(), "{:?}", plan_nm.conflict);
     assert_eq!(cpvs(&plan_nm), ["dev-build/present-host-1.0"]);
@@ -411,7 +411,7 @@ fn h7_binpkg_respect_user_patches_end_to_end() {
 
     // 1. Default (`--binpkg-respect-user-patches=y`): unpatched binpkg is excluded; `-1k` falls back to ebuild.
     let mut r_k = req(&["app-misc/foo"]);
-    r_k.usepkg = true;
+    r_k.binpkg.usepkg = true;
     let plan_k = Engine::resolve_loaded(&data, &r_k);
     assert!(plan_k.is_resolved(), "{:?}", plan_k.conflict);
     assert_eq!(plan_k.actions.len(), 1);
@@ -419,7 +419,7 @@ fn h7_binpkg_respect_user_patches_end_to_end() {
 
     // 2. Under `-1K` (`usepkgonly`), unpatched binpkg causes UNSAT citing `--binpkg-respect-user-patches`.
     let mut r_only = r_k.clone();
-    r_only.usepkgonly = true;
+    r_only.binpkg.usepkgonly = true;
     let plan_unsat = Engine::resolve_loaded(&data, &r_only);
     assert_eq!(plan_unsat.status, ResolveStatus::Unsat);
     let conflict_txt = format!("{:?}", plan_unsat.conflict);
@@ -430,7 +430,7 @@ fn h7_binpkg_respect_user_patches_end_to_end() {
 
     // 3. Explicit `--binpkg-respect-user-patches=n`: unpatched binpkg IS selected.
     let mut r_off = r_k.clone();
-    r_off.binpkg_respect_user_patches = Some(false);
+    r_off.binpkg.binpkg_respect_user_patches = Some(false);
     let plan_off = Engine::resolve_loaded(&data, &r_off);
     assert!(plan_off.is_resolved(), "{:?}", plan_off.conflict);
     assert_eq!(plan_off.actions.len(), 1);

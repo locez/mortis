@@ -129,7 +129,7 @@ fn d11_merged_autounmask_use_rechecks_required_use_and_license() {
         .repo("app-misc/parent-1.0")
         .rdepend("dev-libs/y[prop]");
     let mut r_lic = req(&["app-misc/parent"]);
-    r_lic.autounmask_license = Some(false);
+    r_lic.autounmask.allow_license = Some(false);
     let plan_lic = Engine::resolve_loaded(&eco_lic.build(), &r_lic);
     assert_eq!(plan_lic.status, ResolveStatus::Unsat);
     let clic = plan_lic.conflict.as_ref().unwrap();
@@ -161,7 +161,7 @@ fn d12_fetch_bridge_propagates_pkgdir_io_errors_and_matches_moved_and_binhost_bi
         .remote("main", "https://binhost.example", None);
     let data_io = eco_io.build();
     let mut r = req(&["app-misc/pkg"]);
-    r.getbinpkg = true;
+    r.binpkg.getbinpkg = true;
     let plan_io = Engine::resolve_loaded(&data_io, &r);
     assert!(plan_io.is_resolved(), "{:?}", plan_io.conflict);
     let err = FetchPlanner::new(&data_io)
@@ -193,7 +193,7 @@ fn d12_fetch_bridge_propagates_pkgdir_io_errors_and_matches_moved_and_binhost_bi
         .remote("bh-b", "https://b.example", None);
     let data_mv = eco_mv.build();
     let mut r_mv = req(&["new-cat/pkg"]);
-    r_mv.getbinpkg = true;
+    r_mv.binpkg.getbinpkg = true;
     let plan_mv = Engine::resolve_loaded(&data_mv, &r_mv);
     assert!(plan_mv.is_resolved(), "{:?}", plan_mv.conflict);
     assert_eq!(plan_mv.actions[0].cpv, "new-cat/pkg-1.0");
@@ -405,7 +405,7 @@ fn p07_repo_usepkg_exclude_and_include_scoping() {
         "dev-libs/unlisted",
         "dev-libs/gentoo-pkg",
     ]);
-    r.usepkg = true;
+    r.binpkg.usepkg = true;
     let plan = Engine::resolve_loaded(&eco.build(), &r);
     assert!(plan.is_resolved(), "{:?}", plan.conflict);
 
@@ -451,7 +451,7 @@ fn p07_repo_usepkg_exclude_and_include_scoping() {
         .binpkg("dev-libs/gentoo-pkg-1.0", 1)
         .repo_name("gentoo");
     let mut r_ex = req(&["app-misc/blocked", "dev-libs/gentoo-pkg"]);
-    r_ex.usepkg = true;
+    r_ex.binpkg.usepkg = true;
     let plan_ex = Engine::resolve_loaded(&eco_ex.build(), &r_ex);
     assert!(plan_ex.is_resolved(), "{:?}", plan_ex.conflict);
     let kind_ex = |cpv: &str| plan_ex.actions.iter().find(|a| a.cpv == cpv).unwrap().kind;
@@ -558,7 +558,7 @@ fn world_move_uses_the_installed_packages_repository() {
         assert!(report.targets[0].protected);
         for target in ["@world", "dev-libs/legacy", "=dev-libs/legacy-2.0"] {
             let mut request = req(&[target]);
-            request.update = true;
+            request.upgrade.update = true;
             let plan = Engine::resolve_loaded(&data, &request);
             assert_eq!(
                 cpvs(&plan),
@@ -618,7 +618,7 @@ fn post_update_roots_match_unmigrated_vdb_before_unrelated_moves() {
         assert!(clean.remove.is_empty(), "{target}: {:?}", clean.remove);
         assert!(why(&data.config, &data.vdb, target).unwrap().targets[0].protected);
         let mut r = req(&["@world"]);
-        r.update = true;
+        r.upgrade.update = true;
         assert_eq!(cpvs(&Engine::resolve_loaded(&data, &r)), ["dev-libs/mid-2"]);
         assert_eq!(
             deps_tree(&data, target, DepsTreeOptions::default())
@@ -667,7 +667,7 @@ fn upgrade_and_fresh_targets_do_not_inherit_unrelated_moves() {
             "dev-libs/legacy:2",
         ] {
             let mut r = req(&[atom]);
-            r.update = true;
+            r.upgrade.update = true;
             let plan = Engine::resolve_loaded(&data, &r);
             assert_eq!(cpvs(&plan), ["dev-libs/legacy-2"], "{atom} {repo:?}");
         }
@@ -709,7 +709,7 @@ fn unslotted_mixed_origins_follow_best_match_but_slot_pins_win() {
         ("dev-libs/legacy:1", "dev-libs/legacy-1.1"),
     ] {
         let mut r = req(&[atom]);
-        r.update = true;
+        r.upgrade.update = true;
         assert_eq!(cpvs(&Engine::resolve_loaded(&data, &r)), [expected]);
     }
 }
