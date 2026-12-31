@@ -474,12 +474,27 @@ fn sf8_newrepo_plus_rebuilt_binaries_falls_back_to_rebuilt_binpkg_over_vdb() {
         r.deep = deep;
         r.usepkg = true;
         r.rebuilt_binaries = Some(true);
+        // Disable USE autounmask to verify fixed-USE SAT fallback (`foo-1.0::ovl`
+        // has adjustable `-feat`, which under `--autounmask=y` triggers D1
+        // Portage bug #350254 below).
+        r.autounmask.enabled = Some(false);
         let plan = Engine::resolve_loaded(&data, &r);
         assert!(plan.is_resolved(), "{target}: {:?}", plan.conflict);
         assert_eq!(cpvs(&plan), ["app-misc/foo-1.0"], "{target}");
         assert_eq!(plan.actions[0].kind, ActionKind::Binpkg, "{target}");
         assert_eq!(plan.actions[0].repo.as_deref(), Some("gentoo"), "{target}");
     }
+    // Under default `--autounmask=y`, Portage bug #350254 refuses silently
+    // bypassing higher-priority `foo-1.0::ovl` solely due to adjustable `-feat`.
+    let mut r_au = req(&["app-misc/parent"]);
+    r_au.newrepo = true;
+    r_au.deep = true;
+    r_au.usepkg = true;
+    r_au.rebuilt_binaries = Some(true);
+    let c_au = Engine::resolve_loaded(&data, &r_au)
+        .conflict
+        .expect("default autounmask must refuse bypassing higher-priority foo-1.0::ovl");
+    assert_eq!(c_au.reason, ConflictReason::UseConflict);
 }
 
 #[test]

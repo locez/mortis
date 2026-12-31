@@ -7,8 +7,10 @@
 //! - `SOLVE-03..05`: warm `SolveEnv` + `SoundnessState` Layer-3A/3B convergence,
 //!   single-emission `init_warnings`, and Layer-3B `--autounmask-write` parity.
 //! - Layer 3B partial-`--emptytree` 2-round multi-dep bug fix (both `-e` and `-eD`).
-//! - D3 `complete_if_new_slot` (`--rebuild-if-new-slot=y` vs `=n`, exclusive new
-//!   slot chains, non-blocking new slot, and blocked old VDB slot consumer guard).
+//! - D3 new-slot rebuild guards (`--rebuild-if-new-slot=y` vs `=n`, exclusive
+//!   new-slot chains guarded by `vdb_blockers + blocked_vdb_idxs`, non-blocking
+//!   `:=` new-slot migration via `subslot_bindings + track_new_slots`, and
+//!   `--complete-graph=n` unslotted multi-slot root target protection).
 //! - D4 `_greedy_slots(..., blocker_lookahead=True)` verification for unslotted
 //!   multi-slot root targets under soft (`!`) and hard (`!!`) blockers.
 //! - D1 Layer-4B (`SOLVE-07`, `packages_with_invalid_use_config`) anti-downgrade
@@ -528,7 +530,8 @@ fn layer3b_partial_emptytree_catches_two_distinct_broken_deps_across_two_rounds(
 }
 
 // ---------------------------------------------------------------------------
-// D3: complete_if_new_slot (--rebuild-if-new-slot=y vs =n)
+// D3: New-slot rebuild guards (`vdb_blockers + blocked_vdb_idxs` &
+//     `subslot_bindings + track_new_slots`, `--rebuild-if-new-slot=y` vs `=n`)
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -614,15 +617,17 @@ fn d3_complete_if_new_slot_exclusive_chain_and_nonblocking_slot() {
     assert_eq!(cpvs(&p_nb), ["dev-libs/libbar-2.0"]);
     assert_eq!(p_nb.actions[0].change, ChangeKind::NewSlot);
 
-    // (3) Layer-3B `rdep_guard` D3 (`complete_if_new_slot` + `blocked_vdb_idxs`):
+    // (3) Layer-3B `rdep_guard` (`vdb_blockers + blocked_vdb_idxs`):
     //     `top-2.0` (preferred in BFS) depends on `mid`, so `mid` is in
     //     `required_graph_slots`, but `guard` blocks `top-2.0` so SAT keeps
     //     `top-1.0` (which does NOT depend on `mid`), leaving `mid-1.0` kept
-    //     in VDB with `RDEPEND="dev-libs/libx:1/1="`. Merging exclusive new
-    //     slot `libx-2.0:2/2` (`!dev-libs/libx:1`) triggers `complete_if_new_slot`
-    //     when `--rebuild-if-new-slot=y` and catches `mid-1.0` via `blocked_vdb_idxs`,
-    //     rebuilding `mid-1.0` onto `libx-2.0` (whereas `--rebuild-if-new-slot=n`
-    //     does NOT trigger the new-slot complete-graph scan).
+    //     in VDB with `RDEPEND="dev-libs/libx:1/1="`. Under
+    //     `--rebuild-if-new-slot=y`, `vdb_blockers` exempts rebuildable `mid-1.0`
+    //     from static `ProtectedSlot(libx:1)` and Layer-3B `rdep_guard` catches
+    //     `mid-1.0` via `blocked_vdb_idxs`, rebuilding `mid-1.0` onto `libx-2.0`
+    //     (whereas `--rebuild-if-new-slot=n` keeps `ProtectedSlot(libx:1)` so
+    //     blocker safety refuses breaking `mid-1.0`; non-mutually-exclusive `:=`
+    //     new-slot migration is handled by `subslot_bindings + track_new_slots`).
     let mut eco_rg = EcoBuilder::new();
     eco_rg.vdb("dev-libs/libx-1.0").slot("1/1");
     eco_rg.repo("dev-libs/libx-1.0").slot("1/1");
@@ -648,7 +653,7 @@ fn d3_complete_if_new_slot_exclusive_chain_and_nonblocking_slot() {
     assert!(p_rg_y.is_resolved(), "{:?}", p_rg_y.conflict);
     assert!(
         cpvs(&p_rg_y).contains(&"app-misc/mid-1.0"),
-        "complete_if_new_slot=y must catch kept mid-1.0 broken by blocked libx:1: {:?}",
+        "vdb_blockers + blocked_vdb_idxs must catch kept mid-1.0 broken by blocked libx:1: {:?}",
         cpvs(&p_rg_y)
     );
 
@@ -657,7 +662,7 @@ fn d3_complete_if_new_slot_exclusive_chain_and_nonblocking_slot() {
     let p_rg_n = Engine::resolve_loaded(&data_rg, &r_rg_n);
     assert!(
         !p_rg_n.is_resolved(),
-        "--rebuild-if-new-slot=n skips complete_if_new_slot so kept mid-1.0 is NOT rebuilt and blocker safety refuses breaking it"
+        "--rebuild-if-new-slot=n keeps ProtectedSlot(libx:1) so kept mid-1.0 is NOT rebuilt and blocker safety refuses breaking it"
     );
     // (4) Critical #1 regressions (`BLK-03` + `rdep_guard`):
     //     (a) `-uD @world` where `top-2.0` (blocked by `guard`) pulls `mid-1.0`
@@ -1288,31 +1293,53 @@ fn d1_rebuildable_subslot_consumer_still_triggers_d1_and_contradictory_hit_isola
         "applying D1 fix must upgrade lib-2.0:0/2 and rebuild keeper-1.0: {got2:?}"
     );
 
-    // (2) Major #5A: Contradictory hit on unrelated package `dev-libs/contra`
-    //     must NOT wipe out valid D1 hit on `dev-libs/good`, and under
-    //     `--autounmask=n` must NOT emit a bogus `SkippedUpdate` for `contra`.
+    // (2) Should Fix 4: Genuine `hit_is_sibling_consistent` filtering +
+    //     fallback from rejected `H_high` to compatible `H_mid`.
+    //     Under `--autounmask-unrestricted-atoms=y`, `pkg-2.0:1` is latest
+    //     overall (tied with `pkg-2.0:2::overlay`), so `evaluate_higher_candidate`
+    //     genuinely succeeds and proposes unslotted `>=dev-libs/pkg-2.0 flag`,
+    //     which collides with selected `pkg-2.0:2[-flag]` and is rejected by
+    //     `hit_is_sibling_consistent` — preserving unrelated `dev-libs/good-2.0`
+    //     under both `--autounmask=y` and `--autounmask=n`.
     let mut eco_c = EcoBuilder::new();
+    eco_c.add_repo_cfg("overlay", PathBuf::from("/nonexistent/repo/overlay"), 10);
     eco_c.repo("dev-libs/good-1.0").iuse("+ssl");
     eco_c.repo("dev-libs/good-2.0").iuse("ssl");
-    eco_c.repo("dev-libs/contra-1.0");
-    eco_c.repo("dev-libs/contra-2.0").iuse("foo");
+    eco_c.repo("dev-libs/pkg-1.0").slot("1").iuse("+flag");
+    eco_c.repo("dev-libs/pkg-2.0").slot("1").iuse("flag");
+    eco_c
+        .repo("dev-libs/pkg-2.0")
+        .repo_name("overlay")
+        .slot("2")
+        .iuse("flag");
     eco_c
         .repo("app-misc/app-1.0")
-        .rdepend("dev-libs/good[ssl] dev-libs/contra[foo(+)] dev-libs/contra[-foo(-)]");
+        .rdepend("dev-libs/good[ssl] dev-libs/pkg:1[flag] dev-libs/pkg:2[-flag]");
     let data_c = eco_c.build();
-    let p_au = Engine::resolve_loaded(&data_c, &req(&["app-misc/app"]));
-    let c_au = p_au
+
+    let mut r_unr = req(&["app-misc/app"]);
+    r_unr.autounmask.unrestricted_atoms = Some(true);
+    let c_au = Engine::resolve_loaded(&data_c, &r_unr)
         .conflict
-        .expect("valid D1 hit on good-2.0 must survive alongside contradictory contra");
+        .expect("valid D1 hit on good-2.0 must survive alongside sibling-inconsistent pkg-2.0:1");
     assert_eq!(c_au.reason, ConflictReason::UseConflict);
     assert!(
-        c_au.config_changes
-            .iter()
-            .any(|c| matches!(c, ConfigChange::Use { atom, .. } if atom == "=dev-libs/good-2.0")),
+        c_au.config_changes.iter().any(
+            |c| matches!(c, ConfigChange::Use { atom, .. } if atom.contains("dev-libs/good-2.0"))
+        ),
         "valid good-2.0 USE fix must survive: {:?}",
         c_au.config_changes
     );
-    let mut r_no_au = req(&["app-misc/app"]);
+    assert!(
+        !c_au
+            .config_changes
+            .iter()
+            .any(|c| matches!(c, ConfigChange::Use { atom, .. } if atom.contains("dev-libs/pkg"))),
+        "sibling-inconsistent pkg-2.0:1 must be filtered out: {:?}",
+        c_au.config_changes
+    );
+
+    let mut r_no_au = r_unr.clone();
     r_no_au.autounmask.enabled = Some(false);
     let p_no_au = Engine::resolve_loaded(&data_c, &r_no_au);
     assert!(p_no_au.is_resolved(), "{:?}", p_no_au.conflict);
@@ -1328,8 +1355,721 @@ fn d1_rebuildable_subslot_consumer_still_triggers_d1_and_contradictory_hit_isola
         !p_no_au
             .skipped_updates
             .iter()
-            .any(|s| s.skipped == "dev-libs/contra-2.0"),
-        "contradictory contra-2.0 must NEVER emit a bogus SkippedUpdate: {:?}",
+            .any(|s| s.skipped == "dev-libs/pkg-2.0"),
+        "sibling-inconsistent pkg-2.0:1 must NEVER emit a bogus SkippedUpdate: {:?}",
         p_no_au.skipped_updates
     );
+
+    // (3) Should Fix 4 fallback: when `H_high` (`pkg-2.0:1`, `>=dev-libs/pkg-2.0 flag`)
+    //     fails `hit_is_sibling_consistent`, D1 continues searching `higher` and
+    //     falls back to compatible `H_mid` (`pkg-1.5:1`, `=dev-libs/pkg-1.5 flag`).
+    let mut eco_fb = EcoBuilder::new();
+    eco_fb.add_repo_cfg("overlay", PathBuf::from("/nonexistent/repo/overlay"), 10);
+    eco_fb.repo("dev-libs/pkg-1.0").slot("1").iuse("+flag");
+    eco_fb.repo("dev-libs/pkg-1.5").slot("1").iuse("flag");
+    eco_fb.repo("dev-libs/pkg-2.0").slot("1").iuse("flag");
+    eco_fb
+        .repo("dev-libs/pkg-2.0")
+        .repo_name("overlay")
+        .slot("2")
+        .iuse("flag");
+    eco_fb
+        .repo("app-misc/app-1.0")
+        .rdepend("dev-libs/pkg:1[flag] dev-libs/pkg:2[-flag]");
+    let mut data_fb = eco_fb.build();
+    let c_fb = Engine::resolve_loaded(&data_fb, &r_unr)
+        .conflict
+        .expect("D1 must fall back from rejected H_high pkg-2.0:1 to compatible H_mid pkg-1.5:1");
+    assert_eq!(c_fb.reason, ConflictReason::UseConflict);
+    assert!(
+        c_fb.config_changes.iter().any(|c| matches!(
+            c,
+            ConfigChange::Use { atom, flags, .. }
+                if atom == "=dev-libs/pkg-1.5" && flags == &vec!["flag".to_owned()]
+        )),
+        "expected fallback fix =dev-libs/pkg-1.5 flag: {:?}",
+        c_fb.config_changes
+    );
+    apply_changes(&mut data_fb, &c_fb.config_changes);
+    let p_fb = Engine::resolve_loaded(&data_fb, &r_unr);
+    assert!(p_fb.is_resolved(), "{:?}", p_fb.conflict);
+    let got_fb = cpvs(&p_fb);
+    assert!(
+        got_fb.contains(&"dev-libs/pkg-1.5") && got_fb.contains(&"dev-libs/pkg-2.0"),
+        "applying H_mid fallback fix must install pkg-1.5:1 alongside pkg-2.0:2: {got_fb:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Wave 3 independent-review regressions (Blockers 1-5 & Nit 1)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn w3_blocker1_d1_world_kept_selected_vdb_subslot_consumer() {
+    // Under `-uD @world`, kept `keeper-1.0` stays in `selected_by_slot` as a
+    // `Vdb` carrying `dev-libs/lib:0/1=` in `resolved_deps` while `consumer-1.0`
+    // wants `dev-libs/lib[ssl]` and `lib-2.0:0/2` has `ssl` disabled.
+    let build_eco = |keeper_has_repo: bool| {
+        let mut eco = EcoBuilder::new();
+        eco.vdb("dev-libs/lib-1.0")
+            .slot("0/1")
+            .iuse("+ssl")
+            .use_flags(&["ssl"]);
+        eco.repo("dev-libs/lib-1.0").slot("0/1").iuse("+ssl");
+        eco.repo("dev-libs/lib-2.0").slot("0/2").iuse("ssl");
+        eco.vdb("app-misc/keeper-1.0").rdepend("dev-libs/lib:0/1=");
+        if keeper_has_repo {
+            eco.repo("app-misc/keeper-1.0").rdepend("dev-libs/lib:=");
+        }
+        eco.vdb("app-misc/consumer-1.0")
+            .rdepend("dev-libs/lib[ssl]");
+        eco.repo("app-misc/consumer-1.0")
+            .rdepend("dev-libs/lib[ssl]");
+        eco.world(&["app-misc/keeper", "app-misc/consumer"]);
+        eco.build()
+    };
+
+    // (1) Rebuildable selected `Vdb` consumer -> D1 MUST catch the downgrade!
+    let mut data = build_eco(true);
+    let r = req_ud(&["@world"]);
+    let conflict = Engine::resolve_loaded(&data, &r)
+        .conflict
+        .expect("-uD @world with rebuildable selected VDB := consumer must trigger D1");
+    assert_eq!(conflict.reason, ConflictReason::UseConflict);
+    assert!(conflict.config_changes.iter().any(|c| matches!(
+        c,
+        ConfigChange::Use { atom, flags, .. }
+            if atom == "=dev-libs/lib-2.0" && flags == &vec!["ssl".to_owned()]
+    )));
+    apply_changes(&mut data, &conflict.config_changes);
+    let plan = Engine::resolve_loaded(&data, &r);
+    assert!(plan.is_resolved(), "{:?}", plan.conflict);
+    let got = cpvs(&plan);
+    assert!(
+        got.contains(&"dev-libs/lib-2.0") && got.contains(&"app-misc/keeper-1.0"),
+        "applying D1 fix under -uD @world must upgrade lib-2.0:0/2 and rebuild keeper-1.0: {got:?}"
+    );
+
+    // (2) Orphaned (non-rebuildable) selected `Vdb` consumer -> D1 MUST NOT false-positive.
+    let p_orphan = Engine::resolve_loaded(&build_eco(false), &r);
+    assert!(
+        p_orphan.is_resolved(),
+        "orphaned selected VDB := consumer must hold back lib-2.0 cleanly: {:?}",
+        p_orphan.conflict
+    );
+    assert!(p_orphan.actions.is_empty(), "{:?}", cpvs(&p_orphan));
+}
+
+#[test]
+fn w3_blocker2_d1_partial_emptytree_guarded_vdb_holdbacks() {
+    // Under partial `-e app-misc/target`, Layer-3B `rdep_guard` pulls kept
+    // `keeper-1.0` into SAT with ONLY `=dev-libs/liba-1.0` in
+    // `complete_graph_guard_exprs` (because `lib-1.0` was selected in round 0).
+    // D1 MUST still scan `keeper-1.0`'s remaining runtime deps (`=lib-1.0`,
+    // `lib[bar]`, `!>=lib-2.0`) and NOT false-positive on `lib-2.0`.
+    for (label, extra_holdback) in [
+        ("version-pin", "=dev-libs/lib-1.0"),
+        ("use-pin", "dev-libs/lib[bar]"),
+        ("reverse-blocker", "!>=dev-libs/lib-2.0"),
+    ] {
+        let mut eco = EcoBuilder::new();
+        eco.vdb("dev-libs/liba-1.0");
+        eco.repo("dev-libs/liba-1.0");
+        eco.repo("dev-libs/liba-2.0");
+        eco.vdb("dev-libs/lib-1.0")
+            .iuse("+ssl +bar")
+            .use_flags(&["ssl", "bar"]);
+        eco.repo("dev-libs/lib-1.0").iuse("+ssl +bar");
+        eco.repo("dev-libs/lib-2.0").iuse("ssl");
+        let keeper_rdep = format!("=dev-libs/liba-1.0 {extra_holdback}");
+        eco.vdb("app-misc/keeper-1.0").rdepend(&keeper_rdep);
+        eco.repo("app-misc/keeper-1.0").rdepend(&keeper_rdep);
+        eco.vdb("app-misc/target-1.0")
+            .rdepend("dev-libs/liba dev-libs/lib[ssl]");
+        eco.repo("app-misc/target-1.0")
+            .rdepend("dev-libs/liba dev-libs/lib[ssl]");
+        eco.world(&["app-misc/keeper", "app-misc/target"]);
+
+        let mut r = req(&["app-misc/target"]);
+        r.empty_tree = true;
+        r.oneshot = true;
+        let plan = Engine::resolve_loaded(&eco.build(), &r);
+        assert!(
+            plan.is_resolved(),
+            "{label}: partial --emptytree guarded VDB holdback must NOT trigger D1: {:?}",
+            plan.conflict
+        );
+        let got = cpvs(&plan);
+        assert!(
+            got.contains(&"dev-libs/lib-1.0") && !got.contains(&"dev-libs/lib-2.0"),
+            "{label}: expected lib-1.0 kept without upgrading to lib-2.0: {got:?}"
+        );
+        assert!(
+            !plan
+                .skipped_updates
+                .iter()
+                .any(|s| s.skipped == "dev-libs/lib-2.0"),
+            "{label}: must not emit bogus D1 SkippedUpdate: {:?}",
+            plan.skipped_updates
+        );
+    }
+}
+
+#[test]
+fn w3_blocker3_d1_direct_dep_blockers_multislot_siblings_and_cross_slot_self_dep() {
+    // (a1) Active blocker on `H`'s post-flip direct dep -> D1 must NOT false-positive.
+    {
+        let mut eco = d1_base_eco();
+        eco.repo("dev-libs/dep-1.0");
+        eco.repos[1].rdepend = "ssl? ( dev-libs/dep )".into();
+        eco.repos[2].rdepend = "dev-libs/lib[ssl] !dev-libs/dep".into();
+        let plan = Engine::resolve_loaded(&eco.build(), &req(&["app-misc/consumer"]));
+        assert!(
+            plan.is_resolved(),
+            "active blocker on H's direct dep must suppress D1: {:?}",
+            plan.conflict
+        );
+        assert_eq!(cpvs(&plan), ["dev-libs/lib-1.0", "app-misc/consumer-1.0"]);
+    }
+
+    // (a2) Kept-VDB reverse blocker on `H`'s post-flip direct dep -> D1 must NOT false-positive.
+    {
+        let mut eco = d1_base_eco();
+        eco.repo("dev-libs/dep-1.0");
+        eco.vdb("app-misc/keeper-1.0").rdepend("!dev-libs/dep");
+        eco.repos[1].rdepend = "ssl? ( dev-libs/dep )".into();
+        let plan = Engine::resolve_loaded(&eco.build(), &req(&["app-misc/consumer"]));
+        assert!(
+            plan.is_resolved(),
+            "kept-VDB reverse blocker on H's direct dep must suppress D1: {:?}",
+            plan.conflict
+        );
+        assert_eq!(cpvs(&plan), ["dev-libs/lib-1.0", "app-misc/consumer-1.0"]);
+    }
+
+    // (b) Multi-slot CPN (`bar` has slots `:1` and `:2`): unslotted direct dep
+    //     `=dev-libs/bar-1.5` landing in `:1` conflicts with sibling `=dev-libs/bar-1.0`
+    //     pinning `:1` -> D1 must NOT false-positive!
+    {
+        let mut eco = d1_base_eco();
+        eco.repo("dev-libs/bar-1.0").slot("1");
+        eco.repo("dev-libs/bar-1.5").slot("1");
+        eco.repo("dev-libs/bar-2.0").slot("2");
+        eco.repos[1].rdepend = "ssl? ( =dev-libs/bar-1.5 )".into();
+        eco.repos[2].rdepend = "dev-libs/lib[ssl] =dev-libs/bar-1.0".into();
+        let plan = Engine::resolve_loaded(&eco.build(), &req(&["app-misc/consumer"]));
+        assert!(
+            plan.is_resolved(),
+            "multi-slot sibling pin on :1 must suppress D1 on =bar-1.5: {:?}",
+            plan.conflict
+        );
+        assert!(
+            cpvs(&plan).contains(&"dev-libs/lib-1.0") && !cpvs(&plan).contains(&"dev-libs/lib-2.0")
+        );
+    }
+
+    // (c1) Cross-slot self-dependency: `lib-2.0:2` depends on `<dev-libs/lib-2.0`
+    //      which is satisfied by `lib-1.0:1` -> D1 MUST catch `lib-2.0:2`!
+    {
+        let mut eco = EcoBuilder::new();
+        eco.repo("dev-libs/lib-1.0").slot("1");
+        eco.repo("dev-libs/lib-1.5").slot("2").iuse("+ssl");
+        eco.repo("dev-libs/lib-2.0")
+            .slot("2")
+            .iuse("ssl")
+            .rdepend("<dev-libs/lib-2.0");
+        eco.repo("app-misc/consumer-1.0")
+            .rdepend("dev-libs/lib:2[ssl]");
+        let mut data = eco.build();
+        let r = req(&["app-misc/consumer"]);
+        let conflict = Engine::resolve_loaded(&data, &r)
+            .conflict
+            .expect("cross-slot self-dep satisfied by lib-1.0:1 must NOT suppress D1");
+        assert_eq!(conflict.reason, ConflictReason::UseConflict);
+        assert!(conflict.config_changes.iter().any(|c| matches!(
+            c,
+            ConfigChange::Use { atom, flags, .. }
+                if atom == "=dev-libs/lib-2.0" && flags == &vec!["ssl".to_owned()]
+        )));
+        apply_changes(&mut data, &conflict.config_changes);
+        let plan = Engine::resolve_loaded(&data, &r);
+        assert!(plan.is_resolved(), "{:?}", plan.conflict);
+        let got = cpvs(&plan);
+        assert!(
+            got.contains(&"dev-libs/lib-1.0") && got.contains(&"dev-libs/lib-2.0"),
+            "expected lib-1.0:1 + lib-2.0:2 after applying D1 fix: {got:?}"
+        );
+    }
+
+    // (c2) Cross-slot self-dep negative guard: if ONLY slot `:2` has `<2.0`
+    //      (`lib-1.5:2`), `H = lib-2.0:2` replacing slot `:2` cannot use `lib-1.5:2`
+    //      to satisfy `<dev-libs/lib-2.0` -> D1 must NOT false-positive.
+    {
+        let mut eco = EcoBuilder::new();
+        eco.repo("dev-libs/lib-1.5").slot("2").iuse("+ssl");
+        eco.repo("dev-libs/lib-2.0")
+            .slot("2")
+            .iuse("ssl")
+            .rdepend("<dev-libs/lib-2.0");
+        eco.repo("dev-libs/lib-3.0").slot("3");
+        eco.repo("app-misc/consumer-1.0")
+            .rdepend("dev-libs/lib:2[ssl]");
+        let plan = Engine::resolve_loaded(&eco.build(), &req(&["app-misc/consumer"]));
+        assert!(
+            plan.is_resolved(),
+            "unsatisfiable same-slot self-dep must suppress D1: {:?}",
+            plan.conflict
+        );
+        assert_eq!(cpvs(&plan), ["dev-libs/lib-1.5", "app-misc/consumer-1.0"]);
+    }
+}
+
+#[test]
+fn w3_blocker4_replacement_dropped_dep_with_substring_package_name() {
+    // (1) D1 `rebuildable_subslot_vdbs`: `mid-1.0` binds `dev-libs/lib:0/1=`,
+    //     while `mid-2.0` drops `dev-libs/lib` and depends on `dev-libs/zlib`
+    //     (substring `"lib"` matches `"zlib"`!). D1 must still treat `mid` as
+    //     rebuildable and catch the `lib-2.0:0/2` USE downgrade.
+    {
+        let mut eco = EcoBuilder::new();
+        eco.vdb("dev-libs/lib-1.0")
+            .slot("0/1")
+            .iuse("+ssl")
+            .use_flags(&["ssl"]);
+        eco.repo("dev-libs/lib-1.0").slot("0/1").iuse("+ssl");
+        eco.repo("dev-libs/lib-2.0").slot("0/2").iuse("ssl");
+        eco.repo("dev-libs/zlib-1.0");
+        eco.vdb("app-misc/mid-1.0").rdepend("dev-libs/lib:0/1=");
+        eco.repo("app-misc/mid-2.0").rdepend("dev-libs/zlib");
+        eco.repo("app-misc/consumer-1.0")
+            .rdepend("dev-libs/lib[ssl]");
+        eco.world(&["app-misc/mid"]);
+        let mut data = eco.build();
+
+        let r = req_ud(&["app-misc/consumer"]);
+        let conflict = Engine::resolve_loaded(&data, &r)
+            .conflict
+            .expect("mid-2.0 dropping dev-libs/lib (with dev-libs/zlib dep) must NOT suppress D1");
+        assert_eq!(conflict.reason, ConflictReason::UseConflict);
+        apply_changes(&mut data, &conflict.config_changes);
+        let plan = Engine::resolve_loaded(&data, &r);
+        assert!(plan.is_resolved(), "{:?}", plan.conflict);
+        let got = cpvs(&plan);
+        assert!(
+            got.contains(&"dev-libs/lib-2.0") && got.contains(&"app-misc/mid-2.0"),
+            "expected lib-2.0 + mid-2.0 after D1 fix: {got:?}"
+        );
+    }
+
+    // (2) `vdb_blockers` new-slot migration: `mid-1.0` binds `dev-libs/lib:1/1=`,
+    //     `mid-2.0` drops `dev-libs/lib` and depends on `dev-libs/zlib`, and
+    //     exclusive `lib-2.0:2/2` blocks `!dev-libs/lib:1`. `-uD` must allow
+    //     migrating `lib-2.0:2/2` and upgrading `mid-2.0`.
+    {
+        let mut eco = EcoBuilder::new();
+        eco.vdb("dev-libs/lib-1.0").slot("1/1");
+        eco.repo("dev-libs/lib-1.0").slot("1/1");
+        eco.repo("dev-libs/lib-2.0")
+            .slot("2/2")
+            .rdepend("!dev-libs/lib:1");
+        eco.repo("dev-libs/zlib-1.0");
+        eco.vdb("app-misc/mid-1.0").rdepend("dev-libs/lib:1/1=");
+        eco.repo("app-misc/mid-2.0").rdepend("dev-libs/zlib");
+        eco.world(&["dev-libs/lib"]);
+
+        let mut r = req_ud(&["dev-libs/lib:2"]);
+        r.oneshot = true;
+        let plan = Engine::resolve_loaded(&eco.build(), &r);
+        assert!(
+            plan.is_resolved(),
+            "mid-2.0 dropping dev-libs/lib (with dev-libs/zlib dep) must allow exclusive lib:2 migration: {:?}",
+            plan.conflict
+        );
+        let got = cpvs(&plan);
+        assert!(
+            got.contains(&"dev-libs/lib-2.0")
+                && got.contains(&"app-misc/mid-2.0")
+                && got.contains(&"dev-libs/zlib-1.0"),
+            "expected lib-2.0 + mid-2.0 + zlib-1.0: {got:?}"
+        );
+        assert!(
+            plan.actions
+                .iter()
+                .any(|a| a.cpv == "dev-libs/lib-1.0" && a.change == ChangeKind::Uninstall),
+            "expected [uninstall] lib-1.0: {:?}",
+            plan.actions
+        );
+    }
+
+    // (3) Red-team Counterexample 1A: `|| ( <dev-libs/lib-2.0:= dev-libs/missing-alt )`
+    //     has an incompatible positive `dev-libs/lib` branch alongside an unverified
+    //     alternative -> `vdb_replacement_accepts_candidate` MUST fail closed so D1
+    //     does NOT emit a bogus `UseConflict` on `lib-2.0`. Conversely, matching
+    //     `|| ( >=dev-libs/lib-2.0:= dev-libs/missing-alt )` MUST still accept and trigger D1!
+    for (label, keeper_new_rdep, expect_d1) in [
+        (
+            "incompatible-anyof-missing-alt",
+            "|| ( <dev-libs/lib-2.0:= dev-libs/missing-alt )",
+            false,
+        ),
+        (
+            "allof-plus-incompatible-anyof",
+            "dev-libs/lib:= || ( <dev-libs/lib-2.0 dev-libs/missing-alt )",
+            false,
+        ),
+        (
+            "matching-anyof-branch",
+            "|| ( >=dev-libs/lib-2.0:= dev-libs/missing-alt )",
+            true,
+        ),
+    ] {
+        let mut eco = EcoBuilder::new();
+        eco.vdb("dev-libs/lib-1.0")
+            .slot("0/1")
+            .iuse("+ssl")
+            .use_flags(&["ssl"]);
+        eco.repo("dev-libs/lib-1.0").slot("0/1").iuse("+ssl");
+        eco.repo("dev-libs/lib-2.0").slot("0/2").iuse("ssl");
+        eco.vdb("app-misc/keeper-1.0").rdepend("dev-libs/lib:0/1=");
+        eco.repo("app-misc/keeper-2.0").rdepend(keeper_new_rdep);
+        eco.repo("app-misc/consumer-1.0")
+            .rdepend("dev-libs/lib[ssl]");
+        eco.world(&["app-misc/keeper"]);
+        let plan = Engine::resolve_loaded(&eco.build(), &req_ud(&["app-misc/consumer"]));
+        if expect_d1 {
+            let c = plan
+                .conflict
+                .unwrap_or_else(|| panic!("{label}: expected D1 UseConflict"));
+            assert_eq!(c.reason, ConflictReason::UseConflict, "{label}");
+        } else {
+            assert!(
+                plan.is_resolved(),
+                "{label}: incompatible || () replacement must NOT false-positive D1: {:?}",
+                plan.conflict
+            );
+            assert!(
+                !cpvs(&plan).contains(&"dev-libs/lib-2.0"),
+                "{label}: {:?}",
+                cpvs(&plan)
+            );
+        }
+    }
+
+    // (4) Red-team Counterexample 1B (`TRG-09` `is_old_slot_pinned_by_in_scope_vdb`):
+    //     in-scope VDB `other-1.0` binds `dev-libs/foo:1/1=` and its live ebuild
+    //     has `|| ( dev-libs/foo:1= dev-libs/missing-alt )` -> must stay pinned
+    //     so `consumer-1.0` (`dev-libs/foo:=`) does NOT spuriously migrate to `foo:2`!
+    {
+        let mut eco = EcoBuilder::new();
+        eco.vdb("dev-libs/foo-1.0").slot("1/1");
+        eco.repo("dev-libs/foo-1.0").slot("1/1");
+        eco.repo("dev-libs/foo-2.0").slot("2/2");
+        eco.vdb("app-misc/other-1.0").rdepend("dev-libs/foo:1/1=");
+        eco.repo("app-misc/other-1.0")
+            .rdepend("|| ( dev-libs/foo:1= dev-libs/missing-alt )");
+        eco.vdb("app-misc/consumer-1.0")
+            .rdepend("dev-libs/foo:1/1=");
+        eco.repo("app-misc/consumer-1.0").rdepend("dev-libs/foo:=");
+        eco.world(&["app-misc/other", "app-misc/consumer"]);
+        let plan = Engine::resolve_loaded(&eco.build(), &req_ud(&["@world"]));
+        assert!(plan.is_resolved(), "{:?}", plan.conflict);
+        assert!(
+            plan.actions.is_empty(),
+            "in-scope other-1.0 with || ( foo:1= missing-alt ) must pin foo:1 and block TRG-09 migration: {:?}",
+            cpvs(&plan)
+        );
+    }
+}
+
+#[test]
+fn w3_blocker5_complete_graph_disabled_unslotted_multislot_root_protects_kept_slot() {
+    // `@world` contains unslotted `app-misc/foo` (only `:1` installed, new `:2`
+    // in repo) and `dev-libs/bar` (`:1` installed, exclusive `:2` blocking
+    // `!dev-libs/bar:1`). Under `-uD --complete-graph=n @world`, `encode.rs`
+    // does NOT pull `foo:1` into SAT (only installs `foo-2.0:2`), so
+    // `vdb_blockers` MUST keep `ProtectedSlot(bar:1)` and hold back `bar-2.0:2`
+    // instead of crashing in Stage B `verify_no_kept_vdb_broken`!
+    let mut eco = EcoBuilder::new();
+    eco.vdb("dev-libs/bar-1.0").slot("1");
+    eco.repo("dev-libs/bar-1.0").slot("1");
+    eco.repo("dev-libs/bar-2.0")
+        .slot("2")
+        .rdepend("!dev-libs/bar:1");
+    eco.vdb("app-misc/foo-1.0")
+        .slot("1")
+        .rdepend("=dev-libs/bar-1.0");
+    eco.repo("app-misc/foo-1.0")
+        .slot("1")
+        .rdepend("=dev-libs/bar-1.0");
+    eco.repo("app-misc/foo-2.0").slot("2");
+    eco.world(&["app-misc/foo", "dev-libs/bar"]);
+
+    let mut r = req_ud(&["@world"]);
+    r.complete_graph = Some(false);
+    let plan = Engine::resolve_loaded(&eco.build(), &r);
+    assert!(
+        plan.is_resolved(),
+        "--complete-graph=n must protect bar:1 for kept foo:1 without Stage-B crash: {:?}",
+        plan.conflict
+    );
+    let got = cpvs(&plan);
+    assert!(
+        got.contains(&"app-misc/foo-2.0"),
+        "expected foo-2.0 [NS]: {got:?}"
+    );
+    assert!(
+        !got.contains(&"dev-libs/bar-2.0"),
+        "bar-2.0:2 must be held back so kept foo-1.0:1's =bar-1.0 stays intact: {got:?}"
+    );
+}
+
+#[test]
+fn w3_nit1_d1_same_version_repo_priority_and_newrepo_gating() {
+    // Portage bug #350254 (`_wrapped_select_pkg_highest_available_imp`):
+    // `gentoo` (priority -1000) has `lib-1.0 +ssl`; `overlay` (priority 10)
+    // has `lib-1.0 ssl` (disabled).
+    let build_eco = |installed: bool| {
+        let mut eco = EcoBuilder::new();
+        eco.add_repo_cfg("overlay", PathBuf::from("/nonexistent/repo/overlay"), 10);
+        eco.repo("dev-libs/lib-1.0").iuse("+ssl");
+        eco.repo("dev-libs/lib-1.0")
+            .repo_name("overlay")
+            .iuse("ssl");
+        eco.repo("app-misc/consumer-1.0")
+            .rdepend("dev-libs/lib[ssl]");
+        if installed {
+            eco.vdb("dev-libs/lib-1.0")
+                .repo_name("gentoo")
+                .iuse("+ssl")
+                .use_flags(&["ssl"]);
+            eco.vdb("app-misc/consumer-1.0")
+                .repo_name("gentoo")
+                .rdepend("dev-libs/lib[ssl]");
+            eco.world(&["app-misc/consumer"]);
+        }
+        eco.build()
+    };
+
+    // (1) Fresh unbuilt selection (`Ebuild(lib-1.0::gentoo)`) -> triggers D1
+    //     for higher-priority same-version `lib-1.0::overlay`!
+    let mut data_fresh = build_eco(false);
+    let r_fresh = req(&["app-misc/consumer"]);
+    let c_fresh = Engine::resolve_loaded(&data_fresh, &r_fresh)
+        .conflict
+        .expect("fresh install must trigger D1 for same-version higher-priority repo");
+    assert_eq!(c_fresh.reason, ConflictReason::UseConflict);
+    assert!(c_fresh.config_changes.iter().any(|c| matches!(
+        c,
+        ConfigChange::Use { atom, flags, .. }
+            if atom == "=dev-libs/lib-1.0" && flags == &vec!["ssl".to_owned()]
+    )));
+    apply_changes(&mut data_fresh, &c_fresh.config_changes);
+    let p_fresh = Engine::resolve_loaded(&data_fresh, &r_fresh);
+    assert!(p_fresh.is_resolved(), "{:?}", p_fresh.conflict);
+    assert!(
+        p_fresh
+            .actions
+            .iter()
+            .any(|a| a.cpv == "dev-libs/lib-1.0" && a.repo.as_deref() == Some("overlay")),
+        "applying D1 fix must install lib-1.0::overlay: {:?}",
+        p_fresh.actions
+    );
+
+    // (2) Already-installed VDB `lib-1.0::gentoo` under `-uD` with `--newrepo=n`:
+    //     must NOT trigger same-version repo-switch D1!
+    let data_vdb = build_eco(true);
+    let r_no_newrepo = req_ud(&["@world"]);
+    let p_no_newrepo = Engine::resolve_loaded(&data_vdb, &r_no_newrepo);
+    assert!(
+        p_no_newrepo.is_resolved(),
+        "-uD without --newrepo must NOT trigger D1 on installed VDB: {:?}",
+        p_no_newrepo.conflict
+    );
+    assert!(p_no_newrepo.actions.is_empty());
+    assert!(p_no_newrepo.skipped_updates.is_empty());
+
+    // (3) Already-installed VDB `lib-1.0::gentoo` under `-uD --newrepo`:
+    //     DOES trigger D1 for higher-priority `lib-1.0::overlay`, and applying
+    //     the fix switches to `lib-1.0::overlay`!
+    let mut data_vdb_nr = build_eco(true);
+    let mut r_newrepo = req_ud(&["@world"]);
+    r_newrepo.newrepo = true;
+    let c_nr = Engine::resolve_loaded(&data_vdb_nr, &r_newrepo)
+        .conflict
+        .expect("-uD --newrepo must trigger D1 on installed VDB for higher-priority repo");
+    assert_eq!(c_nr.reason, ConflictReason::UseConflict);
+    apply_changes(&mut data_vdb_nr, &c_nr.config_changes);
+    let p_nr = Engine::resolve_loaded(&data_vdb_nr, &r_newrepo);
+    assert!(p_nr.is_resolved(), "{:?}", p_nr.conflict);
+    assert!(
+        p_nr.actions
+            .iter()
+            .any(|a| a.cpv == "dev-libs/lib-1.0" && a.repo.as_deref() == Some("overlay")),
+        "applying D1 fix under -uD --newrepo must switch to lib-1.0::overlay: {:?}",
+        p_nr.actions
+    );
+
+    // (4) Fresh `-k` binpkg `lib-1.0::gentoo`: without `--newrepo`, `is_binpkg`
+    //     beats `repo_priority` so D1 does NOT trigger; with `--newrepo`, D1
+    //     triggers for higher-priority `lib-1.0::overlay`.
+    let mut eco_bp = EcoBuilder::new();
+    eco_bp.add_repo_cfg("overlay", PathBuf::from("/nonexistent/repo/overlay"), 10);
+    eco_bp.repo("dev-libs/lib-1.0").iuse("+ssl");
+    eco_bp
+        .repo("dev-libs/lib-1.0")
+        .repo_name("overlay")
+        .iuse("ssl");
+    eco_bp
+        .binpkg("dev-libs/lib-1.0", 1)
+        .repo_name("gentoo")
+        .iuse("+ssl")
+        .use_flags(&["ssl"]);
+    eco_bp
+        .repo("app-misc/consumer-1.0")
+        .rdepend("dev-libs/lib[ssl]");
+    let data_bp = eco_bp.build();
+
+    let mut r_bp = req(&["app-misc/consumer"]);
+    r_bp.usepkg = true;
+    let p_bp = Engine::resolve_loaded(&data_bp, &r_bp);
+    assert!(
+        p_bp.is_resolved(),
+        "-k without --newrepo must keep same-version binpkg over higher-prio ebuild: {:?}",
+        p_bp.conflict
+    );
+    let mut r_bp_nr = r_bp;
+    r_bp_nr.newrepo = true;
+    let c_bp_nr = Engine::resolve_loaded(&data_bp, &r_bp_nr)
+        .conflict
+        .expect("-k --newrepo must trigger D1 for higher-priority same-version ebuild");
+    assert_eq!(c_bp_nr.reason, ConflictReason::UseConflict);
+
+    // (5) Red-team Counterexample 2A: remote binhost (`binrepo_priority = -2000`)
+    //     hosting `Binpkg(lib-1.0::overlay +ssl)` (`overlay` source priority 50)
+    //     vs lower-priority `Ebuild(lib-1.0::gentoo ssl)` (`gentoo` priority -1000).
+    //     Under `-g --newrepo`, D1 MUST compare source-repo priority (50 vs -1000),
+    //     NOT binrepo priority (-2000), and MUST NOT false-positive!
+    {
+        let mut eco = EcoBuilder::new();
+        eco.add_repo_cfg("overlay", PathBuf::from("/nonexistent/repo/overlay"), 50);
+        eco.config
+            .binrepos
+            .push(mortis_store::config::BinrepoConfig {
+                name: "lowbin".into(),
+                sync_uri: "https://binhost.example/pkgs".into(),
+                priority: -2000,
+                ..Default::default()
+            });
+        eco.repo("dev-libs/lib-1.0").iuse("ssl");
+        eco.repo("dev-libs/lib-1.0")
+            .repo_name("overlay")
+            .iuse("+ssl");
+        eco.binpkg("dev-libs/lib-1.0", 1)
+            .repo_name("overlay")
+            .iuse("+ssl")
+            .use_flags(&["ssl"])
+            .remote("lowbin", "https://binhost.example/pkgs", None);
+        eco.repo("app-misc/consumer-1.0")
+            .rdepend("dev-libs/lib[ssl]");
+        let mut r = req(&["app-misc/consumer"]);
+        r.getbinpkg = true;
+        r.newrepo = true;
+        let plan = Engine::resolve_loaded(&eco.build(), &r);
+        assert!(
+            plan.is_resolved(),
+            "remote binpkg from higher-prio overlay must NOT false-positive against lower-prio gentoo: {:?}",
+            plan.conflict
+        );
+        assert!(
+            plan.actions
+                .iter()
+                .any(|a| a.cpv == "dev-libs/lib-1.0" && a.repo.as_deref() == Some("overlay")),
+            "expected overlay binpkg selected: {:?}",
+            plan.actions
+        );
+    }
+
+    // (6) Red-team Counterexample 2B: `gentoo` (-1000), `overlay` (-50), local
+    //     `Binpkg(lib-1.0::gentoo +ssl)` (binrepo prio 0, source prio -1000) vs
+    //     `Ebuild(lib-1.0::overlay ssl)` (source prio -50 > -1000): under
+    //     `-k --newrepo`, D1 MUST fire for `overlay`!
+    {
+        let mut eco = EcoBuilder::new();
+        eco.add_repo_cfg("overlay", PathBuf::from("/nonexistent/repo/overlay"), -50);
+        eco.repo("dev-libs/lib-1.0").iuse("+ssl");
+        eco.repo("dev-libs/lib-1.0")
+            .repo_name("overlay")
+            .iuse("ssl");
+        eco.binpkg("dev-libs/lib-1.0", 1)
+            .repo_name("gentoo")
+            .iuse("+ssl")
+            .use_flags(&["ssl"]);
+        eco.repo("app-misc/consumer-1.0")
+            .rdepend("dev-libs/lib[ssl]");
+        let mut r = req(&["app-misc/consumer"]);
+        r.usepkg = true;
+        r.newrepo = true;
+        let c = Engine::resolve_loaded(&eco.build(), &r)
+            .conflict
+            .expect("local gentoo binpkg must compare source prio (-1000) against overlay (-50)");
+        assert_eq!(c.reason, ConflictReason::UseConflict);
+    }
+
+    // (7) Red-team Counterexample 2C: installed `Vdb(lib-1.0::deleted_repo +ssl)`
+    //     (deleted repo has `None` priority, NOT `0`) vs `Ebuild(lib-1.0::gentoo ssl)`
+    //     (`-1000`): under `-uD --newrepo @world`, D1 MUST fire!
+    {
+        let mut eco = EcoBuilder::new();
+        eco.vdb("dev-libs/lib-1.0")
+            .repo_name("deleted_repo")
+            .iuse("+ssl")
+            .use_flags(&["ssl"]);
+        eco.repo("dev-libs/lib-1.0").iuse("ssl");
+        eco.vdb("app-misc/consumer-1.0")
+            .repo_name("gentoo")
+            .rdepend("dev-libs/lib[ssl]");
+        eco.repo("app-misc/consumer-1.0")
+            .rdepend("dev-libs/lib[ssl]");
+        eco.world(&["app-misc/consumer"]);
+        let mut r = req_ud(&["@world"]);
+        r.newrepo = true;
+        let c = Engine::resolve_loaded(&eco.build(), &r)
+            .conflict
+            .expect("deleted-repo VDB must have None priority and trigger D1 under -uD --newrepo");
+        assert_eq!(c.reason, ConflictReason::UseConflict);
+    }
+
+    // (8) Red-team Finding #3: when SAT replaces an installed VDB with a
+    //     `Binpkg` WITHOUT `-u` — both `-ek --newrepo` (VDB installed) and
+    //     `-k --newrepo` (VDB `[-ssl]` replaced by `Binpkg[+ssl]`) — D1 MUST
+    //     still fire for higher-priority same-version `lib-1.0::overlay`!
+    for (label, vdb_use, empty_tree) in [
+        ("emptytree-k-newrepo", &["ssl"][..], true),
+        ("vdb-use-mismatch-k-newrepo", &[][..], false),
+    ] {
+        let mut eco = EcoBuilder::new();
+        eco.add_repo_cfg("overlay", PathBuf::from("/nonexistent/repo/overlay"), 10);
+        eco.vdb("dev-libs/lib-1.0")
+            .repo_name("gentoo")
+            .iuse("+ssl")
+            .use_flags(vdb_use);
+        eco.repo("dev-libs/lib-1.0").iuse("+ssl");
+        eco.repo("dev-libs/lib-1.0")
+            .repo_name("overlay")
+            .iuse("ssl");
+        eco.binpkg("dev-libs/lib-1.0", 1)
+            .repo_name("gentoo")
+            .iuse("+ssl")
+            .use_flags(&["ssl"]);
+        eco.repo("app-misc/consumer-1.0")
+            .rdepend("dev-libs/lib[ssl]");
+        let mut r = req(&["app-misc/consumer"]);
+        r.usepkg = true;
+        r.newrepo = true;
+        r.empty_tree = empty_tree;
+        let c = Engine::resolve_loaded(&eco.build(), &r)
+            .conflict
+            .unwrap_or_else(|| panic!("{label}: expected D1 UseConflict for lib-1.0::overlay"));
+        assert_eq!(c.reason, ConflictReason::UseConflict, "{label}");
+    }
 }

@@ -516,3 +516,77 @@ fn d2_portage_cycle_breaker_ignores_already_relaxed_vdb_rdepend() {
         "expected USE=\"-extra\" breaker hint (not suppressed by already-relaxed VDB RDEPEND): {conflict:?}"
     );
 }
+
+#[test]
+fn d2_portage_shielded_rdepend_slot_op_omits_false_binpkg_hint() {
+    // Should Fix 2: running-root `sys-apps/portage` `RdependSlotOp` stays
+    // strictly unbreakable even as a binary package (`DAG-05`), so
+    // `find_available_binpkgs` must NOT emit a false `retry with -k/-g` hint
+    // when only `sys-apps/portage` has a binpkg available.
+    let mut eco = EcoBuilder::new();
+    eco.repo("sys-apps/portage-3.0.84")
+        .rdepend("dev-libs/portage-rt:=");
+    eco.binpkg("sys-apps/portage-3.0.84", 1)
+        .rdepend("dev-libs/portage-rt:=");
+    eco.repo("dev-libs/portage-rt-1.0")
+        .depend("sys-apps/portage");
+    let data = eco.build();
+
+    let plan = Engine::resolve_loaded(&data, &req(&["sys-apps/portage"]));
+    let conflict = plan
+        .conflict
+        .expect("expected Cycle on shielded portage RdependSlotOp");
+    assert_eq!(conflict.reason, ConflictReason::Cycle);
+    assert!(
+        !conflict
+            .hints
+            .iter()
+            .any(|h| h.contains("retry with -k/-g")),
+        "shielded portage RdependSlotOp must NOT emit false binpkg -k/-g hint: {:?}",
+        conflict.hints
+    );
+
+    // Retrying with `-k` confirms the cycle is genuinely NOT broken by portage's binpkg.
+    let mut r_k = req(&["sys-apps/portage"]);
+    r_k.usepkg = true;
+    let plan_k = Engine::resolve_loaded(&data, &r_k);
+    assert_eq!(
+        plan_k.conflict.as_ref().map(|c| c.reason),
+        Some(ConflictReason::Cycle),
+        "binpkg portage must still preserve shielded RdependSlotOp cycle"
+    );
+}
+
+#[test]
+fn dag_cycle_diag_binpkg_applies_profiles_updates_move_for_use_guard() {
+    // Nit 3: `cycle_diag::analyze_and_format_edge` applies `rewrite_dep_expr`
+    // (`profiles/updates`) on `Binpkg` `IDEPEND`/`RDEPEND` edges matching
+    // `Ebuild`, so moved dependencies retain their active `USE="..."` guard
+    // annotation instead of degrading to `(unconditional)`.
+    let mut eco = EcoBuilder::new();
+    eco.config.updates.entries.push(UpdateEntry::Move {
+        old: "dev-libs/old-dep".parse().unwrap(),
+        new: "dev-libs/new-dep".parse().unwrap(),
+    });
+    eco.repo("app-misc/bin-a-1.0")
+        .iuse("+extra")
+        .idepend("extra? ( dev-libs/new-dep )");
+    eco.binpkg("app-misc/bin-a-1.0", 1)
+        .iuse("+extra")
+        .use_flags(&["extra"])
+        .idepend("extra? ( dev-libs/old-dep )");
+    eco.repo("dev-libs/new-dep-1.0").depend("app-misc/bin-a");
+
+    let mut r = req(&["app-misc/bin-a"]);
+    r.usepkg = true;
+    let plan = Engine::resolve_loaded(&eco.build(), &r);
+    let conflict = plan.conflict.expect("expected IDEPEND <-> DEPEND cycle");
+    assert_eq!(conflict.reason, ConflictReason::Cycle);
+    assert!(
+        conflict
+            .explanation
+            .contains("app-misc/bin-a-1.0 --[IDEPEND, USE=\"extra\"]--> dev-libs/new-dep-1.0"),
+        "expected USE=\"extra\" guard on moved binpkg IDEPEND edge, got:\n{}",
+        conflict.explanation
+    );
+}

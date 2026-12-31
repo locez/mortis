@@ -1534,6 +1534,10 @@ fn newrepo_matches_binary_origin_after_repo_and_use_constraints() {
         let mut r = req(&[target]);
         r.newrepo = true;
         r.usepkg = true;
+        // Disable USE autounmask to verify fixed-USE SAT origin fallback
+        // (`overlay` has adjustable `-foo`, which under `--autounmask=y`
+        // triggers D1 Portage bug #350254 below).
+        r.autounmask.enabled = Some(false);
         let plan = Engine::resolve_loaded(&data, &r);
         assert!(plan.is_resolved(), "{:?}", plan.conflict);
         let action = plan
@@ -1544,6 +1548,15 @@ fn newrepo_matches_binary_origin_after_repo_and_use_constraints() {
         assert_eq!(action.kind, kind, "{target}");
         assert_eq!(action.repo.as_deref(), Some(repo));
     }
+    // Under default `--autounmask=y`, Portage bug #350254 refuses silently
+    // bypassing higher-priority same-version `pkg-1::overlay` solely due to `-foo`.
+    let mut r_au = req(&["app-misc/parent"]);
+    r_au.newrepo = true;
+    r_au.usepkg = true;
+    let c_au = Engine::resolve_loaded(&data, &r_au)
+        .conflict
+        .expect("default autounmask must refuse bypassing higher-priority pkg-1::overlay");
+    assert_eq!(c_au.reason, ConflictReason::UseConflict);
 }
 
 #[test]

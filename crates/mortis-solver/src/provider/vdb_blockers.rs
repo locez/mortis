@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use mortis_pms::{Blocker, Cpn, parse_dep_expr};
+use mortis_pms::{Blocker, Cpn, SlotDep, parse_dep_expr};
 use resolvo::{DenseIndex, SolvableId};
 
 use super::{CandidateMeta, PortageProvider, VdbReverseBlocker};
@@ -60,16 +60,27 @@ impl PortageProvider<'_> {
                 || (self.request.deep && self.vdb_within_deep_limit(kept_idx));
             // Exempt `kept_idx` from static `ProtectedSlot(vdb_idx)` ONLY when:
             // 1. `kept_idx` is unconditionally in SAT with active runtime deps
-            //    (root target in deep/emptytree scope, or already pulled by
-            //    Layer-3B `complete_graph_vdb_idxs` outside `--emptytree`), OR
+            //    (root target in deep/emptytree scope whose slot unconditionally
+            //    enters SAT — single known slot or explicit slot pin, NOT an
+            //    unslotted multi-slot root target where `encode.rs` only enters
+            //    the new slot — or already pulled by Layer-3B
+            //    `complete_graph_vdb_idxs` outside `--emptytree`), OR
             // 2. Same-CPN new-slot rebuild (`TRG-09`, `BLK-03`, `SOLVE-05`):
             //    `owner_meta` is a replacement slot of `vdb_cpn`,
             //    `--rebuild-if-new-slot=y`, `--complete-graph` is not disabled,
             //    `deep_in_scope`, AND `kept_idx` has a verified visible same-slot
             //    replacement accepting `owner_meta` (with Layer-3B `rdep_guard`
             //    always checking `blocked_vdb_idxs` post-solve as safety net).
-            let unconditionally_in_sat = (self.root_target_slots.contains(&kept_key)
-                && deep_in_scope)
+            let root_slot_unconditional = self.root_target_slots.contains(&kept_key)
+                && (self
+                    .known_slots
+                    .get(&kept_cpn)
+                    .is_some_and(|s| s.len() == 1)
+                    || self.root_positive_atoms.iter().any(|a| {
+                        a.cpn == kept_cpn
+                            && a.slot.as_ref().and_then(SlotDep::slot) == Some(kept_key.1.as_str())
+                    }));
+            let unconditionally_in_sat = (root_slot_unconditional && deep_in_scope)
                 || (!self.request.empty_tree
                     && self.soundness.complete_graph_vdb_idxs.contains(&kept_idx));
             let same_cpn_rebuildable_new_slot = deep_in_scope

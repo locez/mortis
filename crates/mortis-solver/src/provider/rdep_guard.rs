@@ -1,14 +1,16 @@
 //! Post-solve kept-VDB reverse-dependency integrity guard (`SOLVE-05`,
 //! Portage `depgraph._complete_graph`: `--complete-graph-if-new-ver=y`,
-//! `--complete-graph-if-new-use=y`, and D3 `complete_if_new_slot` gated on
-//! `--rebuild-if-new-slot=y`).
+//! `--complete-graph-if-new-use=y`, plus `blocked_vdb_idxs` coverage for
+//! mutually-exclusive new-slot installs paired with `vdb_blockers`).
 //!
 //! Whenever a solve plans an in-slot version, slot/subslot, USE/IUSE change,
-//! or (under `--rebuild-if-new-slot=y`) a brand-new slot install alongside an
-//! already-installed slot, scans kept installed VDB packages whose
-//! initially-VDB-satisfied runtime dependencies (`RDEPEND`/`IDEPEND`/`PDEPEND`)
-//! would become unsatisfied by the planned changes (including blocked old VDB
-//! slots) and returns their VDB indices so SAT pulls them into the solve graph.
+//! or blocks/uninstalls an installed VDB slot (including mutually-exclusive
+//! new-slot installs guarded via `vdb_blockers + blocked_vdb_idxs`;
+//! non-mutually-exclusive `:=` new-slot migration is handled by
+//! `subslot_bindings + track_new_slots`), scans kept installed VDB packages
+//! whose initially-VDB-satisfied runtime dependencies (`RDEPEND`/`IDEPEND`/`PDEPEND`)
+//! would become unsatisfied by the planned changes and returns their VDB
+//! indices so SAT pulls them into the solve graph.
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -29,15 +31,25 @@ struct SolutionSnapshot {
     merge_blockers: Vec<(Cpn, String, GroundedAtom)>,
 }
 
+struct PostSolveCheckCtx<'a> {
+    merge_metas: &'a [Rc<CandidateMeta>],
+    replaced_slots: &'a HashSet<(Cpn, String)>,
+    blocked_vdb_idxs: &'a HashSet<usize>,
+    full_complete_graph: bool,
+}
+
 impl PortageProvider<'_> {
     /// Returns installed VDB indices (and their newly broken runtime expressions)
     /// whose runtime dependencies would be broken by planned changes in `solution`
     /// (`SOLVE-05`, Portage `depgraph._complete_graph`).
     ///
-    /// Honors `request.complete_graph` and `rebuild_if_new_slot` (D3):
+    /// Honors `request.complete_graph`:
     /// - `Some(false)`: disables the complete-graph guard.
-    /// - `None`: Portage default (`complete_if_new_ver` + `complete_if_new_use`
-    ///   + `complete_if_new_slot` when `--rebuild-if-new-slot=y`).
+    /// - `None`: Portage default (`complete_if_new_ver`, `complete_if_new_use`,
+    ///   and `blocked_vdb_idxs`, with mutually-exclusive new-slot installs
+    ///   guarded by `vdb_blockers + blocked_vdb_idxs` and
+    ///   non-mutually-exclusive `:=` new-slot migration handled by
+    ///   `subslot_bindings + track_new_slots`).
     /// - `Some(true)`: scans all kept VDB packages even without changes.
     pub(super) fn find_broken_kept_vdb_deps(
         &self,
@@ -77,16 +89,6 @@ impl PortageProvider<'_> {
                     }
                     changed_pkgs.insert(self.universe.vdb.packages[vdb_idx].cpn.package.clone());
                 }
-            } else if self.rebuild_if_new_slot && !self.vdb_indices_for_cpn(&cpn).is_empty() {
-                // D3 (`SOLVE-05`, Portage `depgraph._complete_graph`
-                // `complete_if_new_slot`): brand-new slot installed alongside an
-                // already-installed slot (e.g. `libfoo:2` alongside `libfoo:1`).
-                for alias in self.universe.updates.reverse_move_aliases(&cpn) {
-                    changed_pkgs.insert(alias.package);
-                }
-                for &vi in self.vdb_indices_for_cpn(&cpn) {
-                    changed_pkgs.insert(self.universe.vdb.packages[vi].cpn.package.clone());
-                }
             }
         }
 
@@ -123,6 +125,12 @@ impl PortageProvider<'_> {
         }
 
         let cross_root = self.is_cross_root();
+        let check_ctx = PostSolveCheckCtx {
+            merge_metas: &merge_metas,
+            replaced_slots: &replaced_slots,
+            blocked_vdb_idxs: &blocked_vdb_idxs,
+            full_complete_graph,
+        };
         let mut broken = Vec::new();
         for (kept_idx, kept) in self.universe.vdb.packages.iter().enumerate() {
             // Under partial `--emptytree`, a kept guard only encoded previously
@@ -217,10 +225,7 @@ impl PortageProvider<'_> {
                 self.collect_broken_exprs_post_solve(
                     class,
                     &grounded,
-                    &merge_metas,
-                    &replaced_slots,
-                    &blocked_vdb_idxs,
-                    full_complete_graph,
+                    &check_ctx,
                     &mut broken_exprs,
                 );
             }
@@ -306,40 +311,22 @@ impl PortageProvider<'_> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn collect_broken_exprs_post_solve(
         &self,
         class: DepClass,
         exprs: &[GroundedExpr],
-        merge_metas: &[Rc<CandidateMeta>],
-        replaced_slots: &HashSet<(Cpn, String)>,
-        blocked_vdb_idxs: &HashSet<usize>,
-        full_complete_graph: bool,
+        ctx: &PostSolveCheckCtx<'_>,
         out: &mut Vec<(DepClass, GroundedExpr)>,
     ) {
         for expr in exprs {
             match expr {
                 GroundedExpr::AllOf(inner) => {
-                    self.collect_broken_exprs_post_solve(
-                        class,
-                        inner,
-                        merge_metas,
-                        replaced_slots,
-                        blocked_vdb_idxs,
-                        full_complete_graph,
-                        out,
-                    );
+                    self.collect_broken_exprs_post_solve(class, inner, ctx, out);
                 }
                 GroundedExpr::Atom(_) | GroundedExpr::AnyOf(_) => {
-                    let needs_check = full_complete_graph || self.is_expr_satisfied_in_vdb(expr);
-                    if needs_check
-                        && !self.is_expr_satisfied_post_solve(
-                            expr,
-                            merge_metas,
-                            replaced_slots,
-                            blocked_vdb_idxs,
-                        )
-                    {
+                    let needs_check =
+                        ctx.full_complete_graph || self.is_expr_satisfied_in_vdb(expr);
+                    if needs_check && !self.is_expr_satisfied_post_solve(expr, ctx) {
                         let pair = (class, expr.clone());
                         if !out.contains(&pair) {
                             out.push(pair);
@@ -353,36 +340,32 @@ impl PortageProvider<'_> {
     fn is_expr_satisfied_post_solve(
         &self,
         expr: &GroundedExpr,
-        merge_metas: &[Rc<CandidateMeta>],
-        replaced_slots: &HashSet<(Cpn, String)>,
-        blocked_vdb_idxs: &HashSet<usize>,
+        ctx: &PostSolveCheckCtx<'_>,
     ) -> bool {
         match expr {
             GroundedExpr::Atom(atom) => {
                 if atom.blocker.is_blocker() || self.is_grounded_provided(atom) {
                     return true;
                 }
-                if merge_metas
+                if ctx
+                    .merge_metas
                     .iter()
                     .any(|m| m.cpv.cpn() == atom.cpn && m.matches_atom(atom))
                 {
                     return true;
                 }
                 self.vdb_indices_for_cpn(&atom.cpn).iter().any(|&vi| {
-                    if blocked_vdb_idxs.contains(&vi) {
+                    if ctx.blocked_vdb_idxs.contains(&vi) {
                         return false;
                     }
                     let vm = self.cached_vdb_meta(vi);
-                    !replaced_slots.contains(&(vm.cpv.cpn(), vm.slot.slot.clone()))
+                    !ctx.replaced_slots
+                        .contains(&(vm.cpv.cpn(), vm.slot.slot.clone()))
                         && vm.matches_atom(atom)
                 })
             }
-            GroundedExpr::AllOf(v) => v.iter().all(|e| {
-                self.is_expr_satisfied_post_solve(e, merge_metas, replaced_slots, blocked_vdb_idxs)
-            }),
-            GroundedExpr::AnyOf(v) => v.iter().any(|e| {
-                self.is_expr_satisfied_post_solve(e, merge_metas, replaced_slots, blocked_vdb_idxs)
-            }),
+            GroundedExpr::AllOf(v) => v.iter().all(|e| self.is_expr_satisfied_post_solve(e, ctx)),
+            GroundedExpr::AnyOf(v) => v.iter().any(|e| self.is_expr_satisfied_post_solve(e, ctx)),
         }
     }
 }

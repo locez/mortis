@@ -8,6 +8,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use mortis_plan::{ActionKind, ConflictReason, ConflictReport};
 use mortis_pms::{DepAtom, DepExpr, parse_dep_expr};
 use mortis_store::cache::RepoPkg;
+use mortis_store::packages::BinpkgEntry;
 use mortis_store::use_eval::PkgMeta;
 
 use super::graph::tarjan_cyclic_sccs;
@@ -245,6 +246,22 @@ fn parse_repo_strict_ast(
     Some(expr)
 }
 
+fn parse_binpkg_strict_ast(
+    provider: &PortageProvider<'_>,
+    pkg: &BinpkgEntry,
+    kind: EdgeKind,
+) -> Option<DepExpr<DepAtom>> {
+    let raw = match kind {
+        EdgeKind::Idepend => pkg.idepend.as_str(),
+        EdgeKind::Rdepend | EdgeKind::RdependSlotOp => pkg.rdepend.as_str(),
+        _ => return None,
+    };
+    let mut expr = parse_dep_expr(raw).ok()?;
+    let pkg_repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
+    rewrite_dep_expr(provider.updates().for_repo(pkg_repo), &mut expr);
+    Some(expr)
+}
+
 /// Analyzes active USE guards for `edge` and returns `(formatted_line, single_flag_breakers)`.
 fn analyze_and_format_edge(
     provider: &PortageProvider<'_>,
@@ -274,15 +291,12 @@ fn analyze_and_format_edge(
             ),
             true,
         ),
-        (EdgeKind::Idepend, Some(SolvableEntry::Binpkg { binpkg_idx, .. })) => (
-            parse_dep_expr(&provider.universe().binpkgs.packages[*binpkg_idx].idepend).ok(),
-            false,
-        ),
-        (
-            EdgeKind::Rdepend | EdgeKind::RdependSlotOp,
-            Some(SolvableEntry::Binpkg { binpkg_idx, .. }),
-        ) => (
-            parse_dep_expr(&provider.universe().binpkgs.packages[*binpkg_idx].rdepend).ok(),
+        (kind, Some(SolvableEntry::Binpkg { binpkg_idx, .. })) => (
+            parse_binpkg_strict_ast(
+                provider,
+                &provider.universe().binpkgs.packages[*binpkg_idx],
+                kind,
+            ),
             false,
         ),
         _ => return uncond(),
@@ -509,15 +523,17 @@ fn find_available_binpkgs(provider: &PortageProvider<'_>, view: &SccView<'_>) ->
     let mut available = Vec::new();
     for &u in &view.ordered {
         let node = &view.nodes[u];
+        // A binary package relaxes `BDEPEND`/`DEPEND` and (for non-shielded
+        // packages) `RdependSlotOp`; running-root `sys-apps/portage`
+        // `RdependSlotOp` stays shielded even as a binpkg (`DAG-05`).
+        let binpkg_drops_edge = |kind: EdgeKind| {
+            matches!(kind, EdgeKind::Bdepend | EdgeKind::Depend)
+                || (kind == EdgeKind::RdependSlotOp && !view.toolchain.is_portage_rdep_shielded(u))
+        };
         let has_build = node.action.kind == ActionKind::Ebuild
-            && view.edges[u].iter().any(|e| {
-                e.active
-                    && view.pos.contains_key(&e.prereq)
-                    && matches!(
-                        e.kind,
-                        EdgeKind::Bdepend | EdgeKind::Depend | EdgeKind::RdependSlotOp
-                    )
-            });
+            && view.edges[u]
+                .iter()
+                .any(|e| e.active && view.pos.contains_key(&e.prereq) && binpkg_drops_edge(e.kind));
         let idxs = if has_build {
             provider.binpkg_indices_for_cpn(&node.cpn)
         } else {
@@ -537,12 +553,7 @@ fn find_available_binpkgs(provider: &PortageProvider<'_>, view: &SccView<'_>) ->
                 && meta.excluded.is_none()
         });
         if has_matching {
-            let non_build = view.local_edges_of(u, |e| {
-                !matches!(
-                    e.kind,
-                    EdgeKind::Bdepend | EdgeKind::Depend | EdgeKind::RdependSlotOp
-                )
-            });
+            let non_build = view.local_edges_of(u, |e| !binpkg_drops_edge(e.kind));
             if view.remaining_cyclic_nodes(u, non_build) < view.ordered.len() {
                 available.push(node.action.cpv.clone());
             }

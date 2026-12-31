@@ -101,10 +101,12 @@ impl PortageProvider<'_> {
         }
         let child_cpn = child.cpv.cpn();
         let rep_exprs = self.replacement_dep_exprs_for_cpn(&rep, &child_cpn);
-        if rep_exprs.is_empty() {
-            return true;
-        }
-        exprs_accept_new_child(&rep_exprs, &child_cpn, child)
+        // Accept whenever `rep` has no conflict with `child` (whether `rep`
+        // still depends on `child_cpn` or dropped/USE-gated it off — avoiding
+        // false negatives when `replacement_dep_exprs_for_cpn`'s substring
+        // prefilter matches an unrelated package like `zlib` for `lib`, while
+        // still failing closed on `|| ( <incompatible dep> missing-alt )`).
+        !scan_accept_new_child(&rep_exprs, &child_cpn, child).rejected
     }
 
     fn best_parent_replacement(&self, parent_meta: &CandidateMeta) -> Option<ReplacementParent> {
@@ -358,8 +360,7 @@ impl PortageProvider<'_> {
                 && let Some(rep) = self.best_parent_replacement(&other_meta)
             {
                 let rep_exprs = self.replacement_dep_exprs_for_cpn(&rep, dep_cpn);
-                if !rep_exprs.is_empty() && !exprs_accept_new_child(&rep_exprs, dep_cpn, new_child)
-                {
+                if scan_accept_new_child(&rep_exprs, dep_cpn, new_child).rejected {
                     pins_old = true;
                 }
             }
@@ -466,63 +467,75 @@ impl PortageProvider<'_> {
     }
 }
 
+#[derive(Default)]
+struct AcceptScan {
+    matched: bool,
+    rejected: bool,
+    saw_pos: bool,
+}
+
 fn exprs_accept_new_child(
     exprs: &[GroundedExpr],
     dep_cpn: &Cpn,
     new_child: &CandidateMeta,
 ) -> bool {
-    let (matched, rejected) = scan_accept_new_child(exprs, dep_cpn, new_child);
-    matched && !rejected
+    let scan = scan_accept_new_child(exprs, dep_cpn, new_child);
+    scan.matched && !scan.rejected
 }
 
 fn scan_accept_new_child(
     exprs: &[GroundedExpr],
     dep_cpn: &Cpn,
     new_child: &CandidateMeta,
-) -> (bool, bool) {
-    let mut matched = false;
-    let mut rejected = false;
+) -> AcceptScan {
+    let mut acc = AcceptScan::default();
     for expr in exprs {
         match expr {
             GroundedExpr::Atom(a) if a.cpn == *dep_cpn => {
                 if a.blocker.is_blocker() {
                     if new_child.matches_atom(a) {
-                        rejected = true;
+                        acc.rejected = true;
                     }
-                } else if new_child.matches_atom(a) {
-                    matched = true;
                 } else {
-                    rejected = true;
+                    acc.saw_pos = true;
+                    if new_child.matches_atom(a) {
+                        acc.matched = true;
+                    } else {
+                        acc.rejected = true;
+                    }
                 }
             }
             GroundedExpr::Atom(_) => {}
             GroundedExpr::AllOf(v) => {
-                let (m, r) = scan_accept_new_child(v, dep_cpn, new_child);
-                matched |= m;
-                rejected |= r;
+                let s = scan_accept_new_child(v, dep_cpn, new_child);
+                acc.matched |= s.matched;
+                acc.rejected |= s.rejected;
+                acc.saw_pos |= s.saw_pos;
             }
             GroundedExpr::AnyOf(branches) => {
                 let mut any_branch_matched = false;
                 let mut all_branches_rejected = !branches.is_empty();
+                let mut any_branch_saw_pos = false;
                 for br in branches {
-                    let (m, r) =
-                        scan_accept_new_child(std::slice::from_ref(br), dep_cpn, new_child);
-                    if m && !r {
+                    let s = scan_accept_new_child(std::slice::from_ref(br), dep_cpn, new_child);
+                    if s.matched && !s.rejected {
                         any_branch_matched = true;
                     }
-                    if !r {
+                    if !s.rejected {
                         all_branches_rejected = false;
                     }
+                    any_branch_saw_pos |= s.saw_pos;
                 }
+                acc.saw_pos |= any_branch_saw_pos;
                 if any_branch_matched {
-                    matched = true;
-                } else if all_branches_rejected {
-                    rejected = true;
+                    acc.matched = true;
+                } else if all_branches_rejected || any_branch_saw_pos {
+                    acc.rejected = true;
                 }
             }
         }
     }
-    (matched, rejected)
+    acc
 }
 
 fn exprs_pin_old_slot(

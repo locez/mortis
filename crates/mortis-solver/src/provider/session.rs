@@ -394,11 +394,38 @@ impl<'a> SolveEnv<'a> {
         }
         let vdb = &self.universe.vdb.packages[vdb_idx];
         let (eff_cpv, eff_slot) = self.universe.effective_vdb_cpv_slot(vdb_idx);
-        let eb_slot = self.same_cpv_visible_slot_env(&eff_cpv, &vdb.repo)?;
+        let vis_ctx = self.visibility_ctx();
+        let eb_slot = self.same_cpv_visible_slot_with(&eff_cpv, &vdb.repo, |ri| {
+            let pkg = &self.universe.repos.packages[ri];
+            let pm = PkgMeta::from(pkg);
+            let eff_use = self.universe.evaluator.eval_use(&pm);
+            eval_visibility(
+                &vis_ctx,
+                VisibilityTarget::Ebuild(EbuildVisibilityInput {
+                    pkg,
+                    pkg_meta: pm,
+                    iuse_effective: &eff_use.iuse_effective,
+                    enabled: &eff_use.enabled,
+                }),
+                VisibilityMode::Sat,
+            )
+            .into_parts()
+            .0
+            .is_none()
+        })?;
         (eb_slot.slot != eff_slot.slot).then_some(eb_slot.slot)
     }
 
-    fn same_cpv_visible_slot_env(&self, cpv: &Cpv, installed_repo: &str) -> Option<Slot> {
+    /// Returns the `Slot` of the equivalent repository ebuild with the exact
+    /// same CPV as `cpv` (preferring `installed_repo`), checking visibility via
+    /// `is_visible(repo_idx)` (`TRG-05`, Portage `depgraph._changed_slot` ->
+    /// `_equiv_ebuild`).
+    pub(super) fn same_cpv_visible_slot_with(
+        &self,
+        cpv: &Cpv,
+        installed_repo: &str,
+        mut is_visible: impl FnMut(usize) -> bool,
+    ) -> Option<Slot> {
         let cpn = cpv.cpn();
         if self.request.usepkgonly {
             let repo_opt = (!installed_repo.is_empty()).then_some(installed_repo);
@@ -410,27 +437,10 @@ impl<'a> SolveEnv<'a> {
                 .map(|eb| eb.slot.clone());
         }
         let idxs = self.universe.repos.by_cpn.get(&cpn)?;
-        let vis_ctx = self.visibility_ctx();
         let mut fallback: Option<Slot> = None;
         for &ri in idxs {
             let pkg = &self.universe.repos.packages[ri];
-            if pkg.cpv != *cpv {
-                continue;
-            }
-            let pm = PkgMeta::from(pkg);
-            let eff_use = self.universe.evaluator.eval_use(&pm);
-            let (excluded, _) = eval_visibility(
-                &vis_ctx,
-                VisibilityTarget::Ebuild(EbuildVisibilityInput {
-                    pkg,
-                    pkg_meta: pm,
-                    iuse_effective: &eff_use.iuse_effective,
-                    enabled: &eff_use.enabled,
-                }),
-                VisibilityMode::Sat,
-            )
-            .into_parts();
-            if excluded.is_some() {
+            if pkg.cpv != *cpv || !is_visible(ri) {
                 continue;
             }
             if !installed_repo.is_empty() && pkg.repo == installed_repo {

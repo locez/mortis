@@ -207,29 +207,9 @@ impl<'a> PortageProvider<'a> {
     /// same CPV as `cpv` (preferring `installed_repo`) (`TRG-05`, Portage
     /// `depgraph._changed_slot` -> `_equiv_ebuild`).
     pub(super) fn same_cpv_visible_slot(&self, cpv: &Cpv, installed_repo: &str) -> Option<Slot> {
-        let cpn = cpv.cpn();
-        if self.request.usepkgonly {
-            let repo_opt = (!installed_repo.is_empty()).then_some(installed_repo);
-            return self
-                .universe
-                .repos
-                .find(cpv, repo_opt)
-                .or_else(|| self.universe.repos.find(cpv, None))
-                .map(|eb| eb.slot.clone());
-        }
-        let mut fallback: Option<Slot> = None;
-        for (_, m) in self.visible_repo_candidates(&cpn, None) {
-            if m.cpv != *cpv {
-                continue;
-            }
-            if !installed_repo.is_empty() && m.repo == installed_repo {
-                return Some(m.slot.clone());
-            }
-            if fallback.is_none() {
-                fallback = Some(m.slot.clone());
-            }
-        }
-        fallback
+        self.same_cpv_visible_slot_with(cpv, installed_repo, |ri| {
+            self.cached_repo_meta(ri).excluded.is_none()
+        })
     }
 
     /// Under `--changed-slot`, returns the target new main slot if installed

@@ -227,6 +227,18 @@ impl VdbDisposition {
         )
     }
 
+    /// Returns `true` when `TRG-02` (`exact_origin`, `--newrepo`) is active on
+    /// this VDB.
+    pub(crate) const fn prefers_exact_origin(&self) -> bool {
+        matches!(
+            self,
+            Self::PreferReplacement {
+                exact_origin: Some(_),
+                ..
+            }
+        )
+    }
+
     /// Returns `true` when `TRG-08` (`rebuilt_binpkg`) is active on this VDB.
     pub(crate) const fn prefers_rebuilt_binpkg(&self) -> bool {
         matches!(

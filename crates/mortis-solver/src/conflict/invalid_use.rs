@@ -30,10 +30,21 @@ use resolvo::SolvableId;
 use super::checks::{detect_cross_atom_use_contradiction, verify_merged_use_changes};
 use super::fixability::inject_sibling_use_contradictions;
 use super::gaps::{FixPlan, FixResult, and_results, inspect_repo_pkg_gaps};
-use super::invalid_use_checks::{direct_deps_and_blockers_ok, has_kept_vdb_holdback};
 use super::{ConflictAcc, finalize_conflict_report};
+use crate::intern::SolvableEntry;
 use crate::model::{DepClass, GroundedAtom, GroundedUseDep};
 use crate::provider::{CandidateMeta, PortageProvider, SolveOutput};
+
+pub(super) struct InvalidUseCtx<'a> {
+    pub(super) provider: &'a PortageProvider<'a>,
+    pub(super) selected_by_slot: HashMap<(Cpn, String), (SolvableId, Rc<CandidateMeta>)>,
+    pub(super) selected_by_cpn: HashMap<Cpn, Vec<(SolvableId, Rc<CandidateMeta>)>>,
+    pub(super) active_pos_atoms: Vec<(Option<SolvableId>, String, GroundedAtom)>,
+    pub(super) active_blockers: Vec<(SolvableId, GroundedAtom)>,
+    pub(super) active_use_atoms: Vec<GroundedAtom>,
+    pub(super) resolved_deps: &'a HashMap<SolvableId, Vec<(DepClass, GroundedAtom)>>,
+    pub(super) probe_policy: EffectiveAutounmaskPolicy,
+}
 
 struct InvalidUseHit {
     cpn: Cpn,
@@ -132,18 +143,70 @@ pub(crate) fn check_invalid_use_downgrade_guard(
         use_disabled_by_flag: false,
     };
 
+    let ctx = InvalidUseCtx {
+        provider,
+        selected_by_slot,
+        selected_by_cpn,
+        active_pos_atoms,
+        active_blockers,
+        active_use_atoms,
+        resolved_deps: &solved.resolved_deps,
+        probe_policy,
+    };
+
     let mut hits: Vec<InvalidUseHit> = Vec::new();
     for key in &sorted_slots {
-        let (sid, cur_meta) = &selected_by_slot[key];
-        if cur_meta.is_vdb && !cur_meta.vdb_disposition.prefers_upgrade_ver() {
+        let (sid, cur_meta) = &ctx.selected_by_slot[key];
+        let (cpn, slot) = key;
+        let allow_higher_ver = !cur_meta.is_vdb || cur_meta.vdb_disposition.prefers_upgrade_ver();
+        // Portage bug #350254 (`_wrapped_select_pkg_highest_available_imp`) +
+        // `RANK-01`:
+        // - Unbuilt `Ebuild`: higher-priority same-version repo ebuild always
+        //   outranks a lower-priority ebuild.
+        // - `Binpkg`: same-version repo switch applies whenever `--newrepo` is
+        //   enabled (without `--newrepo`, `is_binpkg DESC` beats `repo_priority DESC`;
+        //   matches Portage `not pkg.installed` when SAT selected a binpkg,
+        //   including `-ek --newrepo` and VDB replaced by binpkg without `-u`).
+        // - Installed `Vdb`: same-version repo switch applies ONLY under
+        //   `-u --newrepo` when the VDB is in update/newrepo scope.
+        let allow_same_ver_repo = if cur_meta.is_vdb {
+            provider.request.update
+                && provider.request.newrepo
+                && (cur_meta.vdb_disposition.prefers_exact_origin()
+                    || cur_meta.vdb_disposition.prefers_upgrade_ver())
+        } else if cur_meta.is_binpkg {
+            provider.request.newrepo
+        } else {
+            true
+        };
+        if !allow_higher_ver && !allow_same_ver_repo {
             continue;
         }
-        let (cpn, slot) = key;
+        // Source-repository priority for same-version repo-priority comparison
+        // (Portage bug #350254): `Binpkg::repo_priority` holds binrepo priority
+        // (`0` for local, `binrepo_priorities` for remote), and a `Vdb` from a
+        // deleted/unconfigured repo has `None` priority (never `0`), so look up
+        // `universe.repo_priorities` directly for built candidates.
+        let cur_source_prio = if cur_meta.is_vdb || cur_meta.is_binpkg {
+            provider
+                .universe()
+                .repo_priorities
+                .get(&cur_meta.repo)
+                .copied()
+        } else {
+            Some(cur_meta.repo_priority)
+        };
 
-        // Gather higher-version visible unbuilt repo ebuilds in the SAME `(cpn, slot)`.
+        // Gather higher-version (or same-version higher-priority repo) visible
+        // unbuilt repo ebuilds in the SAME `(cpn, slot)`.
         let mut higher: Vec<(usize, Rc<CandidateMeta>)> = provider
             .visible_repo_candidates(cpn, Some(slot))
-            .filter(|(_, m)| m.cpv.version > cur_meta.cpv.version)
+            .filter(|(_, m)| {
+                (allow_higher_ver && m.cpv.version > cur_meta.cpv.version)
+                    || (allow_same_ver_repo
+                        && m.cpv.version == cur_meta.cpv.version
+                        && cur_source_prio.is_none_or(|cp| m.repo_priority > cp))
+            })
             .collect();
         if higher.is_empty() {
             continue;
@@ -157,7 +220,8 @@ pub(crate) fn check_invalid_use_downgrade_guard(
         });
 
         // Collect active positive atoms constraining this selected `(cpn, slot)`.
-        let slot_atoms: Vec<(&str, &GroundedAtom)> = active_pos_atoms
+        let slot_atoms: Vec<(Option<SolvableId>, &str, &GroundedAtom)> = ctx
+            .active_pos_atoms
             .iter()
             .filter(|(psid, _, atom)| {
                 if *psid == Some(*sid) || atom.cpn != *cpn || !cur_meta.matches_atom(atom) {
@@ -165,7 +229,7 @@ pub(crate) fn check_invalid_use_downgrade_guard(
                 }
                 // Skip unslotted atoms already satisfied by another selected slot.
                 if atom.slot.as_ref().and_then(SlotDep::slot).is_none()
-                    && selected_by_cpn.get(cpn).is_some_and(|list| {
+                    && ctx.selected_by_cpn.get(cpn).is_some_and(|list| {
                         list.iter()
                             .any(|(osid, om)| *osid != *sid && om.matches_atom(atom))
                     })
@@ -174,45 +238,27 @@ pub(crate) fn check_invalid_use_downgrade_guard(
                 }
                 true
             })
-            .map(|(_, label, atom)| (label.as_str(), atom))
+            .map(|(psid, label, atom)| (*psid, label.as_str(), atom))
             .collect();
         if slot_atoms.is_empty() {
             continue;
         }
 
+        // Check sibling-USE consistency per candidate BEFORE breaking so if a
+        // highest candidate `H_high` collides with a sibling constraint (e.g.
+        // unrestricted `>=pkg-2.0 flag`), a compatible lower candidate `H_mid`
+        // still gets evaluated.
         for (repo_idx, h_meta) in higher {
-            if let Some(hit) = evaluate_higher_candidate(
-                provider,
-                *sid,
-                cur_meta,
-                repo_idx,
-                &h_meta,
-                &slot_atoms,
-                &selected_by_slot,
-                &selected_by_cpn,
-                &active_pos_atoms,
-                &active_blockers,
-                &solved.resolved_deps,
-                probe_policy,
-            ) {
+            if let Some(hit) =
+                ctx.evaluate_higher_candidate(*sid, cur_meta, repo_idx, &h_meta, &slot_atoms)
+                && ctx.hit_is_sibling_consistent(&hit.plan)
+            {
                 hits.push(hit);
                 break;
             }
         }
     }
 
-    if hits.is_empty() {
-        return Ok(());
-    }
-
-    // Per-hit sibling-USE contradiction filtering: discard any hit whose
-    // proposed `package.use` flips contradict an active sibling USE constraint
-    // (or fail merged `REQUIRED_USE`/license/attr re-verification) BEFORE
-    // combining hits, so one contradictory hit can neither wipe out unrelated
-    // valid hits nor emit a bogus `SkippedUpdate` advising an impossible edit.
-    hits.retain(|hit| {
-        hit_is_sibling_consistent(provider, &active_use_atoms, &hit.plan, probe_policy)
-    });
     if hits.is_empty() {
         return Ok(());
     }
@@ -227,11 +273,21 @@ pub(crate) fn check_invalid_use_downgrade_guard(
         let mut results = Vec::with_capacity(hits.len());
         for hit in &hits {
             let h_atom = format!("={}", hit.h_meta.cpv);
-            acc.summary_subjects.insert(h_atom.clone());
+            let same_ver = hit.h_meta.cpv == hit.cur_meta.cpv;
+            let h_label = if same_ver && !hit.h_meta.repo.is_empty() {
+                format!("{h_atom}::{}", hit.h_meta.repo)
+            } else {
+                h_atom.clone()
+            };
+            let cur_label = if same_ver && !hit.cur_meta.repo.is_empty() {
+                format!("={}::{}", hit.cur_meta.cpv, hit.cur_meta.repo)
+            } else {
+                format!("={}", hit.cur_meta.cpv)
+            };
+            acc.summary_subjects.insert(h_atom);
             let parents_str: Vec<&str> = hit.parents.iter().map(String::as_str).collect();
             explanation_lines.push(format!(
-                "Refusing silent downgrade from {h_atom} to ={} in {}:{} (blocked solely by USE config [{}]; required by {} via {})",
-                hit.cur_meta.cpv,
+                "Refusing silent downgrade from {h_label} to {cur_label} in {}:{} (blocked solely by USE config [{}]; required by {} via {})",
                 hit.cpn,
                 hit.slot,
                 hit.flags.join(" "),
@@ -250,7 +306,7 @@ pub(crate) fn check_invalid_use_downgrade_guard(
                 diag_plan,
             } => (diag_plan, has_conjunctive_unfixable, withheld_license),
         };
-        inject_sibling_use_contradictions(provider, &active_use_atoms, &mut plan);
+        inject_sibling_use_contradictions(provider, &ctx.active_use_atoms, &mut plan);
         let raw_explanation = explanation_lines.join("\n");
         let report = finalize_conflict_report(
             provider,
@@ -275,6 +331,7 @@ pub(crate) fn check_invalid_use_downgrade_guard(
         return Ok(());
     }
 
+    drop(ctx);
     let withheld_by = if !policy.enabled {
         "--autounmask=n"
     } else if provider.request.binpkg_respect_use == Some(true) {
@@ -287,6 +344,11 @@ pub(crate) fn check_invalid_use_downgrade_guard(
     for hit in hits {
         let flags_str = hit.flags.join(" ");
         let parents_joined = hit.parents.into_iter().collect::<Vec<_>>().join(", ");
+        let h_label = if hit.h_meta.cpv == hit.cur_meta.cpv && !hit.h_meta.repo.is_empty() {
+            format!("={}::{}", hit.h_meta.cpv, hit.h_meta.repo)
+        } else {
+            format!("={}", hit.h_meta.cpv)
+        };
         solved.invalid_use_skipped.push(SkippedUpdate {
             cp_slot: format!("{}:{}", hit.cpn, hit.slot),
             selected: hit.cur_meta.cpv.to_string(),
@@ -295,186 +357,172 @@ pub(crate) fn check_invalid_use_downgrade_guard(
                 "higher version skipped solely due to USE configuration ({withheld_by}); set {flags_str} in package.use"
             ),
             required_atom: hit.failed_atoms.into_iter().next(),
-            candidates: vec![format!(
-                "={} {} (required by {})",
-                hit.h_meta.cpv, flags_str, parents_joined
-            )],
+            candidates: vec![format!("{h_label} {flags_str} (required by {parents_joined})")],
         });
     }
     Ok(())
 }
 
-fn hit_is_sibling_consistent(
-    provider: &PortageProvider<'_>,
-    active_use_atoms: &[GroundedAtom],
-    hit_plan: &FixPlan,
-    probe_policy: EffectiveAutounmaskPolicy,
-) -> bool {
-    let mut plan = hit_plan.clone();
-    inject_sibling_use_contradictions(provider, active_use_atoms, &mut plan);
-    let raw_changes: Vec<ConfigChange> = plan.fixes.iter().map(|f| f.change.clone()).collect();
-    let Ok(normalized) = normalize_config_changes(raw_changes) else {
-        return false;
-    };
-    if normalized.is_empty()
-        || !normalized
-            .iter()
-            .all(|c| matches!(c, ConfigChange::Use { .. }))
-    {
-        return false;
+impl InvalidUseCtx<'_> {
+    fn hit_is_sibling_consistent(&self, hit_plan: &FixPlan) -> bool {
+        let mut plan = hit_plan.clone();
+        inject_sibling_use_contradictions(self.provider, &self.active_use_atoms, &mut plan);
+        let raw_changes: Vec<ConfigChange> = plan.fixes.iter().map(|f| f.change.clone()).collect();
+        let Ok(normalized) = normalize_config_changes(raw_changes) else {
+            return false;
+        };
+        if normalized.is_empty()
+            || !normalized
+                .iter()
+                .all(|c| matches!(c, ConfigChange::Use { .. }))
+        {
+            return false;
+        }
+        if detect_cross_atom_use_contradiction(
+            self.provider,
+            &plan.fixes,
+            &plan.locked_use_constraints,
+            &normalized,
+        )
+        .is_some()
+        {
+            return false;
+        }
+        verify_merged_use_changes(self.provider, &plan.fixes, &normalized, self.probe_policy)
+            .is_none()
     }
-    if detect_cross_atom_use_contradiction(
-        provider,
-        &plan.fixes,
-        &plan.locked_use_constraints,
-        &normalized,
-    )
-    .is_some()
-    {
-        return false;
-    }
-    verify_merged_use_changes(provider, &plan.fixes, &normalized, probe_policy).is_none()
-}
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_higher_candidate(
-    provider: &PortageProvider<'_>,
-    cur_sid: SolvableId,
-    cur_meta: &Rc<CandidateMeta>,
-    repo_idx: usize,
-    h_meta: &Rc<CandidateMeta>,
-    slot_atoms: &[(&str, &GroundedAtom)],
-    selected_by_slot: &HashMap<(Cpn, String), (SolvableId, Rc<CandidateMeta>)>,
-    selected_by_cpn: &HashMap<Cpn, Vec<(SolvableId, Rc<CandidateMeta>)>>,
-    active_pos_atoms: &[(Option<SolvableId>, String, GroundedAtom)],
-    active_blockers: &[(SolvableId, GroundedAtom)],
-    resolved_deps: &HashMap<SolvableId, Vec<(DepClass, GroundedAtom)>>,
-    probe_policy: EffectiveAutounmaskPolicy,
-) -> Option<InvalidUseHit> {
-    let mut failed_atoms: Vec<String> = Vec::new();
-    let mut parents: BTreeSet<String> = BTreeSet::new();
-    let mut all_use_deps: Vec<GroundedUseDep> = Vec::new();
+    fn evaluate_higher_candidate(
+        &self,
+        cur_sid: SolvableId,
+        cur_meta: &Rc<CandidateMeta>,
+        repo_idx: usize,
+        h_meta: &Rc<CandidateMeta>,
+        slot_atoms: &[(Option<SolvableId>, &str, &GroundedAtom)],
+    ) -> Option<InvalidUseHit> {
+        let mut failed_atoms: Vec<String> = Vec::new();
+        let mut parents: BTreeSet<String> = BTreeSet::new();
+        let mut all_use_deps: Vec<GroundedUseDep> = Vec::new();
+        let mut subslot_vdb_parents: Vec<usize> = Vec::new();
+        let cur_slot = cur_meta.slot.slot.as_str();
 
-    for &(parent_label, atom) in slot_atoms {
-        // Must match `H` on version, slot/sub-slot, and repository pins.
-        if !h_meta.matches_atom_ignoring_use(atom) {
+        for &(parent_sid, parent_label, atom) in slot_atoms {
+            // Must match `H` on version, slot/sub-slot, and repository pins.
+            // Exception: a bound `:=` sub-slot atom from a kept selected `Vdb`
+            // consumer on the same main slot is checked ignoring its bound
+            // sub-slot here and verified rebuildable onto `h_post_meta` below.
+            if !h_meta.matches_atom_ignoring_use(atom) {
+                if let Some(psid) = parent_sid
+                    && let SolvableEntry::Vdb { vdb_idx, .. } = self.provider.solvable_entry(psid)
+                    && let Some(SlotDep::SlotSubslotEqual(dep_slot, _)) = &atom.slot
+                    && dep_slot == cur_slot
+                {
+                    let mut stripped = atom.clone();
+                    stripped.slot = Some(SlotDep::Exact(dep_slot.clone(), None));
+                    if !h_meta.matches_atom_ignoring_use(&stripped) {
+                        return None;
+                    }
+                    if !subslot_vdb_parents.contains(&vdb_idx) {
+                        subslot_vdb_parents.push(vdb_idx);
+                    }
+                } else {
+                    return None;
+                }
+            }
+            all_use_deps.extend(atom.use_deps.iter().cloned());
+            if !atom.matches_use(&h_meta.eff_use.iuse_effective, &h_meta.eff_use.enabled) {
+                let s = atom.to_string();
+                if !failed_atoms.contains(&s) {
+                    failed_atoms.push(s);
+                }
+                parents.insert(parent_label.to_owned());
+            }
+        }
+        if failed_atoms.is_empty() {
             return None;
         }
-        all_use_deps.extend(atom.use_deps.iter().cloned());
-        if !atom.matches_use(&h_meta.eff_use.iuse_effective, &h_meta.eff_use.enabled) {
-            let s = atom.to_string();
-            if !failed_atoms.contains(&s) {
-                failed_atoms.push(s);
-            }
-            parents.insert(parent_label.to_owned());
+
+        let use_reason = format!("required by {}", failed_atoms.join(", "));
+        let FixResult::Fixable(plan) = inspect_repo_pkg_gaps(
+            self.provider,
+            repo_idx,
+            &all_use_deps,
+            None,
+            Some(use_reason),
+            None,
+            self.probe_policy,
+        ) else {
+            return None;
+        };
+        if plan.fixes.is_empty()
+            || !plan.withheld_licenses.is_empty()
+            || !plan
+                .fixes
+                .iter()
+                .all(|f| matches!(f.change, ConfigChange::Use { .. }))
+        {
+            return None;
         }
-    }
-    if failed_atoms.is_empty() {
-        return None;
-    }
 
-    let use_reason = format!("required by {}", failed_atoms.join(", "));
-    let FixResult::Fixable(plan) = inspect_repo_pkg_gaps(
-        provider,
-        repo_idx,
-        &all_use_deps,
-        None,
-        Some(use_reason),
-        None,
-        probe_policy,
-    ) else {
-        return None;
-    };
-    if plan.fixes.is_empty()
-        || !plan.withheld_licenses.is_empty()
-        || !plan
-            .fixes
-            .iter()
-            .all(|f| matches!(f.change, ConfigChange::Use { .. }))
-    {
-        return None;
-    }
-
-    let mut post_enabled = h_meta.eff_use.enabled.clone();
-    let mut flags_set: BTreeSet<String> = BTreeSet::new();
-    for f in &plan.fixes {
-        if let ConfigChange::Use { flags, .. } = &f.change {
-            for flag in flags {
-                flags_set.insert(flag.clone());
-                if let Some(neg) = flag.strip_prefix('-') {
-                    post_enabled.remove(neg);
-                } else {
-                    post_enabled.insert(flag.strip_prefix('+').unwrap_or(flag).to_owned());
+        let mut post_enabled = h_meta.eff_use.enabled.clone();
+        let mut flags_set: BTreeSet<String> = BTreeSet::new();
+        for f in &plan.fixes {
+            if let ConfigChange::Use { flags, .. } = &f.change {
+                for flag in flags {
+                    flags_set.insert(flag.clone());
+                    if let Some(neg) = flag.strip_prefix('-') {
+                        post_enabled.remove(neg);
+                    } else {
+                        post_enabled.insert(flag.strip_prefix('+').unwrap_or(flag).to_owned());
+                    }
                 }
             }
         }
-    }
-    if !slot_atoms
-        .iter()
-        .all(|(_, a)| a.matches_use(&h_meta.eff_use.iuse_effective, &post_enabled))
-    {
-        return None;
-    }
-
-    let mut h_post_meta = (**h_meta).clone();
-    h_post_meta.eff_use.enabled = post_enabled;
-
-    let cpn = h_post_meta.cpv.cpn();
-    let slot = h_post_meta.slot.slot.clone();
-
-    // 1. Active reverse blockers from selected solvables and kept VDB packages.
-    if active_blockers
-        .iter()
-        .any(|(bsid, b)| *bsid != cur_sid && h_post_meta.matches_atom(b))
-    {
-        return None;
-    }
-    if let Some(revs) = provider.vdb_reverse_blockers.get(&cpn) {
-        for rev in revs {
-            let vm = provider.cached_vdb_meta(rev.vdb_idx);
-            let vkey = (vm.cpv.cpn(), vm.slot.slot.clone());
-            if vkey.0 == cpn && vkey.1 == slot {
-                continue;
-            }
-            let replaced = selected_by_slot.get(&vkey).is_some_and(|(_, m)| !m.is_vdb);
-            if !replaced && h_post_meta.matches_atom(&rev.atom) {
-                return None;
-            }
+        if !slot_atoms
+            .iter()
+            .all(|(_, _, a)| a.matches_use(&h_meta.eff_use.iuse_effective, &post_enabled))
+        {
+            return None;
         }
-    }
 
-    // 2. Kept-VDB sub-slot holdbacks and non-USE kept-VDB reverse constraints.
-    if has_kept_vdb_holdback(
-        provider,
-        cur_meta,
-        &h_post_meta,
-        selected_by_slot,
-        resolved_deps,
-    ) {
-        return None;
-    }
+        let mut h_post_meta = (**h_meta).clone();
+        h_post_meta.eff_use.enabled = post_enabled;
 
-    // 3. Direct dependencies (incl. `BROOT`) and forward blockers of `H` under `post_enabled`.
-    if !direct_deps_and_blockers_ok(
-        provider,
-        repo_idx,
-        cur_sid,
-        &h_post_meta,
-        selected_by_slot,
-        selected_by_cpn,
-        active_pos_atoms,
-    ) {
-        return None;
-    }
+        if subslot_vdb_parents.iter().any(|&vdb_idx| {
+            !self
+                .provider
+                .vdb_replacement_accepts_candidate(vdb_idx, &h_post_meta)
+        }) {
+            return None;
+        }
 
-    Some(InvalidUseHit {
-        cpn,
-        slot,
-        cur_meta: Rc::clone(cur_meta),
-        h_meta: Rc::clone(h_meta),
-        plan,
-        flags: flags_set.into_iter().collect(),
-        failed_atoms,
-        parents,
-    })
+        let cpn = h_post_meta.cpv.cpn();
+        let slot = h_post_meta.slot.slot.clone();
+
+        // 1. Active reverse blockers from selected solvables and kept VDB packages.
+        if self.is_blocked_by_active_or_vdb(cur_sid, &h_post_meta, &h_post_meta) {
+            return None;
+        }
+
+        // 2. Kept-VDB sub-slot holdbacks and non-USE kept-VDB reverse constraints.
+        if self.has_kept_vdb_holdback(cur_meta, &h_post_meta) {
+            return None;
+        }
+
+        // 3. Direct dependencies (incl. `BROOT`) and forward blockers of `H` under `post_enabled`.
+        if !self.direct_deps_and_blockers_ok(repo_idx, cur_sid, &h_post_meta) {
+            return None;
+        }
+
+        Some(InvalidUseHit {
+            cpn,
+            slot,
+            cur_meta: Rc::clone(cur_meta),
+            h_meta: Rc::clone(h_meta),
+            plan,
+            flags: flags_set.into_iter().collect(),
+            failed_atoms,
+            parents,
+        })
+    }
 }
