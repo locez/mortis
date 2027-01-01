@@ -578,6 +578,7 @@ impl BuildRunner for PortageBuildRunner {
                 .await
             {
                 Ok(p) => p,
+                Err(err @ ExecError::Aborted(_)) => return Err(err),
                 Err(err) => {
                     let fail_log = match &err {
                         ExecError::Build(fail) => fail.log_path.as_deref(),
@@ -599,6 +600,9 @@ impl BuildRunner for PortageBuildRunner {
                         .run_package_phase_with_mask(task, opts, bdir, idir, pcfg, Some(cancel))
                         .await
                     {
+                        if matches!(err, ExecError::Aborted(_)) {
+                            return Err(err);
+                        }
                         let fail_log = match &err {
                             ExecError::Build(fail) => fail.log_path.as_deref(),
                             _ => Some(log_path.as_path()),

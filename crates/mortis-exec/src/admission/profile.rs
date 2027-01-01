@@ -218,6 +218,15 @@ fn classify_tier(
     is_cargo: bool,
     cr: CheckreqsSpec,
 ) -> PackageTier {
+    let no_compile = pkg.is_some_and(|p| {
+        !p.defined_phases.is_empty() && !p.defined_phases.iter().any(|ph| ph == "compile")
+    });
+    let light_meta = matches!(cat, "virtual" | "media-fonts" | "app-dicts" | "x11-themes")
+        || cat.starts_with("acct-")
+        || (cat == "llvm-core" && (cp.ends_with("-common") || cp.ends_with("-symlinks")));
+    if light_meta || no_compile {
+        return PackageTier::Light;
+    }
     if cr.memory_bytes.is_some_and(|b| b >= 4 * GIB)
         || cat == "llvm-core"
         || MEGA_CPS.split(' ').any(|x| x == cp)
@@ -237,16 +246,9 @@ fn classify_tier(
     {
         return PackageTier::Heavy;
     }
-    let no_compile = pkg.is_some_and(|p| {
-        !p.defined_phases.is_empty() && !p.defined_phases.iter().any(|ph| ph == "compile")
-    });
     let pure_script =
         matches!(cat, "dev-python" | "dev-perl" | "perl-core") && !has_any(bdep, NATIVE_BDEPS);
-    if matches!(cat, "virtual" | "media-fonts" | "app-dicts" | "x11-themes")
-        || cat.starts_with("acct-")
-        || no_compile
-        || pure_script
-    {
+    if pure_script {
         return PackageTier::Light;
     }
     PackageTier::Standard
@@ -259,16 +261,17 @@ fn inspect_flags(
     repo: Option<&str>,
     is_rust: bool,
 ) -> (bool, bool, bool) {
-    let (mut lto, mut dbg, mut par_ld) = (None, false, false);
+    let (mut c_lto, mut dbg, mut par_ld) = (false, false, false);
     for key in ["CFLAGS", "CXXFLAGS", "LDFLAGS"] {
         let Some(raw) = cfg.resolve_pkg_var(key, cpv, slot, repo) else {
             continue;
         };
+        let (mut var_lto, mut var_dbg) = (None, false);
         for tok in raw.split_whitespace() {
             match tok {
-                "-fno-lto" => lto = None,
-                "-flto=jobserver" => lto = Some(false),
-                t if t == "-flto" || t.starts_with("-flto=") => lto = Some(true),
+                "-fno-lto" => var_lto = None,
+                "-flto=jobserver" => var_lto = Some(false),
+                t if t == "-flto" || t.starts_with("-flto=") => var_lto = Some(true),
                 _ => {}
             }
             if key == "LDFLAGS" {
@@ -276,18 +279,21 @@ fn inspect_flags(
                     || tok.ends_with("ld.lld")
                     || tok.ends_with("ld.mold");
             } else if matches!(tok, "-g0" | "-ggdb0" | "-gnone") {
-                dbg = false;
+                var_dbg = false;
             } else if tok == "-g"
                 || matches!(tok.as_bytes(), [b'-', b'g', b'1'..=b'3', ..])
                 || tok.starts_with("-ggdb")
                 || tok.starts_with("-gdwarf")
             {
-                dbg = true;
+                var_dbg = true;
             }
         }
+        c_lto |= var_lto == Some(true);
+        dbg |= var_dbg;
     }
-    let mut non_js_lto = lto == Some(true);
+    let mut non_js_lto = !is_rust && c_lto;
     if is_rust && let Some(rf) = cfg.resolve_pkg_var("RUSTFLAGS", cpv, slot, repo) {
+        let mut rust_lto = false;
         let mut it = rf.split_whitespace();
         while let Some(tok) = it.next() {
             let opt = if tok == "-C" {
@@ -295,14 +301,19 @@ fn inspect_flags(
             } else {
                 tok.strip_prefix("-C")
             };
-            non_js_lto |= opt.is_some_and(|o| {
-                o == "lto"
-                    || matches!(
-                        o.strip_prefix("lto="),
-                        Some("true" | "yes" | "thin" | "fat")
-                    )
-            });
+            if let Some(o) = opt {
+                if o == "lto" {
+                    rust_lto = true;
+                } else if let Some(v) = o.strip_prefix("lto=") {
+                    match v {
+                        "true" | "yes" | "y" | "thin" | "fat" => rust_lto = true,
+                        "false" | "no" | "n" | "off" => rust_lto = false,
+                        _ => {}
+                    }
+                }
+            }
         }
+        non_js_lto = rust_lto;
     }
     (non_js_lto, dbg, par_ld)
 }
@@ -338,11 +349,9 @@ pub fn parse_ninja_version_supports_fifo(stdout: &str) -> bool {
     min_s.parse::<u32>().is_ok_and(|min| (maj, min) >= (1, 13))
 }
 
-/// One-time BROOT probe verifying whether installed Ninja supports FIFO jobserver.
-///
-/// Inspects `data.vdb` ONLY when `ROOT == /`; on cross-root builds or inconclusive
-/// VDB, falls back to host `ninja --version` (`ScrubProfile::HostTool`), fail-closed `false`.
-pub fn probe_broot_ninja_supports_fifo(data: &SolverData) -> bool {
+/// Pure in-memory BROOT Ninja check (`NINJA` override + `ROOT == /` VDB);
+/// returns `None` when a blocking host `ninja --version` probe is needed.
+pub(crate) fn probe_broot_ninja_in_memory(data: &SolverData) -> Option<bool> {
     let cfg = &data.config;
     let ninja_var = cfg
         .env_overrides
@@ -353,13 +362,15 @@ pub fn probe_broot_ninja_supports_fifo(data: &SolverData) -> bool {
         .map(|s| s.trim())
         .is_some_and(|n| !n.is_empty() && !matches!(n, "ninja" | "ninja-reference"))
     {
-        return false;
+        return Some(false);
     }
-    if is_root_slash(&cfg.root)
-        && let Some(ok) = vdb_ninja_supports_fifo(&data.vdb)
-    {
-        return ok;
-    }
+    is_root_slash(&cfg.root)
+        .then(|| vdb_ninja_supports_fifo(&data.vdb))
+        .flatten()
+}
+
+/// Blocking host `ninja --version` subprocess fallback (`ScrubProfile::HostTool`).
+pub(crate) fn probe_host_ninja_version_supports_fifo() -> bool {
     let mut cmd = Command::new("ninja");
     scrub_command_env(&mut cmd, ScrubProfile::HostTool);
     cmd.arg("--version")
@@ -370,6 +381,14 @@ pub fn probe_broot_ninja_supports_fifo(data: &SolverData) -> bool {
         .ok()
         .filter(|o| o.status.success())
         .is_some_and(|o| parse_ninja_version_supports_fifo(&String::from_utf8_lossy(&o.stdout)))
+}
+
+/// One-time BROOT probe verifying whether installed Ninja supports FIFO jobserver.
+///
+/// Inspects `data.vdb` ONLY when `ROOT == /`; on cross-root builds or inconclusive
+/// VDB, falls back to host `ninja --version` (`ScrubProfile::HostTool`), fail-closed `false`.
+pub fn probe_broot_ninja_supports_fifo(data: &SolverData) -> bool {
+    probe_broot_ninja_in_memory(data).unwrap_or_else(probe_host_ninja_version_supports_fifo)
 }
 
 /// Bounded per-CPN EMA build-profile store persisted atomically as JSON.
@@ -447,9 +466,9 @@ impl BuildProfileStore {
     ) {
         let next = match self.entries.get(cpn) {
             Some(p) => LearnedProfile {
-                peak_ram_bytes: ema(p.peak_ram_bytes, peak_ram),
-                duration_ms: ema(p.duration_ms, dur_ms),
-                peak_tmp_bytes: ema(p.peak_tmp_bytes, peak_tmp),
+                peak_ram_bytes: update_metric(p.peak_ram_bytes, peak_ram),
+                duration_ms: update_metric(p.duration_ms, dur_ms),
+                peak_tmp_bytes: update_metric(p.peak_tmp_bytes, peak_tmp),
                 samples: p.samples.saturating_add(1),
                 updated_epoch: now_epoch,
             },
@@ -543,6 +562,16 @@ fn parse_learned(val: &Value) -> Option<LearnedProfile> {
 
 fn clamp_ema(val: u64, base: u64, floor: u64) -> u64 {
     val.clamp(base / 2, base.saturating_mul(5) / 2).max(floor)
+}
+
+fn update_metric(prev: u64, sample: u64) -> u64 {
+    if sample == 0 {
+        prev
+    } else if prev == 0 {
+        sample
+    } else {
+        ema(prev, sample)
+    }
 }
 
 fn ema(prev: u64, sample: u64) -> u64 {
@@ -699,6 +728,41 @@ mod tests {
             None,
         );
         assert_eq!(rg_lto.peak_ram_bytes, 5 * GIB + 2560 * MIB);
+        // Should-Fix #10: llvm-core/*-common & *-symlinks -> Light; CFLAGS/CXXFLAGS independent;
+        // is_rust ignores C LTO; RUSTFLAGS last-wins `-C lto=off` clears LTO.
+        let lc = classify_package(
+            "llvm-core/llvm-common-19.1.0",
+            None,
+            None,
+            &cfg,
+            CheckreqsSpec::default(),
+            None,
+        );
+        assert_eq!(lc.tier, PackageTier::Light);
+        let mut fcfg = PortageConfig::default();
+        fcfg.make_conf.insert("CFLAGS".into(), "-O2 -flto".into());
+        fcfg.make_conf
+            .insert("CXXFLAGS".into(), "-O2 -fno-lto".into());
+        fcfg.make_conf
+            .insert("RUSTFLAGS".into(), "-C lto=fat -C lto=off".into());
+        let ws_indep = classify_package(
+            "net-analyzer/wireshark-4.6.10",
+            Some(&ws),
+            None,
+            &fcfg,
+            CheckreqsSpec::default(),
+            None,
+        );
+        assert_eq!(ws_indep.peak_ram_bytes, 7 * GIB);
+        let rg_off = classify_package(
+            "sys-apps/ripgrep-14.1.1",
+            Some(&rg),
+            None,
+            &fcfg,
+            CheckreqsSpec::default(),
+            None,
+        );
+        assert_eq!(rg_off.peak_ram_bytes, 5 * GIB);
         let cr = CheckreqsSpec {
             memory_bytes: Some(2 * GIB),
             disk_build_bytes: Some(4 * GIB),
@@ -779,14 +843,20 @@ mod tests {
         assert!(BuildProfileStore::load(Some(path.clone())).is_empty());
         let mut st = BuildProfileStore::load(Some(path.clone()));
         st.record_at("net-analyzer/wireshark", 2 * GIB, 20_000, GIB, 10);
+        st.record_at("net-analyzer/wireshark", 0, 20_000, 0, 15); // 0 unobserved preserves prior!
         st.record_at("net-analyzer/wireshark", 4 * GIB, 40_000, 2 * GIB, 20);
         st.save().unwrap();
         let lp = BuildProfileStore::load(Some(path.clone()))
             .get("net-analyzer/wireshark")
             .copied()
             .unwrap();
-        assert_eq!(lp.samples, 2);
+        assert_eq!(lp.samples, 3);
+        assert_eq!(lp.peak_ram_bytes, ema(2 * GIB, 4 * GIB));
         assert_eq!(lp.duration_ms, 27_000);
+        // Unobserved 0 on first sample adopts first non-zero directly without ema(0, x).
+        st.record_at("dev-libs/short", 0, 100, 0, 1);
+        st.record_at("dev-libs/short", 2 * GIB, 500, 512 * MIB, 2);
+        assert_eq!(st.get("dev-libs/short").unwrap().peak_ram_bytes, 2 * GIB);
         let link = dir.join("link.json");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         assert!(BuildProfileStore::load(Some(link)).is_empty());

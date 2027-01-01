@@ -18,7 +18,7 @@ use mortis_store::vdb::VdbIndex;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::admission::{AdmissionConfig, HostProbe, parse_jobs_flag, portage_tmpdir_for_pkg};
+use crate::admission::{AdmissionConfig, parse_jobs_flag, portage_tmpdir_for_pkg};
 use crate::emerge_log::EmergeLog;
 use crate::plan_dag::{CompiledWave, ExecNode};
 use crate::runner_env::pkg_test_allowed;
@@ -535,12 +535,8 @@ pub(super) fn finish_dry_run(
     }
 }
 
-pub(super) fn jobserver_capacity(
-    data: &SolverData,
-    host_probe: &dyn HostProbe,
-    tmpdir: &Path,
-) -> usize {
-    let eff_cores = host_probe.probe(tmpdir).total_cores.max(1);
+pub(super) fn jobserver_capacity(data: &SolverData, eff_cores: usize) -> usize {
+    let eff_cores = eff_cores.max(1);
     match data.config.var("MAKEOPTS").and_then(parse_jobs_flag) {
         Some(makeopts_jobs) => makeopts_jobs.min(eff_cores).max(1),
         None => eff_cores,

@@ -5,15 +5,13 @@
 //! - [`seam`]: dyn-safe Cordis execution seams ([`BuildRunner`],
 //!   [`MergeProvider`], [`ExecEventSink`], [`ActionFetcher`], [`MortisFetcher`],
 //!   [`WorldTargets`], [`WorldDeselect`]).
-//! - [`admission`]: 4-gate OOM-proof admission controller (PSI, predictive RAM
-//!   with `tmpfs` `PORTAGE_TMPDIR`, `MEGA`-class gating, `--load-average`, and
-//!   build-system parallelism strictly respecting existing `-j` caps and
-//!   `package.env`).
-//! - [`jobserver`]: pure-Rust Linux FIFO jobserver (`MAKEFLAGS` +
-//!   `SANDBOX_WRITE` + RAII & Cordis `Journal` teardown).
-//! - [`portage_runner`]: Portage 3.0.83 [`PortageBuildRunner`]
+//! - [`admission`]: closed-loop OOM-proof macro admission, 4-tier package
+//!   profiles, asymmetric AIMD slot control, and build-tool env emission.
+//! - [`jobserver`]: pure-Rust Linux FIFO jobserver & dynamic `AsyncFd`
+//!   [`JobserverVault`] (`MAKEFLAGS` + `SANDBOX_WRITE` + Cordis `Journal`).
+//! - [`portage_runner`]: Portage [`PortageBuildRunner`]
 //!   (`ebuild clean..install`, never `merge`/`qmerge`).
-//! - [`portage_merge`]: persistent Portage 3.0.83 [`PortageMergeProvider`]
+//! - [`portage_merge`]: persistent Portage [`PortageMergeProvider`]
 //!   daemon (serialized `dblink.merge`, binpkg, unmerge, and coalesced
 //!   `finalize_wave`).
 //! - [`native_merge`]: pure-Rust [`NativeMergeProvider`] powered by

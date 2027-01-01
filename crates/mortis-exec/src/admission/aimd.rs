@@ -54,6 +54,7 @@ pub struct AimdState {
     builds_niced: bool,
     last_tick_at: Option<Instant>,
     last_shrink_at: Option<Instant>,
+    last_shrink_was_emergency: bool,
     last_grow_at: Option<Instant>,
     prev_host_psi: Option<PsiSnapshot>,
     prev_cg_psi: Option<PsiSnapshot>,
@@ -82,6 +83,7 @@ impl AimdState {
             builds_niced,
             last_tick_at: None,
             last_shrink_at: None,
+            last_shrink_was_emergency: false,
             last_grow_at: None,
             prev_host_psi: None,
             prev_cg_psi: None,
@@ -112,6 +114,23 @@ impl AimdState {
     /// Current closed-loop pressure level.
     pub fn pressure(&self) -> PressureLevel {
         self.pressure
+    }
+
+    /// Clears transient pressure and `/proc` delta baselines when active builds drop to 0.
+    pub fn reset_on_idle(&mut self) {
+        self.pressure = PressureLevel::Green;
+        self.pressure_reason = None;
+        self.last_tick_at = None;
+        self.prev_host_psi = None;
+        self.prev_cg_psi = None;
+        self.prev_io_psi = None;
+        self.prev_pswpin = None;
+        self.prev_cpu_stat = None;
+        self.swap_shrink_streak = 0;
+        self.swap_emerg_streak = 0;
+        self.fg_user_len = 0;
+        self.fg_user_idx = 0;
+        self.starve_since = None;
     }
 
     /// Returns a pause reason when closed-loop pressure or post-shrink hold
@@ -342,11 +361,11 @@ impl AimdState {
             || mem_some_fast >= PSI_SOME_EMERGENCY;
         let emerg_ram = r_live.is_some_and(|r| r < (margin.saturating_mul(3)) / 4);
         let emerg_swap = self.swap_emerg_streak >= 2;
-        let shrink_psi = mem_some_fast >= config.psi_some_threshold
+        let mem_shrink_psi = mem_some_fast >= config.psi_some_threshold
             || mem_some_avg >= config.psi_some_threshold
-            || mem_full_fast >= PSI_FULL_HOLD
-            || io_full_fast >= IO_PSI_FULL_SHRINK
-            || io_full_avg >= IO_PSI_FULL_SHRINK;
+            || mem_full_fast >= PSI_FULL_HOLD;
+        let io_shrink_psi = io_full_fast >= IO_PSI_FULL_SHRINK || io_full_avg >= IO_PSI_FULL_SHRINK;
+        let shrink_psi = mem_shrink_psi || io_shrink_psi;
         let shrink_ram = r_live.is_some_and(|r| r < margin);
         let shrink_swap = self.swap_shrink_streak >= 2;
         let hold = mem_some_avg >= PSI_SOME_HOLD
@@ -358,12 +377,16 @@ impl AimdState {
         let (level, reason) = if emerg_psi || emerg_ram || emerg_swap {
             (
                 PressureLevel::Emergency,
-                Some(pick_reason(emerg_swap, emerg_ram)),
+                Some(pick_reason(emerg_swap, emerg_ram, false)),
             )
         } else if shrink_psi || shrink_ram || shrink_swap {
             (
                 PressureLevel::YellowShrink,
-                Some(pick_reason(shrink_swap, shrink_ram)),
+                Some(pick_reason(
+                    shrink_swap,
+                    shrink_ram,
+                    !mem_shrink_psi && io_shrink_psi,
+                )),
             )
         } else if hold {
             (PressureLevel::Hold, self.pressure_reason)
@@ -389,12 +412,14 @@ impl AimdState {
         let ceiling = s_ram.min(s_cpu).min(self.pool_cap).max(1);
         match level {
             PressureLevel::Emergency => {
-                if self
-                    .last_shrink_at
-                    .is_none_or(|t| now.saturating_duration_since(t) >= EMERGENCY_COOLDOWN)
+                if !self.last_shrink_was_emergency
+                    || self
+                        .last_shrink_at
+                        .is_none_or(|t| now.saturating_duration_since(t) >= EMERGENCY_COOLDOWN)
                 {
                     self.target_slots = (self.target_slots / 2).max(1);
                     self.last_shrink_at = Some(now);
+                    self.last_shrink_was_emergency = true;
                 }
             }
             PressureLevel::YellowShrink => {
@@ -405,6 +430,7 @@ impl AimdState {
                     let step = (self.target_slots / 6).max(1);
                     self.target_slots = self.target_slots.saturating_sub(step).max(1);
                     self.last_shrink_at = Some(now);
+                    self.last_shrink_was_emergency = false;
                 }
             }
             PressureLevel::Hold => {
@@ -430,11 +456,13 @@ impl AimdState {
         let desired_explicit = self
             .target_slots
             .saturating_sub(active.fifo_count.saturating_add(active.non_fifo_reserved));
+        let cpu_starved =
+            metrics.cgroup_cpu_constrained || build_cpu_pct.is_none_or(|pct| pct < 50.0);
         let starved = suspected_leak
             && active.fifo_count > 0
             && desired_explicit > 0
             && fionread_unread == Some(0)
-            && build_cpu_pct.is_none_or(|pct| pct < 50.0);
+            && cpu_starved;
         let trigger_drain_to_reseed = if starved {
             let since = *self.starve_since.get_or_insert(now);
             now.saturating_duration_since(since) >= LEAK_STARVE_WINDOW
@@ -452,11 +480,13 @@ impl AimdState {
     }
 }
 
-fn pick_reason(swap: bool, ram: bool) -> AdmissionReason {
+fn pick_reason(swap: bool, ram: bool, io_only: bool) -> AdmissionReason {
     if swap {
         AdmissionReason::SwapThrash
     } else if ram {
         AdmissionReason::LowMemory
+    } else if io_only {
+        AdmissionReason::IoPsiPressure
     } else {
         AdmissionReason::PsiPressure
     }

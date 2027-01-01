@@ -2,7 +2,7 @@
 //! [`JobserverVault`], asymmetric [`AimdState`], per-mount `PORTAGE_TMPDIR`
 //! delta tracking, [`ProcessTreeSampler`], and Phase-3 [`BuildProfileStore`].
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -63,7 +63,6 @@ pub(super) struct WaveControl {
     aimd: AimdState,
     ninja_supports_fifo: bool,
     profiles: BuildProfileStore,
-    sampler: ProcessTreeSampler,
     mounts: BTreeMap<MountKey, MountTmpState>,
     active: BTreeMap<usize, ActiveBuildEntry>,
     last_js_status: Option<(usize, usize)>,
@@ -91,7 +90,6 @@ impl WaveControl {
             aimd: AimdState::new(pool_cap, builds_niced),
             ninja_supports_fifo,
             profiles,
-            sampler: ProcessTreeSampler,
             mounts: BTreeMap::new(),
             active: BTreeMap::new(),
             last_js_status: None,
@@ -115,8 +113,10 @@ impl WaveControl {
     }
 
     pub(super) async fn wait_and_reclaim(&mut self) {
-        if let Some(v) = &mut self.vault {
-            let _ = v.wait_and_reclaim().await;
+        if let Some(v) = &mut self.vault
+            && v.wait_and_reclaim().await.is_err()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -138,23 +138,54 @@ impl WaveControl {
         }
     }
 
-    /// Samples live `/proc` process trees + host/cgroup metrics and runs one
-    /// closed-loop AIMD tick (only called while `active_count() > 0`).
-    pub(super) fn sample_and_tick(
+    /// Samples live `/proc` process trees + host/cgroup metrics off the async
+    /// executor and runs one closed-loop AIMD tick (only while `active_count() > 0`).
+    pub(super) async fn sample_and_tick(
         &mut self,
-        host_probe: &dyn HostProbe,
-        now: Instant,
+        host_probe: &Arc<dyn HostProbe>,
         sink: Option<&dyn ExecEventSink>,
     ) {
-        self.last_tick = now;
         if self.active.is_empty() {
+            self.last_tick = Instant::now();
             return;
         }
-        let metrics = host_probe.probe(&self.admission.config().portage_tmpdir);
+        let pids: Vec<u32> = self
+            .active
+            .values()
+            .filter_map(|e| e.runtime.root_pid())
+            .collect();
+        let tmpdir = self.admission.config().portage_tmpdir.clone();
+        let probe = Arc::clone(host_probe);
+        let sampled = tokio::task::spawn_blocking(move || {
+            let metrics = probe.probe(&tmpdir);
+            let trees = if pids.is_empty() {
+                BTreeMap::new()
+            } else {
+                ProcessTreeSampler.sample_trees(&pids)
+            };
+            (metrics, trees)
+        })
+        .await;
+        let now = Instant::now();
+        self.last_tick = now;
+        let Ok((metrics, trees)) = sampled else {
+            return;
+        };
         if let Some(tmp) = metrics.tmpdir {
             self.observe_mount(tmp.into(), tmp.used_bytes);
         }
-        self.sample_process_trees();
+        for entry in self.active.values_mut() {
+            if let Some(pid) = entry.runtime.root_pid()
+                && let Some(mem) = trees.get(&pid)
+                && mem.matched_pids > 0
+            {
+                entry.live_anon_bytes = mem.rss_anon_bytes;
+                entry.live_rss_matched = true;
+                entry.peak_ram_bytes = entry
+                    .peak_ram_bytes
+                    .max(mem.rss_anon_bytes.saturating_add(mem.vm_swap_bytes));
+            }
+        }
         let snap = self.snapshot_active(now);
         let (w_fifo, suspected, unread) = match &self.vault {
             Some(v) => (
@@ -186,14 +217,13 @@ impl WaveControl {
 
     /// Evaluates ready ebuild candidates in critical-path priority order,
     /// clamping AIMD & synchronously pre-draining idle FIFO tokens BEFORE spawn.
-    pub(super) fn admit_ready(
+    pub(super) async fn admit_ready(
         &mut self,
         data: &SolverData,
         wave: &CompiledWave,
         state: &WaveState,
-        host_probe: &dyn HostProbe,
+        host_probe: &Arc<dyn HostProbe>,
         sink: Option<&dyn ExecEventSink>,
-        now: Instant,
     ) -> (Vec<AdmittedBuild>, bool) {
         let max_jobs = self.admission.config().max_jobs.max(1);
         if self.active.len() >= max_jobs {
@@ -206,30 +236,50 @@ impl WaveControl {
             return (Vec::new(), false);
         }
 
+        let default_tmpdir = self.admission.config().portage_tmpdir.clone();
+        let cand_dirs: Vec<(usize, String, PathBuf)> = candidates
+            .into_iter()
+            .map(|idx| {
+                let node = &wave.nodes[idx];
+                let slot = full_slot(&node.action.slot, node.action.subslot.as_deref());
+                let dir = portage_tmpdir_override(
+                    &data.config,
+                    &node.action.cpv,
+                    &slot,
+                    node.action.repo.as_deref(),
+                )
+                .unwrap_or_else(|| default_tmpdir.clone());
+                (idx, slot, dir)
+            })
+            .collect();
+        let unique_dirs: BTreeSet<PathBuf> = cand_dirs.iter().map(|(_, _, d)| d.clone()).collect();
+        let probe = Arc::clone(host_probe);
+        let metrics_cache: BTreeMap<PathBuf, HostMetrics> =
+            tokio::task::spawn_blocking(move || {
+                unique_dirs
+                    .into_iter()
+                    .map(|dir| {
+                        let m = probe.probe(&dir);
+                        (dir, m)
+                    })
+                    .collect()
+            })
+            .await
+            .unwrap_or_default();
+        let now = Instant::now();
+
         let mut admitted = Vec::new();
         let mut deferred_by_gate = false;
         let mut cur_throttle: Option<(AdmissionReason, String, usize)> = None;
-        let mut metrics_cache: BTreeMap<PathBuf, HostMetrics> = BTreeMap::new();
         let existing_sandbox = std::env::var_os("SANDBOX_WRITE");
-        let mut waiting_count = candidates.len();
+        let mut waiting_count = cand_dirs.len();
 
-        for idx in candidates {
+        for (idx, pkg_slot, pkg_tmpdir) in cand_dirs {
             if self.active.len() >= max_jobs {
                 break;
             }
             let node = &wave.nodes[idx];
-            let pkg_slot = full_slot(&node.action.slot, node.action.subslot.as_deref());
-            let pkg_tmpdir = portage_tmpdir_override(
-                &data.config,
-                &node.action.cpv,
-                &pkg_slot,
-                node.action.repo.as_deref(),
-            )
-            .unwrap_or_else(|| self.admission.config().portage_tmpdir.clone());
-            let metrics = metrics_cache
-                .entry(pkg_tmpdir)
-                .or_insert_with_key(|dir| host_probe.probe(dir))
-                .clone();
+            let metrics = metrics_cache.get(&pkg_tmpdir).cloned().unwrap_or_default();
             if let Some(tmp) = metrics.tmpdir {
                 self.observe_mount(tmp.into(), tmp.used_bytes);
             }
@@ -280,14 +330,30 @@ impl WaveControl {
                         snap_after.max_fifo_link_headroom_bytes = snap_after
                             .max_fifo_link_headroom_bytes
                             .max(prof.link_headroom_bytes);
+                    } else {
+                        snap_after.unmat_ram_bytes = snap_after
+                            .unmat_ram_bytes
+                            .saturating_add(prof.peak_ram_bytes);
+                        snap_after.unmat_non_fifo_ram_bytes = snap_after
+                            .unmat_non_fifo_ram_bytes
+                            .saturating_add(prof.peak_ram_bytes);
                     }
                     if is_tmpfs {
                         snap_after.unmat_tmpfs_bytes = snap_after
                             .unmat_tmpfs_bytes
                             .saturating_add(prof.tmp_est_bytes);
                     }
+                    let heavier_fifo =
+                        can_fifo && prof.per_thread_ram_bytes > snap.max_fifo_per_thread_bytes;
                     let (w_fifo, suspected) = match &self.vault {
-                        Some(v) => (v.active_fifo_workers(snap.fifo_count), v.suspected_leak()),
+                        Some(v) => (
+                            if heavier_fifo {
+                                None
+                            } else {
+                                v.active_fifo_workers(snap.fifo_count)
+                            },
+                            v.suspected_leak(),
+                        ),
                         None => (None, false),
                     };
                     let target = self.aimd.clamp_for_admission(
@@ -328,11 +394,15 @@ impl WaveControl {
                     let js_ref = self.vault.as_ref().map(|v| v.jobserver().as_ref());
                     let build_env = self.admission.build_env_os(
                         mode,
+                        prof.tool_kind,
                         &caps_pkg,
                         js_ref,
                         self.ninja_supports_fifo,
                         merged_sandbox.as_deref(),
                     );
+                    if cold_start {
+                        self.last_tick = now;
+                    }
                     let using_fifo = build_env.jobserver_fifo.is_some();
                     let static_reserved = if using_fifo {
                         0
@@ -386,6 +456,7 @@ impl WaveControl {
                         reason,
                         AdmissionReason::ConcurrencyLimit
                             | AdmissionReason::PsiPressure
+                            | AdmissionReason::IoPsiPressure
                             | AdmissionReason::SwapThrash
                             | AdmissionReason::LoadAverage
                             | AdmissionReason::SlotBudgetSaturated
@@ -473,6 +544,9 @@ impl WaveControl {
                 v.reconcile(self.aimd.target_slots(), fifo_n, non_fifo_n);
             }
         }
+        if self.active.is_empty() {
+            self.aimd.reset_on_idle();
+        }
         self.emit_js_status(sink);
     }
 
@@ -523,43 +597,30 @@ impl WaveControl {
     }
 
     fn observe_mount(&mut self, key: MountKey, used_bytes: u64) {
-        let active_on_mount = self.active.values().any(|e| e.mount_key == key);
+        let mut count_on_mount = 0usize;
+        let mut sum_est = 0u64;
+        for e in self.active.values().filter(|e| e.mount_key == key) {
+            count_on_mount += 1;
+            sum_est = sum_est.saturating_add(e.profile.tmp_est_bytes);
+        }
         let st = self.mounts.entry(key).or_insert(MountTmpState {
             baseline_used: used_bytes,
             last_used: used_bytes,
         });
         st.last_used = used_bytes;
-        if !active_on_mount || used_bytes < st.baseline_used {
+        if count_on_mount == 0 || used_bytes < st.baseline_used {
             st.baseline_used = used_bytes;
         }
-        if active_on_mount {
+        if count_on_mount > 0 {
             let delta = st.last_used.saturating_sub(st.baseline_used);
             for e in self.active.values_mut().filter(|e| e.mount_key == key) {
-                e.peak_tmp_bytes = e.peak_tmp_bytes.max(delta);
-            }
-        }
-    }
-
-    fn sample_process_trees(&mut self) {
-        let pids: Vec<u32> = self
-            .active
-            .values()
-            .filter_map(|e| e.runtime.root_pid())
-            .collect();
-        if pids.is_empty() {
-            return;
-        }
-        let sampled = self.sampler.sample_trees(&pids);
-        for entry in self.active.values_mut() {
-            if let Some(pid) = entry.runtime.root_pid()
-                && let Some(mem) = sampled.get(&pid)
-                && mem.matched_pids > 0
-            {
-                entry.live_anon_bytes = mem.rss_anon_bytes;
-                entry.live_rss_matched = true;
-                entry.peak_ram_bytes = entry
-                    .peak_ram_bytes
-                    .max(mem.rss_anon_bytes.saturating_add(mem.vm_swap_bytes));
+                let share = if count_on_mount == 1 || sum_est == 0 {
+                    delta
+                } else {
+                    ((u128::from(delta) * u128::from(e.profile.tmp_est_bytes))
+                        / u128::from(sum_est)) as u64
+                };
+                e.peak_tmp_bytes = e.peak_tmp_bytes.max(share);
             }
         }
     }
@@ -608,8 +669,8 @@ impl WaveControl {
                     PackageTier::Heavy => snap.compiling_heavy += 1,
                     PackageTier::Standard | PackageTier::Light => {}
                 }
-                *raw_mount_tmp.entry(e.mount_key).or_insert(0) += e.profile.tmp_est_bytes;
             }
+            *raw_mount_tmp.entry(e.mount_key).or_insert(0) += e.profile.tmp_est_bytes;
         }
         for (key, sum_est) in raw_mount_tmp {
             let delta = self

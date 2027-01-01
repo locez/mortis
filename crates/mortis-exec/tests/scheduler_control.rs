@@ -804,3 +804,118 @@ fn aborting_ebuild_terminates_entire_process_group_including_grandchildren() {
         "grandchild PID {grandchild_pid} survived build abort (process-group leak!)"
     );
 }
+
+#[test]
+fn deferred_gate_does_not_busy_spin_and_post_compile_keeps_tmpfs_reserve() {
+    // Blocker #1 + #3 regression: while build 1 holds a 6 GiB tmpfs mount in
+    // `BuildPhaseKind::Install` (post-compile) and build 2 is deferred on tmpfs
+    // free space (7 GiB free < 6 GiB active + 6 GiB cand + 0.5 GiB margin),
+    // the scheduler MUST NOT busy-spin AND MUST keep build 1's tmpfs reserve!
+    #[derive(Debug)]
+    struct CountingProbe(std::sync::atomic::AtomicUsize, HostMetrics);
+    impl mortis_exec::HostProbe for CountingProbe {
+        fn probe(&self, _: &std::path::Path) -> HostMetrics {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            self.1.clone()
+        }
+    }
+    let trace = TraceState::new();
+    let started = Gate::new();
+    let release = Gate::new();
+    let mut runner = MockRunner::new(Arc::clone(&trace));
+    runner
+        .build_gates
+        .insert("llvm-core/llvm-19.1.0".into(), Arc::clone(&release));
+    let st_bg = Arc::clone(&started);
+    runner.on_build_start = Some(Arc::new(move |_| st_bg.open()));
+    let metrics = HostMetrics {
+        mem: Some(MemSnapshot {
+            total_bytes: 64 * GIB,
+            available_bytes: 48 * GIB,
+        }),
+        tmpdir: Some(TmpdirSnapshot {
+            free_bytes: 7 * GIB,
+            used_bytes: 0,
+            dev_id: 9,
+            is_tmpfs: true,
+        }),
+        total_cores: 16,
+        ..Default::default()
+    };
+    let probe = Arc::new(CountingProbe(
+        std::sync::atomic::AtomicUsize::new(0),
+        metrics,
+    ));
+    struct InstallPhaseRunner(MockRunner);
+    impl mortis_exec::BuildRunner for InstallPhaseRunner {
+        fn pretend<'a>(
+            &'a self,
+            t: &'a mortis_exec::BuildTask,
+        ) -> mortis_exec::BoxFuture<'a, Result<(), mortis_exec::ExecError>> {
+            self.0.pretend(t)
+        }
+        fn build<'a>(
+            &'a self,
+            t: &'a mortis_exec::BuildTask,
+            o: &'a mortis_exec::BuildEnv,
+            s: Option<Arc<dyn mortis_exec::ExecEventSink>>,
+            rt_h: Arc<mortis_exec::BuildRuntimeHandle>,
+            c: tokio::sync::watch::Receiver<bool>,
+        ) -> mortis_exec::BoxFuture<'a, Result<mortis_exec::StagedBuild, mortis_exec::ExecError>>
+        {
+            rt_h.set_phase(mortis_exec::BuildPhaseKind::Install);
+            self.0.build(t, o, s, rt_h, c)
+        }
+        fn clean<'a>(
+            &'a self,
+            t: &'a mortis_exec::BuildTask,
+        ) -> mortis_exec::BoxFuture<'a, Result<(), mortis_exec::ExecError>> {
+            self.0.clean(t)
+        }
+    }
+    let mut caps = Capabilities::default();
+    caps.provide(Arc::new(InstallPhaseRunner(runner)) as Arc<dyn mortis_exec::BuildRunner>)
+        .unwrap();
+    caps.provide(
+        Arc::new(MockMerger::new(Arc::clone(&trace))) as Arc<dyn mortis_exec::MergeProvider>
+    )
+    .unwrap();
+    caps.provide(Arc::clone(&probe) as Arc<dyn mortis_exec::HostProbe>)
+        .unwrap();
+    let p = plan(vec![
+        action(ActionKind::Ebuild, "llvm-core/llvm-19.1.0"),
+        action(ActionKind::Ebuild, "dev-lang/rust-1.99.0"),
+    ]);
+    let data = empty_solver_data();
+    let (rep, mid_probes, mid_builds) = rt().block_on(async {
+        let probe_bg = Arc::clone(&probe);
+        let trace_bg = Arc::clone(&trace);
+        let rel_bg = Arc::clone(&release);
+        let driver = tokio::spawn(async move {
+            started.wait("first_mega_started").await;
+            tokio::time::sleep(Duration::from_millis(620)).await;
+            let calls = probe_bg.0.load(Ordering::Relaxed);
+            let active = trace_bg.active_builds.load(Ordering::SeqCst);
+            rel_bg.open();
+            (calls, active)
+        });
+        let rep = Scheduler::new(
+            ExecOptions {
+                jobs: 2,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
+        )
+        .run(&data, &p, &caps)
+        .await
+        .unwrap();
+        let (calls, active) = driver.await.unwrap();
+        (rep, calls, active)
+    });
+    assert!(rep.is_success());
+    assert_eq!(mid_builds, 1, "2nd MEGA must stay deferred on tmpfs space");
+    assert!(
+        mid_probes <= 15,
+        "deferred gate busy-spun: {mid_probes} HostProbe::probe calls in 620ms"
+    );
+}

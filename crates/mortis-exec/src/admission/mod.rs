@@ -208,8 +208,10 @@ pub enum ParallelismMode {
 pub enum AdmissionReason {
     /// Concurrent build cap (`--jobs`) reached.
     ConcurrencyLimit,
-    /// Linux memory or I/O PSI threshold exceeded.
+    /// Linux memory PSI threshold exceeded.
     PsiPressure,
+    /// Linux I/O PSI threshold exceeded.
+    IoPsiPressure,
     /// Sustained swap/zram thrashing (`Δpswpin/Δt`).
     SwapThrash,
     /// `Mega`-tier concurrency cap or headroom reached.
@@ -322,6 +324,7 @@ impl AdmissionController {
         }
         caps.make_jobs.is_none_or(|m| m >= pool_cap)
             && caps.cargo_jobs.is_none_or(|c| c >= pool_cap)
+            && caps.cmake_jobs.is_none_or(|c| c >= pool_cap)
             && (pkg.tool_kind != BuildToolKind::NinjaFamily
                 || caps.ninja_jobs.is_none_or(|n| n >= pool_cap))
     }
@@ -378,7 +381,8 @@ impl AdmissionController {
             return AdmissionDecision::Deny(reason);
         }
         let (some_avg, full_avg) = max_mem_psi_avg10(metrics);
-        if some_avg > self.config.psi_some_threshold || full_avg > self.config.psi_full_threshold {
+        if some_avg >= self.config.psi_some_threshold || full_avg >= self.config.psi_full_threshold
+        {
             return AdmissionDecision::Deny(AdmissionReason::PsiPressure);
         }
 
@@ -516,17 +520,15 @@ impl AdmissionController {
         let max_safe = target
             .saturating_sub(active.non_fifo_reserved.saturating_add(active.fifo_count))
             .max(1);
-        let ram_cap = match metrics.mem {
-            Some(m) if pkg.per_thread_ram_bytes > 0 => {
-                let margin = self.effective_safety_margin(m.total_bytes);
-                let base = m
-                    .available_bytes
-                    .saturating_add(active.live_total_ram_bytes)
-                    .saturating_sub(margin);
-                let r_pool = base.saturating_sub(active.unmat_tmpfs_bytes.min(base / 2));
-                (r_pool / pkg.per_thread_ram_bytes).max(1) as usize
-            }
-            _ => target,
+        let ram_cap = if admission_headroom != u64::MAX && pkg.per_thread_ram_bytes > 0 {
+            let tmp_res = if is_tmpfs {
+                pkg.tmp_est_bytes.min(admission_headroom / 2)
+            } else {
+                0
+            };
+            (admission_headroom.saturating_sub(tmp_res) / pkg.per_thread_ram_bytes).max(1) as usize
+        } else {
+            target
         };
         let user_cap = static_user_cap(pkg.tool_kind, caps);
         fair_share.min(max_safe).min(ram_cap).min(user_cap).max(1)
@@ -535,11 +537,13 @@ impl AdmissionController {
     /// Computes [`BuildEnv`] for an admitted build, enforcing Gentoo eclass
     /// jobserver rules (`emake` non-`-j` preservation in `MAKEFLAGS`,
     /// `NINJAOPTS="-l0"` override when `make.conf` sets `NINJAOPTS=-jN`,
-    /// defense-in-depth `NINJAOPTS` when `!ninja_supports_fifo`, `GOMAXPROCS`,
-    /// lossless `OsString` `SANDBOX_WRITE`, and strict user cap respect).
+    /// `CMAKE_BUILD_PARALLEL_LEVEL` FIFO safety, defense-in-depth `NINJAOPTS`
+    /// when `!ninja_supports_fifo`, `GOMAXPROCS` clamping, lossless `OsString`
+    /// `SANDBOX_WRITE`, and strict user cap respect).
     pub(crate) fn build_env_os(
         &self,
         mode: ParallelismMode,
+        tool_kind: BuildToolKind,
         caps: &ExistingCaps,
         jobserver: Option<&FifoJobserver>,
         ninja_supports_fifo: bool,
@@ -559,9 +563,17 @@ impl AdmissionController {
             let k_ninja = safe_k.min(caps.ninja_jobs.unwrap_or(usize::MAX)).max(1);
             let k_cmake = safe_k.min(caps.cmake_jobs.unwrap_or(usize::MAX)).max(1);
             let k_cargo = safe_k.min(caps.cargo_jobs.unwrap_or(usize::MAX)).max(1);
-            env_vars.push(("CMAKE_BUILD_PARALLEL_LEVEL".to_owned(), k_cmake.to_string()));
+            if !ninja_supports_fifo {
+                env_vars.push(("CMAKE_BUILD_PARALLEL_LEVEL".to_owned(), k_cmake.to_string()));
+            } else if caps.cmake_jobs.is_none() {
+                env_remove.push("CMAKE_BUILD_PARALLEL_LEVEL".to_owned());
+            } else if tool_kind == BuildToolKind::NinjaFamily {
+                env_vars.push(("CMAKE_BUILD_PARALLEL_LEVEL".to_owned(), String::new()));
+            } else {
+                env_vars.push(("CMAKE_BUILD_PARALLEL_LEVEL".to_owned(), k_cmake.to_string()));
+            }
             env_vars.push(("CARGO_BUILD_JOBS".to_owned(), k_cargo.to_string()));
-            if caps.gomaxprocs.is_none() {
+            if caps.gomaxprocs.is_none_or(|g| g > safe_k) {
                 env_vars.push(("GOMAXPROCS".to_owned(), safe_k.to_string()));
             }
             let sanitized = strip_jobs_flag(caps.raw_makeopts.as_deref().unwrap_or_default());
@@ -610,7 +622,7 @@ impl AdmissionController {
             env_remove.push("MAKEFLAGS".to_owned());
             env_vars.push(("CMAKE_BUILD_PARALLEL_LEVEL".to_owned(), k_cmake.to_string()));
             env_vars.push(("CARGO_BUILD_JOBS".to_owned(), k_cargo.to_string()));
-            if caps.gomaxprocs.is_none() {
+            if caps.gomaxprocs.is_none_or(|g| g > base_k) {
                 env_vars.push(("GOMAXPROCS".to_owned(), base_k.to_string()));
             }
             env_vars.push((
@@ -650,6 +662,7 @@ impl AdmissionController {
         match reason {
             AdmissionReason::ConcurrencyLimit => None,
             AdmissionReason::PsiPressure => Some("PSI memory".to_owned()),
+            AdmissionReason::IoPsiPressure => Some("PSI I/O".to_owned()),
             AdmissionReason::SwapThrash => Some("swap thrash".to_owned()),
             AdmissionReason::MegaLimit => Some("MEGA limit".to_owned()),
             AdmissionReason::HeavyLimit => Some("Heavy limit".to_owned()),

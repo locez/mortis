@@ -681,22 +681,36 @@ pub(crate) async fn wait_child_with_graceful_cancel(
     if let Some(res) = raced {
         return res.map_err(Some);
     }
-    if let Some(pid) = child.id() {
+    let pgid = child.id();
+    if let Some(pid) = pgid {
         let _ = mortis_store::sys::pgrp::kill_process_group(pid, false);
     }
-    if tokio::time::timeout(Duration::from_millis(250), child.wait())
+    let timed_out = tokio::time::timeout(Duration::from_millis(250), child.wait())
         .await
-        .is_err()
-    {
+        .is_err();
+    let pgrp_alive = pgid.is_some_and(process_group_exists);
+    if timed_out || pgrp_alive {
         if let Some(rt) = runtime {
             rt.mark_forced_sigkill();
         }
-        if let Some(pid) = child.id() {
+        if let Some(pid) = pgid {
             let _ = mortis_store::sys::pgrp::kill_process_group(pid, true);
         }
-        let _ = child.wait().await;
+        if timed_out {
+            let _ = child.wait().await;
+        }
     }
     Err(None)
+}
+
+#[allow(unsafe_code)]
+fn process_group_exists(pid: u32) -> bool {
+    if pid <= 1 || pid > libc::pid_t::MAX as u32 {
+        return false;
+    }
+    // SAFETY: `kill(-pgid, 0)` only probes whether any process remains in the group.
+    let rc = unsafe { libc::kill(-(pid as libc::pid_t), 0) };
+    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// Runs `cmd` in an isolated process group with `.kill_on_drop(true)` and

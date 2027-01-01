@@ -187,28 +187,6 @@ fn journal_rollback_removes_fifo_cleanly() {
 }
 
 #[test]
-fn reseed_tokens_replenishes_leaked_tokens_to_initial_capacity() {
-    let js = FifoJobserver::new(5).unwrap();
-    assert_eq!(js.initial_tokens(), 4);
-
-    // Simulate SIGKILLed children leaking 3 of the 4 tokens.
-    for _ in 0..3 {
-        assert_eq!(js.try_acquire_token().unwrap(), Some(b'+'));
-    }
-    assert_eq!(js.reseed_tokens().unwrap(), 3);
-
-    // Full capacity (4 explicit tokens) is available again.
-    for _ in 0..4 {
-        assert_eq!(js.try_acquire_token().unwrap(), Some(b'+'));
-    }
-    assert_eq!(js.try_acquire_token().unwrap(), None);
-
-    // Reseeding an empty FIFO restores all 4 tokens.
-    assert_eq!(js.reseed_tokens().unwrap(), 4);
-    assert_eq!(js.reseed_tokens().unwrap(), 0);
-}
-
-#[test]
 fn userpriv_permissions_support_portage_group_and_refuse_world_writable_fallback() {
     let js = FifoJobserver::new(2).unwrap();
     let mode_of = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;

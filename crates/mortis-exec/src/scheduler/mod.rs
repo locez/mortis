@@ -39,9 +39,7 @@ use mortis_store::signature::SignatureVerifier;
 use tokio::sync::{Mutex, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::admission::{
-    AdmissionConfig, BuildProfileStore, HostProbe, LinuxHostProbe, probe_broot_ninja_supports_fifo,
-};
+use crate::admission::{AdmissionConfig, BuildProfileStore, HostProbe, LinuxHostProbe};
 use crate::build_elogs::merge_elogs;
 use crate::emerge_log::{EmergeLog, format_wave_args};
 use crate::jobserver::FifoJobserver;
@@ -255,9 +253,22 @@ impl Scheduler {
             .unwrap_or_else(|| default_admission_config(&self.options, data));
 
         // One-time BROOT Ninja FIFO capability probe & cgroup-aware FIFO pool sizing.
-        let ninja_supports_fifo = probe_broot_ninja_supports_fifo(data);
+        let ninja_supports_fifo = match crate::admission::profile::probe_broot_ninja_in_memory(data)
+        {
+            Some(ok) => ok,
+            None => tokio::task::spawn_blocking(
+                crate::admission::profile::probe_host_ninja_version_supports_fifo,
+            )
+            .await
+            .unwrap_or(false),
+        };
         let mut journal = Journal::default();
-        let pool_cap = jobserver_capacity(data, host_probe.as_ref(), &admission_cfg.portage_tmpdir);
+        let probe_cap = Arc::clone(&host_probe);
+        let tmp_cap = admission_cfg.portage_tmpdir.clone();
+        let eff_cores = tokio::task::spawn_blocking(move || probe_cap.probe(&tmp_cap).total_cores)
+            .await
+            .unwrap_or(1);
+        let pool_cap = jobserver_capacity(data, eff_cores);
         let jobserver = (pool_cap > 1)
             .then(|| FifoJobserver::new(pool_cap).ok().map(Arc::new))
             .flatten();
@@ -528,14 +539,10 @@ impl Scheduler {
             // 2. Admit parallel source builds (paused whenever a merge-wait barrier is active).
             let mut deferred_by_gate = false;
             if barrier_waiting.is_none() {
-                let (admitted, deferred) = svc.control.admit_ready(
-                    data,
-                    wave,
-                    &state,
-                    svc.host_probe.as_ref(),
-                    svc.sink.as_deref(),
-                    Instant::now(),
-                );
+                let (admitted, deferred) = svc
+                    .control
+                    .admit_ready(data, wave, &state, &svc.host_probe, svc.sink.as_deref())
+                    .await;
                 deferred_by_gate = deferred;
                 for item in admitted {
                     let idx = item.index;
@@ -604,14 +611,15 @@ impl Scheduler {
             }
 
             // 4. Event-driven wait: completion events, AsyncFd EPOLLIN token reclaim,
-            //    or bounded control/cancel tick (eliminates 40 Hz busy-polling).
+            //    or bounded control/cancel tick (eliminates busy-spinning).
             let wait_dur = if svc.control.active_count() > 0 {
-                let target = if deferred_by_gate {
-                    DEFERRED_POLL_INTERVAL
+                let next_tick = CONTROL_TICK_INTERVAL
+                    .saturating_sub(svc.control.last_tick_elapsed(Instant::now()));
+                if deferred_by_gate {
+                    next_tick.min(DEFERRED_POLL_INTERVAL)
                 } else {
-                    CONTROL_TICK_INTERVAL
-                };
-                target.saturating_sub(svc.control.last_tick_elapsed(Instant::now()))
+                    next_tick
+                }
             } else {
                 IDLE_CANCEL_POLL
             };
@@ -775,7 +783,8 @@ impl Scheduler {
                 && svc.control.last_tick_elapsed(now) >= CONTROL_TICK_INTERVAL
             {
                 svc.control
-                    .sample_and_tick(svc.host_probe.as_ref(), now, svc.sink.as_deref());
+                    .sample_and_tick(&svc.host_probe, svc.sink.as_deref())
+                    .await;
             }
         }
         stager.abort_all().await;

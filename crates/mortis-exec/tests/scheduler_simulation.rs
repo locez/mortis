@@ -440,11 +440,13 @@ fn run_sim(host: &SimHost, pkgs: &[SimPkg], ext: ExtPerturbation) -> SimSummary 
         sum.max_concurrent_builds = sum.max_concurrent_builds.max(active.len());
 
         let mut remaining_fifo = fifo_budget;
-        for (i, a) in active.iter_mut().enumerate() {
+        let mut fifo_seen = 0usize;
+        for a in &mut active {
             let p = &pkgs[a.pkg_idx];
             let el = now.saturating_duration_since(a.started_at).as_secs_f64();
             let thr = if a.using_fifo {
-                let left_fifo = fifo_n.saturating_sub(i.min(fifo_n)).max(1);
+                let left_fifo = fifo_n.saturating_sub(fifo_seen).max(1);
+                fifo_seen += 1;
                 let share = remaining_fifo
                     .div_ceil(left_fifo)
                     .min(p.max_parallel)
@@ -896,7 +898,6 @@ fn s9_mixed_tools_s10_dag_priority_and_s11_edge_cases() {
         );
     }
 
-    // S11d: Missing PSI + hidepid=2 graceful fallback.
     let mut s11d = SimHost::new(16, 16 * GIB, 10 * GIB, 4);
     (s11d.hidepid, s11d.psi_available, s11d.load_average) = (true, false, Some(12.0));
     let pkgs11d: Vec<SimPkg> = (0..4)
@@ -905,7 +906,7 @@ fn s9_mixed_tools_s10_dag_priority_and_s11_edge_cases() {
     let r11d = run_sim(&s11d, &pkgs11d, ExtPerturbation::default());
     assert!(r11d.all_finished && r11d.max_threads_seen >= 4);
 
-    // S11e: Opt-in BuildProfileCache persists EMA cleanly & never touches host without cap.
+    // S11e: Opt-in BuildProfileCache persists EMA cleanly & never creates file without cap.
     let cache_dir = fresh_tmp("s11e");
     let cache_file = cache_dir.join("build-profiles.json");
     let trace_e = TraceState::new();
@@ -915,25 +916,30 @@ fn s9_mixed_tools_s10_dag_priority_and_s11_edge_cases() {
         MockMerger::new(Arc::clone(&trace_e)),
         StaticProbe::new(common::ample_metrics()),
     );
-    caps_e
-        .provide(BuildProfileCache(cache_file.clone()))
-        .unwrap();
     let opts1 = ExecOptions {
         jobs: 1,
         ..Default::default()
     };
-    let rep_e = rt()
-        .block_on(Scheduler::new(opts1, Arc::new(AtomicBool::new(false))).run(
-            &common::empty_solver_data(),
-            &plan(vec![action(ActionKind::Ebuild, "app-misc/cached-1.0")]),
-            &caps_e,
-        ))
+    let one_pkg = plan(vec![action(ActionKind::Ebuild, "app-misc/cached-1.0")]);
+    let run1 = |c: &mortis_kernel::Capabilities| {
+        rt().block_on(
+            Scheduler::new(opts1.clone(), Arc::new(AtomicBool::new(false))).run(
+                &common::empty_solver_data(),
+                &one_pkg,
+                c,
+            ),
+        )
+        .unwrap()
+    };
+    assert!(run1(&caps_e).is_success() && !cache_file.exists());
+    caps_e
+        .provide(BuildProfileCache(cache_file.clone()))
         .unwrap();
     assert!(
-        rep_e.is_success()
+        run1(&caps_e).is_success()
             && BuildProfileStore::load(Some(cache_file))
                 .get("app-misc/cached")
-                .is_some()
+                .is_some_and(|p| p.samples == 1)
     );
     let _ = fs::remove_dir_all(&cache_dir);
 
@@ -971,12 +977,8 @@ fn s9_mixed_tools_s10_dag_priority_and_s11_edge_cases() {
         let c = tokio::spawn(async move {
             for _ in 0..50 {
                 if let Some(pid) = bg.root_pid() {
-                    assert!(
-                        ProcessTreeSampler
-                            .sample_trees(&[pid])
-                            .get(&pid)
-                            .is_some_and(|m| m.matched_pids >= 1)
-                    );
+                    let m = ProcessTreeSampler.sample_trees(&[pid]);
+                    assert!(m.get(&pid).is_some_and(|v| v.matched_pids >= 1));
                     let _ = tx.send(true);
                     break;
                 }

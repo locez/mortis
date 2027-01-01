@@ -243,6 +243,7 @@ fn build_env_honors_emake_ninja_l0_cargo_caps_and_non_fifo_defense() {
     ));
     let env1 = ctrl.build_env_os(
         ParallelismMode::StaticBounded { jobs: 1 },
+        std_pkg.tool_kind,
         &caps_j1,
         Some(&js),
         true,
@@ -258,7 +259,7 @@ fn build_env_honors_emake_ninja_l0_cargo_caps_and_non_fifo_defense() {
     assert!(env1.env_remove.contains(&"MAKEOPTS".to_owned()));
     assert!(env1.env_remove.contains(&"MAKEFLAGS".to_owned()));
 
-    // 2. Explicit CARGO_BUILD_JOBS=2 (< pool_cap) detaches FIFO.
+    // 2. Explicit CARGO_BUILD_JOBS=2 or CMAKE_BUILD_PARALLEL_LEVEL=2 (< pool_cap) detaches FIFO.
     let caps_cargo2 = ExistingCaps {
         make_jobs: Some(16),
         cargo_jobs: Some(2),
@@ -271,15 +272,31 @@ fn build_env_honors_emake_ninja_l0_cargo_caps_and_non_fifo_defense() {
         true,
         true
     ));
+    let caps_cmake2 = ExistingCaps {
+        make_jobs: Some(16),
+        cmake_jobs: Some(2),
+        ..Default::default()
+    };
+    assert!(!AdmissionController::can_attach_fifo(
+        &std_pkg,
+        &caps_cmake2,
+        16,
+        true,
+        true
+    ));
 
-    // 3. FifoShared with make.conf `MAKEOPTS="-j16 -Otarget -l28"` & `NINJAOPTS="-j16"`:
+    // 3. FifoShared with make.conf `MAKEOPTS="-j16 -Otarget -l28"`, `NINJAOPTS="-j16"`,
+    //    `CMAKE_BUILD_PARALLEL_LEVEL=16`, `GOMAXPROCS=16`:
     //    - Preserves `-Otarget -l28` inside `MAKEFLAGS` for Portage `emake`.
-    //    - Emits `NINJAOPTS="-l0"` (not empty string, not env_remove!) so make.conf `-j16` doesn't return.
+    //    - Emits `NINJAOPTS="-l0"` and `CMAKE_BUILD_PARALLEL_LEVEL=""` for FIFO Ninja.
+    //    - Clamps `GOMAXPROCS` downward from 16 to `safe_k=4`.
     let caps_conf = ExistingCaps {
         make_jobs: Some(16),
         raw_makeopts: Some("-j16 -Otarget -l28".into()),
         ninja_jobs: Some(16),
         raw_ninjaopts: Some("-j16".into()),
+        cmake_jobs: Some(16),
+        gomaxprocs: Some(16),
         ..Default::default()
     };
     assert!(AdmissionController::can_attach_fifo(
@@ -287,6 +304,7 @@ fn build_env_honors_emake_ninja_l0_cargo_caps_and_non_fifo_defense() {
     ));
     let env_fifo = ctrl.build_env_os(
         ParallelismMode::FifoShared { safe_k: 4 },
+        BuildToolKind::NinjaFamily,
         &caps_conf,
         Some(&js),
         true,
@@ -305,9 +323,10 @@ fn build_env_honors_emake_ninja_l0_cargo_caps_and_non_fifo_defense() {
         )
     );
     assert_eq!(get_env(&env_fifo, "NINJAOPTS"), Some("-l0"));
+    assert_eq!(get_env(&env_fifo, "CMAKE_BUILD_PARALLEL_LEVEL"), Some(""));
     assert_eq!(get_env(&env_fifo, "GOMAXPROCS"), Some("4"));
 
-    // 4. FifoShared when `raw_ninjaopts` is None removes `NINJAOPTS` cleanly.
+    // 4. FifoShared when `raw_ninjaopts`/`cmake_jobs` are None removes both cleanly.
     let caps_no_ninja = ExistingCaps {
         make_jobs: Some(16),
         raw_makeopts: Some("-j16".into()),
@@ -315,27 +334,66 @@ fn build_env_honors_emake_ninja_l0_cargo_caps_and_non_fifo_defense() {
     };
     let env_no_ninja = ctrl.build_env_os(
         ParallelismMode::FifoShared { safe_k: 6 },
+        BuildToolKind::NinjaFamily,
         &caps_no_ninja,
         Some(&js),
         true,
         None,
     );
     assert!(env_no_ninja.env_remove.contains(&"NINJAOPTS".to_owned()));
+    assert!(
+        env_no_ninja
+            .env_remove
+            .contains(&"CMAKE_BUILD_PARALLEL_LEVEL".to_owned())
+    );
 
-    // 5. FifoShared when `!ninja_supports_fifo` still sets bounded `NINJAOPTS="-j6"` (defense-in-depth).
+    // 5. FifoShared when `!ninja_supports_fifo` still sets bounded `NINJAOPTS="-j6"` & `CMAKE_BUILD_PARALLEL_LEVEL=6`.
     let env_old_ninja = ctrl.build_env_os(
         ParallelismMode::FifoShared { safe_k: 6 },
+        BuildToolKind::FifoMake,
         &caps_no_ninja,
         Some(&js),
         false,
         None,
     );
     assert_eq!(get_env(&env_old_ninja, "NINJAOPTS"), Some("-j6"));
+    assert_eq!(
+        get_env(&env_old_ninja, "CMAKE_BUILD_PARALLEL_LEVEL"),
+        Some("6")
+    );
 
-    // 6. Panic-free safe_k when target == 1.
+    // 6. Panic-free safe_k when target == 1 & compute_static_k uses admission_headroom (not sibling RSS).
     assert_eq!(
         AdmissionController::compute_fifo_safe_k(1, 2, &ExistingCaps::default()),
         1
+    );
+    let heavy = profile_for("dev-qt/qtbase-6.8");
+    let sib_active = ActiveBuilds {
+        total: 1,
+        live_total_ram_bytes: 8 * GIB,
+        ..Default::default()
+    };
+    let tight_m = HostMetrics {
+        mem: Some(MemSnapshot {
+            total_bytes: 16 * GIB,
+            available_bytes: 4 * GIB,
+        }),
+        total_cores: 16,
+        ..Default::default()
+    };
+    // Only 2 GiB headroom left -> 2 GiB / 768 MiB = 2 threads (must NOT credit sibling's 8 GiB RSS!).
+    assert_eq!(
+        ctrl.compute_static_k(
+            &heavy,
+            &ExistingCaps::default(),
+            &sib_active,
+            &tight_m,
+            16,
+            2 * GIB,
+            false,
+            1
+        ),
+        2
     );
 }
 
@@ -401,6 +459,29 @@ fn aimd_pure_r_live_tmpfs_no_phantom_emergency_and_tier_clamp_works() {
     };
     let clamped = aimd32.clamp_for_admission(&with_llvm, &s2a_metrics, None, false, None, false);
     assert!((4..=6).contains(&clamped), "expected 4..=6, got {clamped}");
+    // Blocker #4: non-FIFO peak RAM added to `unmat_non_fifo_ram_bytes` reduces FIFO pool ceiling.
+    let mut aimd_nf = AimdState::new(16, true);
+    let nf_metrics = HostMetrics {
+        mem: Some(MemSnapshot {
+            total_bytes: 16 * GIB,
+            available_bytes: 10 * GIB,
+        }),
+        total_cores: 16,
+        ..Default::default()
+    };
+    let with_non_fifo = ActiveBuilds {
+        total: 2,
+        fifo_count: 1,
+        non_fifo_reserved: 2,
+        unmat_non_fifo_ram_bytes: 5 * GIB,
+        max_fifo_per_thread_bytes: 768 * MIB,
+        ..Default::default()
+    };
+    // base_pool = 10 - 2 - 5 = 3 GiB -> fifo_ceil = 3 GiB / 768 MiB = 4 -> total = 4 + 2 = 6.
+    assert_eq!(
+        aimd_nf.clamp_for_admission(&with_non_fifo, &nf_metrics, None, false, None, false),
+        6
+    );
 
     // #12 polish: host foreground CPU courtesy cap disabled under cgroup CPU quota.
     let mut aimd_cg = AimdState::new(4, true);
@@ -479,8 +560,88 @@ fn load_average_hysteresis_and_throttle_formatting() {
         Some("load 29.4 > 28.0")
     );
     assert_eq!(
+        ctrl.format_throttle_reason(AdmissionReason::IoPsiPressure, &active, &metrics)
+            .as_deref(),
+        Some("PSI I/O")
+    );
+    assert_eq!(
         ctrl.format_throttle_reason(AdmissionReason::LowMemory, &active, &metrics)
             .as_deref(),
         Some("RAM 2.1 GiB free")
     );
+
+    // Blind-review regressions: IO PSI -> IoPsiPressure, Yellow->Emergency skips cooldown,
+    // reset_on_idle clears stale pressure, and cgroup_cpu_constrained leak triggers drain.
+    let mut a = AimdState::new(12, true);
+    let act = ActiveBuilds {
+        total: 1,
+        fifo_count: 1,
+        max_fifo_per_thread_bytes: 512 * MIB,
+        ..Default::default()
+    };
+    let io_m = HostMetrics {
+        io_psi: Some(PsiSnapshot {
+            full_avg10: 15.0,
+            ..Default::default()
+        }),
+        mem: Some(MemSnapshot {
+            total_bytes: 16 * GIB,
+            available_bytes: 10 * GIB,
+        }),
+        total_cores: 12,
+        ..Default::default()
+    };
+    let o_io = a.tick(t0, &act, &io_m, Some(6), false, Some(1), ctrl.config());
+    assert_eq!(o_io.pressure, PressureLevel::YellowShrink);
+    assert_eq!(
+        a.admission_pause_reason(t0),
+        Some(AdmissionReason::IoPsiPressure)
+    );
+    assert_eq!(o_io.target_slots, 10);
+    // Escalate to Emergency 500ms later (< 1.5s Yellow cooldown): must halve immediately!
+    let em_m = HostMetrics {
+        psi: Some(PsiSnapshot {
+            full_avg10: 5.0,
+            ..Default::default()
+        }),
+        ..io_m.clone()
+    };
+    let o_em = a.tick(
+        t0 + Duration::from_millis(500),
+        &act,
+        &em_m,
+        Some(6),
+        false,
+        Some(1),
+        ctrl.config(),
+    );
+    assert_eq!(o_em.target_slots, 5);
+    a.reset_on_idle();
+    assert_eq!(a.pressure(), PressureLevel::Green);
+    assert_eq!(a.admission_pause_reason(t0 + Duration::from_secs(1)), None);
+
+    // Cgroup-constrained container still triggers drain-to-reseed on suspected leak even if host CPU is busy.
+    let cg_m = HostMetrics {
+        total_cores: 4,
+        cgroup_cpu_constrained: true,
+        cpu_stat: Some(CpuStatSample {
+            user: 0,
+            nice: 90,
+            busy: 90,
+            total: 100,
+        }),
+        ..Default::default()
+    };
+    let mut cg_a = AimdState::new(4, true);
+    let _ = cg_a.tick(t0, &act, &cg_m, Some(1), true, Some(0), ctrl.config());
+    let o_cg = cg_a.tick(
+        t0 + Duration::from_secs(6),
+        &act,
+        &cg_m,
+        Some(1),
+        true,
+        Some(0),
+        ctrl.config(),
+    );
+    assert!(o_cg.trigger_drain_to_reseed);
 }

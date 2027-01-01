@@ -143,21 +143,6 @@ impl FifoJobserver {
         (&self.handle).write_all(&[token])
     }
 
-    /// Drains any remaining bytes from the FIFO and restores the token count to
-    /// [`Self::initial_tokens`] (`capacity - 1`).
-    ///
-    /// Must be called ONLY when no child build processes are active
-    /// (`active_builds.total == 0`) so tokens leaked by OOM-killed or
-    /// `SIGKILL`ed children never permanently starve later builds to `-j1`.
-    /// Returns the number of leaked tokens replenished.
-    pub fn reseed_tokens(&self) -> io::Result<usize> {
-        let (drained, _) = drain_fd_up_to(self.handle.as_raw_fd(), usize::MAX, None)?;
-        if self.initial_tokens > 0 {
-            (&self.handle).write_all(&vec![b'+'; self.initial_tokens])?;
-        }
-        Ok(self.initial_tokens.saturating_sub(drained))
-    }
-
     /// Builds the `MAKEFLAGS` value with `-j<jobs> --jobserver-auth=fifo:<path>`,
     /// stripping any prior `--jobserver-auth=...`, `--jobserver-fds=...`,
     /// `--jobserver-style=...`, packed short `-j` flags (`-kwj4`, `kwj4`, `kj`),
