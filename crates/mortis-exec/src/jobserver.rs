@@ -11,6 +11,7 @@
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{
     DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, fchown,
@@ -21,6 +22,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_kernel::{EffectKey, Journal};
 use mortis_store::sys::safe_fs::{is_effective_root, random_u64};
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
 
 /// Maximum tokens pre-loaded into a single FIFO write (stays well within Linux
 /// `PIPE_BUF` = 4096 so non-blocking initialization never returns `EAGAIN`).
@@ -85,54 +88,35 @@ impl FifoJobserver {
         let safe_base =
             validate_jobserver_base_dir(base_dir, is_effective_root(), lookup_portage_ids())?;
         let dir = create_private_dir(&safe_base)?;
-        let fifo_path = dir.join("jobserver.fifo");
-        if !is_safe_jobserver_path(&fifo_path) {
-            let _ = fs::remove_dir_all(&dir);
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "jobserver FIFO path contains unsafe whitespace or ':'",
-            ));
-        }
-
-        if let Err(err) = create_fifo(&fifo_path) {
-            let _ = fs::remove_dir_all(&dir);
-            return Err(err);
-        }
-
-        // Open the FIFO while `dir` is still private `0700` with `O_NOFOLLOW |
-        // O_NONBLOCK` and verify `S_ISFIFO` via `fstat` BEFORE widening
-        // directory/FIFO group permissions (`S-13`).
-        let mut handle = match open_fifo_nofollow(&fifo_path) {
-            Ok(f) => f,
-            Err(err) => {
-                let _ = fs::remove_dir_all(&dir);
-                return Err(err);
+        let init = (|| -> io::Result<Self> {
+            let fifo_path = dir.join("jobserver.fifo");
+            if !is_safe_jobserver_path(&fifo_path) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "jobserver FIFO path contains unsafe whitespace or ':'",
+                ));
             }
-        };
-
-        if let Err(err) =
-            configure_userpriv_access(&dir, &handle, is_effective_root(), lookup_portage_ids())
-        {
-            let _ = fs::remove_dir_all(&dir);
-            return Err(err);
-        }
-
-        let initial_tokens = capacity.saturating_sub(1).min(MAX_FIFO_TOKENS);
-        if initial_tokens > 0 {
-            let buf = vec![b'+'; initial_tokens];
-            if let Err(err) = handle.write_all(&buf) {
-                let _ = fs::remove_dir_all(&dir);
-                return Err(err);
+            create_fifo(&fifo_path)?;
+            // Open while `dir` is still `0700` with `O_NOFOLLOW | O_NONBLOCK`
+            // and verify `S_ISFIFO` BEFORE widening group permissions (`S-13`).
+            let mut handle = open_fifo_nofollow(&fifo_path)?;
+            configure_userpriv_access(&dir, &handle, is_effective_root(), lookup_portage_ids())?;
+            let initial_tokens = capacity.saturating_sub(1).min(MAX_FIFO_TOKENS);
+            if initial_tokens > 0 {
+                handle.write_all(&vec![b'+'; initial_tokens])?;
             }
+            Ok(Self {
+                dir: dir.clone(),
+                fifo_path,
+                handle,
+                capacity,
+                initial_tokens,
+            })
+        })();
+        if init.is_err() {
+            let _ = fs::remove_dir_all(&dir);
         }
-
-        Ok(Self {
-            dir,
-            fifo_path,
-            handle,
-            capacity,
-            initial_tokens,
-        })
+        init
     }
 
     /// Path to the named pipe passed to `--jobserver-auth=fifo:<path>`.
@@ -192,20 +176,9 @@ impl FifoJobserver {
     /// `SIGKILL`ed children never permanently starve later builds to `-j1`.
     /// Returns the number of leaked tokens replenished.
     pub fn reseed_tokens(&self) -> io::Result<usize> {
-        let mut drained = 0usize;
-        let mut buf = [0u8; 256];
-        loop {
-            match (&self.handle).read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => drained += n,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
+        let (drained, _) = drain_fd_up_to(self.handle.as_raw_fd(), usize::MAX, None)?;
         if self.initial_tokens > 0 {
-            let buf = vec![b'+'; self.initial_tokens];
-            (&self.handle).write_all(&buf)?;
+            (&self.handle).write_all(&vec![b'+'; self.initial_tokens])?;
         }
         Ok(self.initial_tokens.saturating_sub(drained))
     }
@@ -215,19 +188,7 @@ impl FifoJobserver {
     /// `--jobserver-style=...`, packed short `-j` flags (`-kwj4`, `kwj4`, `kj`),
     /// or `-j`/`--jobs` flags (including bare `-j`, `--jobs`, `--jobs=`) (`O-15`/`E1-08`).
     pub fn makeflags_value(&self, existing: Option<&str>, jobs: usize) -> String {
-        let j_flag = format!("-j{}", jobs.max(1));
-        let auth = format!("--jobserver-auth=fifo:{}", self.fifo_path.display());
-        let Some(prev) = existing.map(str::trim).filter(|s| !s.is_empty()) else {
-            return format!("{j_flag} {auth}");
-        };
-        let mut parts = strip_makeflags_job_tokens(prev);
-        if let Some(dd_pos) = parts.iter().position(|t| t == "--") {
-            parts.splice(dd_pos..dd_pos, [j_flag, auth]);
-        } else {
-            parts.push(j_flag);
-            parts.push(auth);
-        }
-        parts.join(" ")
+        build_makeflags_with_jobserver(existing, jobs, &self.fifo_path)
     }
 
     /// Builds the `SANDBOX_WRITE` value with `<fifo_path>` appended (colon-separated,
@@ -290,6 +251,295 @@ impl Drop for FifoJobserver {
     fn drop(&mut self) {
         let _ = cleanup_paths(&self.fifo_path, &self.dir);
     }
+}
+
+/// Builds `MAKEFLAGS` from `raw_makeopts` (never ambient `MAKEFLAGS`),
+/// preserving non-`-j` user flags (`-Otarget`, `-k`, `-l`, `-- ...`) across
+/// Portage `emake` (`[[ -n ${MAKEFLAGS} ]] && unset MAKEOPTS`) while stripping
+/// `-j`/`--jobs`/packed `-kjN`/`--jobserver-*` and inserting
+/// `-j<safe_k> --jobserver-auth=fifo:<path>` before `--`.
+pub fn build_makeflags_with_jobserver(
+    raw_makeopts: Option<&str>,
+    safe_k: usize,
+    fifo_path: &Path,
+) -> String {
+    let j_flag = format!("-j{}", safe_k.max(1));
+    let auth = format!("--jobserver-auth=fifo:{}", fifo_path.display());
+    let Some(prev) = raw_makeopts.map(str::trim).filter(|s| !s.is_empty()) else {
+        return format!("{j_flag} {auth}");
+    };
+    let mut parts = crate::admission::parse_and_strip_job_tokens(prev, true, true).0;
+    if let Some(dd_pos) = parts.iter().position(|t| t == "--") {
+        parts.splice(dd_pos..dd_pos, [j_flag, auth]);
+    } else {
+        parts.push(j_flag);
+        parts.push(auth);
+    }
+    parts.join(" ")
+}
+
+/// Dynamic POSIX FIFO jobserver token controller with strict conservation
+/// (`tokens_in_fifo + tokens_in_children + vault.len() + leaked == t_max`).
+///
+/// Withholds idle or returned tokens via an `O_RDWR | O_NONBLOCK` [`AsyncFd`]
+/// (`EPOLLIN`) and releases only vaulted bytes without minting fresh tokens.
+#[derive(Debug)]
+pub struct JobserverVault {
+    jobserver: Arc<FifoJobserver>,
+    async_fd: AsyncFd<OwnedFd>,
+    vault: Vec<u8>,
+    t_max: usize,
+    target_vault: usize,
+    suspected_leak: bool,
+    drain_to_reseed: bool,
+}
+
+impl JobserverVault {
+    /// Creates a [`JobserverVault`] with a dedicated `O_RDWR | O_NONBLOCK`
+    /// FIFO descriptor. Must be called inside a Tokio runtime context.
+    #[allow(unsafe_code)]
+    pub fn new(jobserver: Arc<FifoJobserver>) -> io::Result<Self> {
+        let file = open_fifo_nofollow(jobserver.path())?;
+        // SAFETY: `OwnedFd` exclusively owns this live `O_NONBLOCK` FIFO fd
+        // and keeps it open until `AsyncFd` is dropped and deregistered.
+        let async_fd =
+            unsafe { AsyncFd::register_with_interest(OwnedFd::from(file), Interest::READABLE) }?;
+        let t_max = jobserver.initial_tokens();
+        Ok(Self {
+            jobserver,
+            async_fd,
+            vault: Vec::with_capacity(t_max),
+            t_max,
+            target_vault: 0,
+            suspected_leak: false,
+            drain_to_reseed: false,
+        })
+    }
+
+    /// Total configured concurrency capacity.
+    pub fn capacity(&self) -> usize {
+        self.jobserver.capacity()
+    }
+
+    /// Total conserved explicit tokens (`capacity - 1`, capped at `PIPE_BUF`).
+    pub fn t_max(&self) -> usize {
+        self.t_max
+    }
+
+    /// Number of explicit tokens currently withheld in the vault.
+    pub fn vault_len(&self) -> usize {
+        self.vault.len()
+    }
+
+    /// Target number of tokens to hold in the vault.
+    pub fn target_vault(&self) -> usize {
+        self.target_vault
+    }
+
+    /// Whether an abnormal child signal exit flagged a possible token leak.
+    pub fn suspected_leak(&self) -> bool {
+        self.suspected_leak
+    }
+
+    /// Whether new FIFO admissions are paused to drain active builds for reseed.
+    pub fn drain_to_reseed(&self) -> bool {
+        self.drain_to_reseed
+    }
+
+    /// Flags a suspected token leak after a signal-terminated FIFO build.
+    pub fn mark_suspected_leak(&mut self) {
+        self.suspected_leak = true;
+    }
+
+    /// Toggles drain-to-reseed mode while active FIFO builds finish.
+    pub fn set_drain_to_reseed(&mut self, draining: bool) {
+        self.drain_to_reseed = draining;
+    }
+
+    /// Returns the underlying shared [`FifoJobserver`].
+    pub fn jobserver(&self) -> &Arc<FifoJobserver> {
+        &self.jobserver
+    }
+
+    /// Reconciles vaulted tokens against `target_global_slots`,
+    /// `active_fifo_builds` (1 implicit slot each), and `non_fifo_reserved`,
+    /// releasing vaulted bytes or synchronously pre-draining idle FIFO bytes.
+    pub fn reconcile(
+        &mut self,
+        target_global_slots: usize,
+        active_fifo_builds: usize,
+        non_fifo_reserved: usize,
+    ) {
+        let desired_explicit = target_global_slots
+            .saturating_sub(active_fifo_builds.saturating_add(non_fifo_reserved));
+        self.target_vault = self.t_max.saturating_sub(desired_explicit);
+        if self.vault.len() > self.target_vault {
+            self.release_from_vault(self.vault.len() - self.target_vault);
+        } else if self.vault.len() < self.target_vault {
+            let _ = self.drain_fifo_nonblocking();
+        }
+    }
+
+    /// Returns `true` while fewer tokens are vaulted than `target_vault`.
+    pub fn needs_reclaim(&self) -> bool {
+        self.vault.len() < self.target_vault
+    }
+
+    /// Event-driven (`EPOLLIN`) reclaimer awaiting `AsyncFd::readable()` only
+    /// while [`Self::needs_reclaim`] is true. Cancel-safe for `tokio::select!`.
+    pub async fn wait_and_reclaim(&mut self) -> io::Result<usize> {
+        let mut reclaimed = 0usize;
+        while self.needs_reclaim() {
+            let (got, eof) = self.drain_fifo_nonblocking()?;
+            reclaimed += got;
+            if !self.needs_reclaim() || eof {
+                break;
+            }
+            let mut guard = self.async_fd.readable().await?;
+            let fd = guard.get_inner().as_raw_fd();
+            let want = self.target_vault.saturating_sub(self.vault.len());
+            let (got, eof) = drain_fd_up_to(fd, want, Some(&mut self.vault))?;
+            reclaimed += got;
+            if self.needs_reclaim() {
+                guard.clear_ready();
+                if eof {
+                    break;
+                }
+            } else {
+                guard.retain_ready();
+                break;
+            }
+        }
+        Ok(reclaimed)
+    }
+
+    /// Unread bytes currently buffered in the FIFO via Linux `ioctl(FIONREAD)`.
+    #[allow(unsafe_code)]
+    pub fn fionread_unread(&self) -> Option<usize> {
+        #[cfg(not(target_os = "linux"))]
+        return None;
+        #[cfg(target_os = "linux")]
+        {
+            let mut unread: libc::c_int = 0;
+            // SAFETY: `FIONREAD` on an open pipe/FIFO writes one `c_int`.
+            let rc = unsafe {
+                libc::ioctl(
+                    self.async_fd.as_raw_fd(),
+                    libc::FIONREAD,
+                    std::ptr::addr_of_mut!(unread),
+                )
+            };
+            (rc == 0 && unread >= 0).then_some(unread as usize)
+        }
+    }
+
+    /// Live FIFO-backed worker slots `W_fifo` (`t_max - vault - unread + active`).
+    pub fn active_fifo_workers(&self, active_fifo_builds: usize) -> Option<usize> {
+        let unread = self.fionread_unread()?;
+        Some(
+            self.t_max
+                .saturating_sub(self.vault.len())
+                .saturating_sub(unread)
+                .saturating_add(active_fifo_builds),
+        )
+    }
+
+    /// Reseeds FIFO + vault to exact `t_max` split for `target_global_slots`,
+    /// clearing leak/drain flags. Call ONLY when `active_fifo_builds == 0`.
+    pub fn reseed_when_idle(&mut self, target_global_slots: usize) -> io::Result<usize> {
+        let fd = self.async_fd.as_raw_fd();
+        let (fifo_present, _) = drain_fd_up_to(fd, usize::MAX, None)?;
+        let leaked = self
+            .t_max
+            .saturating_sub(self.vault.len().saturating_add(fifo_present));
+        let desired_fifo = target_global_slots.saturating_sub(1).min(self.t_max);
+        self.target_vault = self.t_max.saturating_sub(desired_fifo);
+        self.vault.clear();
+        self.vault.resize(self.target_vault, b'+');
+        if desired_fifo > 0 && write_fd_partial(fd, &vec![b'+'; desired_fifo])? < desired_fifo {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short write reseeding jobserver FIFO",
+            ));
+        }
+        self.suspected_leak = false;
+        self.drain_to_reseed = false;
+        Ok(leaked)
+    }
+
+    fn drain_fifo_nonblocking(&mut self) -> io::Result<(usize, bool)> {
+        let want = self.target_vault.saturating_sub(self.vault.len());
+        drain_fd_up_to(self.async_fd.as_raw_fd(), want, Some(&mut self.vault))
+    }
+
+    fn release_from_vault(&mut self, count: usize) {
+        let count = count.min(self.vault.len());
+        if count == 0 {
+            return;
+        }
+        let start = self.vault.len() - count;
+        if let Ok(written) = write_fd_partial(self.async_fd.as_raw_fd(), &self.vault[start..])
+            && written > 0
+        {
+            self.vault.drain(start..start + written);
+        }
+    }
+}
+
+impl Drop for JobserverVault {
+    fn drop(&mut self) {
+        self.release_from_vault(self.vault.len());
+    }
+}
+
+#[allow(unsafe_code)]
+fn drain_fd_up_to(
+    fd: RawFd,
+    limit: usize,
+    mut dst: Option<&mut Vec<u8>>,
+) -> io::Result<(usize, bool)> {
+    let (mut total, mut buf) = (0usize, [0u8; 256]);
+    while total < limit {
+        let want = (limit - total).min(buf.len());
+        // SAFETY: `fd` is a valid non-blocking FIFO fd and `buf[..want]` is writable.
+        let rc = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), want) };
+        match rc {
+            0 => return Ok((total, true)),
+            n if n > 0 => {
+                let n = n as usize;
+                if let Some(v) = dst.as_deref_mut() {
+                    v.extend_from_slice(&buf[..n]);
+                }
+                total += n;
+            }
+            _ => match io::Error::last_os_error() {
+                e if e.kind() == io::ErrorKind::WouldBlock => break,
+                e if e.kind() == io::ErrorKind::Interrupted => continue,
+                e => return Err(e),
+            },
+        }
+    }
+    Ok((total, false))
+}
+
+#[allow(unsafe_code)]
+fn write_fd_partial(fd: RawFd, buf: &[u8]) -> io::Result<usize> {
+    let mut written = 0usize;
+    while written < buf.len() {
+        let chunk = &buf[written..];
+        // SAFETY: `fd` is a valid non-blocking FIFO fd and `chunk` is readable.
+        let rc = unsafe { libc::write(fd, chunk.as_ptr().cast(), chunk.len()) };
+        match rc {
+            0 => break,
+            n if n > 0 => written += n as usize,
+            _ => match io::Error::last_os_error() {
+                e if e.kind() == io::ErrorKind::WouldBlock => break,
+                e if e.kind() == io::ErrorKind::Interrupted => continue,
+                e => return if written > 0 { Ok(written) } else { Err(e) },
+            },
+        }
+    }
+    Ok(written)
 }
 
 fn is_safe_jobserver_path(path: &Path) -> bool {
@@ -376,13 +626,6 @@ pub(crate) fn validate_jobserver_base_dir(
         }
     }
     Ok(resolved)
-}
-
-/// Strips `-j`/`--jobs`, `--jobserver-{auth,fds,style}`, and packed short flags
-/// containing `j` (e.g. `-kwj4`, `kwj4`, `kj`, `-kj 4`) from `MAKEFLAGS`,
-/// delegating to the unified job-flag parser in `admission::caps` (`PAR-10`).
-fn strip_makeflags_job_tokens(raw: &str) -> Vec<String> {
-    crate::admission::parse_and_strip_job_tokens(raw, true, true).0
 }
 
 fn create_private_dir(base_dir: &Path) -> io::Result<PathBuf> {
@@ -489,255 +732,14 @@ pub(crate) fn configure_userpriv_access(
 }
 
 fn cleanup_paths(fifo: &Path, dir: &Path) -> io::Result<()> {
-    match fs::remove_file(fifo) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    match fs::remove_dir(dir) {
-        Ok(()) => Ok(()),
+    let ignore_missing = |res: io::Result<()>| match res {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
-    }
+        other => other,
+    };
+    ignore_missing(fs::remove_file(fifo))?;
+    ignore_missing(fs::remove_dir(dir))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fifo_token_round_trip_and_drop_cleanup() {
-        let js = FifoJobserver::new(4).expect("create FIFO jobserver");
-        assert_eq!(js.capacity(), 4);
-        assert_eq!(js.initial_tokens(), 3);
-        let fifo_path = js.path().to_path_buf();
-        let dir_path = js.dir().to_path_buf();
-        assert!(fifo_path.exists());
-
-        // Acquire all 3 tokens (N - 1); 4th attempt must report WouldBlock (None).
-        let mut acquired = Vec::new();
-        for _ in 0..3 {
-            acquired.push(js.try_acquire_token().unwrap().expect("token expected"));
-        }
-        assert_eq!(acquired, vec![b'+', b'+', b'+']);
-        assert_eq!(js.try_acquire_token().unwrap(), None);
-
-        // Release tokens back and verify another reader can acquire them.
-        for tok in acquired {
-            js.release_token(tok).unwrap();
-        }
-        let external = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(&fifo_path)
-            .unwrap();
-        let mut buf = [0u8; 3];
-        assert_eq!((&external).read(&mut buf).unwrap(), 3);
-        assert_eq!(&buf, b"+++");
-        (&external).write_all(&buf).unwrap();
-
-        drop(external);
-        drop(js);
-        assert!(!fifo_path.exists(), "FIFO removed on drop");
-        assert!(!dir_path.exists(), "private dir removed on drop");
-    }
-
-    #[test]
-    fn capacity_one_has_zero_explicit_tokens() {
-        let js = FifoJobserver::new(1).unwrap();
-        assert_eq!(js.initial_tokens(), 0);
-        assert_eq!(js.try_acquire_token().unwrap(), None);
-    }
-
-    #[test]
-    fn makeflags_and_sandbox_write_formatting() {
-        let js = FifoJobserver::new(4).unwrap();
-        let p = js.path().display().to_string();
-
-        assert_eq!(
-            js.makeflags_value(None, 4),
-            format!("-j4 --jobserver-auth=fifo:{p}")
-        );
-        assert_eq!(
-            js.makeflags_value(Some("-w -j12 --jobserver-auth=3,4 -s"), 4),
-            format!("-w -s -j4 --jobserver-auth=fifo:{p}")
-        );
-        // O-15 / E1-08: strip bare `-j`, `--jobs`, `--jobs=`, packed short flags,
-        // legacy `--jobserver-fds=*`, and `--jobserver-style=*`.
-        assert_eq!(
-            js.makeflags_value(
-                Some(
-                    "-w -j --jobs --jobs= --jobserver-fds=3,4 --jobserver-style=fifo --keep-going"
-                ),
-                4
-            ),
-            format!("-w --keep-going -j4 --jobserver-auth=fifo:{p}")
-        );
-        assert_eq!(
-            js.makeflags_value(Some("kwj4 --jobserver-style pipe -s"), 4),
-            format!("kw -s -j4 --jobserver-auth=fifo:{p}")
-        );
-        assert_eq!(
-            js.makeflags_value(Some("-kj 8 -- -j9"), 4),
-            format!("-k -j4 --jobserver-auth=fifo:{p} -- -j9")
-        );
-        assert_eq!(
-            js.makeflags_value(Some("-- FOO=1"), 4),
-            format!("-j4 --jobserver-auth=fifo:{p} -- FOO=1")
-        );
-
-        assert_eq!(js.sandbox_write_value(None), p);
-        assert_eq!(
-            js.sandbox_write_value(Some("/dev/null:/var/tmp")),
-            format!("/dev/null:/var/tmp:{p}")
-        );
-        // No duplicate append when path already listed.
-        assert_eq!(
-            js.sandbox_write_value(Some(&format!("/dev/null:{p}"))),
-            format!("/dev/null:{p}")
-        );
-        // E1-01: lossless non-UTF-8 SANDBOX_WRITE preservation.
-        let raw_non_utf8 = OsString::from_vec(b"/dev/null:/tmp/bad\xff\xfedir".to_vec());
-        let joined = js.sandbox_write_value_os(Some(&raw_non_utf8));
-        assert!(
-            joined
-                .as_bytes()
-                .starts_with(b"/dev/null:/tmp/bad\xff\xfedir:")
-        );
-        assert!(
-            joined
-                .as_bytes()
-                .ends_with(js.path().as_os_str().as_bytes())
-        );
-    }
-
-    #[test]
-    fn e1_07_rejects_unsafe_tmpdir_chars_and_untraversable_root_dir_with_fallback() {
-        let base = std::env::temp_dir().join(format!(
-            "mortis-js-e107-{}-{}",
-            std::process::id(),
-            SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let space_dir = base.join("has space");
-        let colon_dir = base.join("has:colon");
-        let private_dir = base.join("root-only");
-        fs::create_dir_all(&space_dir).unwrap();
-        fs::create_dir_all(&colon_dir).unwrap();
-        fs::create_dir_all(&private_dir).unwrap();
-        fs::set_permissions(&private_dir, Permissions::from_mode(0o700)).unwrap();
-
-        assert_eq!(
-            FifoJobserver::new_in(&space_dir, 4).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-        assert_eq!(
-            FifoJobserver::new_in(&colon_dir, 4).unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
-
-        // Simulate root running with a 0700 TMPDIR that portage (different uid/gid) cannot traverse.
-        let other_gid = fs::metadata(&private_dir).unwrap().gid().wrapping_add(1);
-        let other_uid = fs::metadata(&private_dir).unwrap().uid().wrapping_add(1);
-        assert_eq!(
-            validate_jobserver_base_dir(&private_dir, true, Some((Some(other_uid), other_gid)))
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::PermissionDenied
-        );
-
-        // Fallback cleanly recovers on `/tmp` when preferred base dir has whitespace/`:`.
-        let js = FifoJobserver::new_with_fallback(&space_dir, Path::new("/tmp"), 2).unwrap();
-        assert!(js.dir().starts_with("/tmp"));
-        drop(js);
-
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn journal_rollback_removes_fifo_cleanly() {
-        let js = FifoJobserver::new(2).unwrap();
-        let fifo = js.path().to_path_buf();
-        let dir = js.dir().to_path_buf();
-        let mut journal = Journal::default();
-        js.register_in_journal(&mut journal);
-        let failures = journal.rollback();
-        assert!(failures.is_empty());
-        assert!(!fifo.exists());
-        assert!(!dir.exists());
-        // Dropping afterwards must remain idempotent.
-        drop(js);
-    }
-
-    #[test]
-    fn reseed_tokens_replenishes_leaked_tokens_to_initial_capacity() {
-        let js = FifoJobserver::new(5).unwrap();
-        assert_eq!(js.initial_tokens(), 4);
-
-        // Simulate SIGKILLed children leaking 3 of the 4 tokens.
-        for _ in 0..3 {
-            assert_eq!(js.try_acquire_token().unwrap(), Some(b'+'));
-        }
-        assert_eq!(js.reseed_tokens().unwrap(), 3);
-
-        // Full capacity (4 explicit tokens) is available again.
-        for _ in 0..4 {
-            assert_eq!(js.try_acquire_token().unwrap(), Some(b'+'));
-        }
-        assert_eq!(js.try_acquire_token().unwrap(), None);
-
-        // Reseeding an empty FIFO restores all 4 tokens.
-        assert_eq!(js.reseed_tokens().unwrap(), 4);
-        assert_eq!(js.reseed_tokens().unwrap(), 0);
-    }
-
-    #[test]
-    fn userpriv_permissions_support_portage_group_and_refuse_world_writable_fallback() {
-        use std::os::unix::fs::MetadataExt;
-
-        let js = FifoJobserver::new(2).unwrap();
-        let mode_of = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
-
-        // Non-root stays strictly 0700 / 0600.
-        configure_userpriv_access(js.dir(), &js.handle, false, Some((Some(250), 250))).unwrap();
-        assert_eq!(mode_of(js.dir()), 0o700);
-        assert_eq!(mode_of(js.path()), 0o600);
-
-        // Root with accessible group keeps dir owned by original UID (not switched to
-        // portage UID!) with 0750 dir + 0660 FIFO.
-        let self_meta = fs::metadata(js.dir()).unwrap();
-        configure_userpriv_access(
-            js.dir(),
-            &js.handle,
-            true,
-            Some((Some(self_meta.uid().wrapping_add(1)), self_meta.gid())),
-        )
-        .unwrap();
-        assert_eq!(fs::metadata(js.dir()).unwrap().uid(), self_meta.uid());
-        assert_eq!(mode_of(js.dir()), 0o750);
-        assert_eq!(mode_of(js.path()), 0o660);
-
-        // Non-FIFO handle MUST be rejected fail-closed (`S-13`).
-        let reg_path = js.dir().join("not-a-fifo");
-        let reg_file = File::create(&reg_path).unwrap();
-        assert_eq!(
-            configure_userpriv_access(js.dir(), &reg_file, false, None)
-                .unwrap_err()
-                .kind(),
-            io::ErrorKind::InvalidInput
-        );
-        let _ = fs::remove_file(&reg_path);
-
-        // Root without portage group MUST fail closed (never chmod to world-writable 0666).
-        let err = configure_userpriv_access(js.dir(), &js.handle, true, None).unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-        assert_ne!(mode_of(js.path()), 0o666);
-
-        // `open_fifo_nofollow` MUST reject a symlink pointing to the FIFO (`S-13`).
-        let sym_fifo = js.dir().join("symlink.fifo");
-        std::os::unix::fs::symlink(js.path(), &sym_fifo).unwrap();
-        assert!(open_fifo_nofollow(&sym_fifo).is_err());
-        let _ = fs::remove_file(&sym_fifo);
-    }
-}
+#[path = "jobserver_tests.rs"]
+mod tests;

@@ -32,6 +32,16 @@ use crate::seam::BuildTask;
 /// Upper bound when reading small `build-info/` control files (`S-06`).
 pub(crate) const MAX_BUILD_INFO_BYTES: u64 = 1024 * 1024;
 
+/// Effective CPU and I/O scheduling politeness applied to spawned `ebuild`
+/// build processes in `pre_exec`.
+#[allow(dead_code)] // Wired into PortageBuildRunner in Stage 2.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChildPoliteness {
+    pub(crate) niceness: Option<libc::c_int>,
+    pub(crate) sched_batch: bool,
+    pub(crate) ioprio_be_lowest: bool,
+}
+
 /// Parses `PORTAGE_NICENESS` as a signed nice increment (matching Portage
 /// `_emerge/actions.py::nice`: `renice -n <priority> <pid>`).
 pub(crate) fn parse_portage_niceness(raw: &str) -> Option<i32> {
@@ -54,6 +64,54 @@ pub(crate) fn target_nice_priority(delta: i32) -> Option<libc::c_int> {
     let cur = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
     let target = cur.saturating_add(delta).clamp(-20, 19);
     (target != cur).then_some(target)
+}
+
+/// Resolves default or user-configured child politeness (`PORTAGE_NICENESS`,
+/// `PORTAGE_IONICE_COMMAND`). Explicit `"0"` disables both `nice +10` and `SCHED_BATCH`.
+#[allow(dead_code)] // Wired into PortageBuildRunner in Stage 2.
+pub(crate) fn resolve_child_politeness(
+    raw_niceness: Option<&str>,
+    raw_ionice_cmd: Option<&str>,
+) -> ChildPoliteness {
+    let (niceness, sched_batch) = match raw_niceness {
+        None => (target_nice_priority(10), true),
+        Some(raw) => (
+            parse_portage_niceness(raw).and_then(target_nice_priority),
+            false,
+        ),
+    };
+    ChildPoliteness {
+        niceness,
+        sched_batch,
+        ioprio_be_lowest: raw_ionice_cmd.is_none(),
+    }
+}
+
+/// Async-signal-safe `pre_exec` helper applying [`ChildPoliteness`] best-effort.
+#[allow(unsafe_code, dead_code)] // Wired into PortageBuildRunner in Stage 2.
+pub(crate) unsafe fn apply_child_politeness_pre_exec(politeness: ChildPoliteness) {
+    if let Some(n) = politeness.niceness {
+        // SAFETY: `setpriority(2)` on current child is async-signal-safe.
+        let _ = unsafe { libc::setpriority(libc::PRIO_PROCESS, 0, n) };
+    }
+    #[cfg(target_os = "linux")]
+    if politeness.sched_batch {
+        let param = libc::sched_param { sched_priority: 0 };
+        // SAFETY: `sched_setscheduler(2)` on `pid == 0` is async-signal-safe.
+        let _ = unsafe { libc::sched_setscheduler(0, libc::SCHED_BATCH, &param) };
+    }
+    #[cfg(target_os = "linux")]
+    if politeness.ioprio_be_lowest {
+        // SAFETY: `SYS_ioprio_set` with `c_long` args (`aarch64-musl` ABI) is async-signal-safe.
+        let _ = unsafe {
+            libc::syscall(
+                libc::SYS_ioprio_set,
+                1 as libc::c_long,
+                0 as libc::c_long,
+                ((2_i32 << 13) | 7) as libc::c_long,
+            )
+        };
+    }
 }
 
 /// Splits a shell-style command string (handling single/double quotes and
@@ -691,103 +749,112 @@ mod tests {
     use mortis_pms::{parse_iuse, parse_keywords};
     use mortis_store::config::PortageConfig;
 
-    use super::pkg_test_allowed;
+    use super::{
+        ChildPoliteness, apply_child_politeness_pre_exec, pkg_test_allowed,
+        resolve_child_politeness, target_nice_priority,
+    };
+
+    #[test]
+    fn child_politeness_resolution_and_opt_outs() {
+        let cases = [
+            (None, None, target_nice_priority(10), true, true),
+            (Some("0"), None, None, false, true),
+            (
+                Some("+5"),
+                Some("ionice -c 3 -p ${PID}"),
+                target_nice_priority(5),
+                false,
+                false,
+            ),
+            (Some("15"), Some(""), target_nice_priority(15), false, false),
+        ];
+        for (raw_n, raw_io, niceness, sched_batch, ioprio_be_lowest) in cases {
+            assert_eq!(
+                resolve_child_politeness(raw_n, raw_io),
+                ChildPoliteness {
+                    niceness,
+                    sched_batch,
+                    ioprio_be_lowest
+                }
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn child_politeness_pre_exec_applies_nice_and_sched_batch() {
+        use std::os::unix::process::CommandExt;
+
+        let pol = resolve_child_politeness(None, None);
+        let mut cmd = std::process::Command::new("cat");
+        cmd.arg("/proc/self/stat");
+        #[allow(unsafe_code)]
+        unsafe {
+            cmd.pre_exec(move || {
+                apply_child_politeness_pre_exec(pol);
+                Ok(())
+            });
+        }
+        let out = cmd.output().expect("spawn cat /proc/self/stat");
+        assert!(out.status.success());
+        let stat = String::from_utf8_lossy(&out.stdout);
+        let tail = stat.rsplit_once(')').unwrap().1;
+        let fields: Vec<&str> = tail.split_whitespace().collect();
+        if let Some(exp) = pol.niceness {
+            assert_eq!(fields[16].parse::<libc::c_int>().unwrap(), exp);
+        }
+        let policy: libc::c_int = fields[38].parse().unwrap();
+        assert_eq!(policy, libc::SCHED_BATCH);
+    }
 
     #[test]
     fn r2_env3_pkg_test_allowed_honors_package_env_features_and_allow_test_when_precomputed_none() {
         let kws = parse_keywords("amd64").unwrap();
         let iuse = parse_iuse("test").unwrap();
-
-        // 1. `make.globals` sets `FEATURES="sandbox"` (no test); `package.env`
-        //    adds `FEATURES="test"`. With `precomputed_use = None`, `pkg_test_allowed`
-        //    must honor `package.env` `FEATURES="test"` and return `true`.
-        let mut cfg_on = PortageConfig::default();
-        cfg_on
-            .make_globals
-            .insert("FEATURES".into(), "sandbox".into());
-        cfg_on
-            .user_package_env
-            .push(("app-misc/demo".into(), vec!["test-on.conf".into()]));
-        cfg_on.env_files.insert(
-            "test-on.conf".into(),
-            BTreeMap::from([("FEATURES".into(), "test".into())]),
-        );
-        assert!(
+        let check = |cfg: &PortageConfig, restrict: &str, props: &str| {
             pkg_test_allowed(
-                &cfg_on,
+                cfg,
                 "app-misc/demo-1.0",
                 "0",
                 Some("gentoo"),
                 "8",
                 &kws,
                 &iuse,
-                "",
-                "",
+                restrict,
+                props,
                 None,
-            ),
-            "package.env FEATURES=\"test\" must enable src_test when precomputed_use is None"
-        );
+            )
+        };
+        let mk_cfg = |globals: &str, conf: Option<(&str, &str)>, env_k: &str, env_v: &str| {
+            let mut cfg = PortageConfig::default();
+            cfg.make_globals.insert("FEATURES".into(), globals.into());
+            if let Some((k, v)) = conf {
+                cfg.make_conf.insert(k.into(), v.into());
+            }
+            cfg.user_package_env
+                .push(("app-misc/demo".into(), vec!["pkg.conf".into()]));
+            cfg.env_files.insert(
+                "pkg.conf".into(),
+                BTreeMap::from([(env_k.into(), env_v.into())]),
+            );
+            cfg
+        };
 
-        // 2. `make.globals` sets `FEATURES="sandbox test"`; `package.env`
-        //    disables `-test` -> must return `false`.
-        let mut cfg_off = PortageConfig::default();
-        cfg_off
-            .make_globals
-            .insert("FEATURES".into(), "sandbox test".into());
-        cfg_off
-            .user_package_env
-            .push(("app-misc/demo".into(), vec!["test-off.conf".into()]));
-        cfg_off.env_files.insert(
-            "test-off.conf".into(),
-            BTreeMap::from([("FEATURES".into(), "-test".into())]),
-        );
-        assert!(
-            !pkg_test_allowed(
-                &cfg_off,
-                "app-misc/demo-1.0",
-                "0",
-                Some("gentoo"),
-                "8",
-                &kws,
-                &iuse,
-                "",
-                "",
-                None,
+        assert!(check(&mk_cfg("sandbox", None, "FEATURES", "test"), "", ""));
+        assert!(!check(
+            &mk_cfg("sandbox test", None, "FEATURES", "-test"),
+            "",
+            ""
+        ));
+        assert!(check(
+            &mk_cfg(
+                "sandbox test",
+                Some(("ALLOW_TEST", "none")),
+                "ALLOW_TEST",
+                "network"
             ),
-            "package.env FEATURES=\"-test\" must disable src_test when precomputed_use is None"
-        );
-
-        // 3. `RESTRICT="test"` + `PROPERTIES="test_network"`, `make.conf` sets
-        //    `ALLOW_TEST="none"`, `package.env` overrides `ALLOW_TEST="network"`
-        //    with `FEATURES="test"` -> must return `true`.
-        let mut cfg_allow = PortageConfig::default();
-        cfg_allow
-            .make_globals
-            .insert("FEATURES".into(), "sandbox test".into());
-        cfg_allow
-            .make_conf
-            .insert("ALLOW_TEST".into(), "none".into());
-        cfg_allow
-            .user_package_env
-            .push(("app-misc/demo".into(), vec!["allow-net.conf".into()]));
-        cfg_allow.env_files.insert(
-            "allow-net.conf".into(),
-            BTreeMap::from([("ALLOW_TEST".into(), "network".into())]),
-        );
-        assert!(
-            pkg_test_allowed(
-                &cfg_allow,
-                "app-misc/demo-1.0",
-                "0",
-                Some("gentoo"),
-                "8",
-                &kws,
-                &iuse,
-                "test",
-                "test_network",
-                None,
-            ),
-            "package.env ALLOW_TEST=\"network\" must exempt RESTRICT=test when precomputed_use is None"
-        );
+            "test",
+            "test_network",
+        ));
     }
 }
