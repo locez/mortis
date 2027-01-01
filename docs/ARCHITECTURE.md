@@ -1,5 +1,8 @@
 # mortis — Architecture
 
+> **Visual Storyline Guides (Mermaid, 中文):** Start with [docs/architecture/README.md](architecture/README.md)
+> for end-to-end visual walkthroughs of the 9-crate pipeline, solver, merge transactions, CLI boundaries, and anti-rot guardrails.
+
 `mortis` is a standalone Gentoo Portage frontend in Rust built on a **hybrid**
 architecture: pure-Rust configuration, metadata loading, CDCL SAT dependency
 resolution, async prefetching, pipelined DAG execution, and native package
