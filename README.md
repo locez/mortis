@@ -99,6 +99,7 @@ See [docs/BENCHMARKS.md](docs/BENCHMARKS.md) for full Desktop & VPS tables and m
 - [docs/BENCHMARKS.md](docs/BENCHMARKS.md) — Full Desktop & VPS benchmark results and methodology
 - [docs/HOOKS.md](docs/HOOKS.md) — External transaction lifecycle hooks and `config-writer` wire protocol
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Workspace layout, three-phase dataflow, solver/merge design, and parity testing
+- [docs/SCHEDULER.md](docs/SCHEDULER.md) — How Mortis schedules parallel builds: 4-tier sizing, dynamic FIFO Token-Vault, asymmetric AIMD, and host protection
 - [docs/SEMANTICS.md](docs/SEMANTICS.md) — Normative solver rule IDs and Portage subsystem ownership map
 
 ## License

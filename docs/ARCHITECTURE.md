@@ -5,9 +5,10 @@ configuration parsing, dependency resolution, package fetching, and package
 merging with native Rust implementations while keeping every file on disk
 100% compatible with modern `emerge`.
 
-Companion docs: [SEMANTICS.md](SEMANTICS.md) (solver and DAG rule tables),
-[COMPATIBILITY.md](COMPATIBILITY.md) (user-facing guarantees and non-goals),
-[HOOKS.md](HOOKS.md) (external lifecycle hooks), and
+Companion docs: [SCHEDULER.md](SCHEDULER.md) (parallel build scheduling,
+dynamic FIFO jobserver, and AIMD host protection), [SEMANTICS.md](SEMANTICS.md)
+(solver and DAG rule tables), [COMPATIBILITY.md](COMPATIBILITY.md) (user-facing
+guarantees and non-goals), [HOOKS.md](HOOKS.md) (external lifecycle hooks), and
 [BENCHMARKS.md](BENCHMARKS.md) (performance measurements).
 
 ## 1. The Hybrid Model
@@ -169,16 +170,22 @@ before any I/O):
   binpkgs download concurrently as soon as the wave starts. Verified
   `.gpkg.tar` packages unpack and scan ELF metadata in isolated temporary
   directories in parallel while other packages compile or merge.
-- **Resource-gated parallel builds:** Before starting each `ebuild` build, the
-  admission controller checks `/proc/pressure/memory` (PSI), predictive RAM and
-  `tmpfs` `PORTAGE_TMPDIR` headroom (serializing heavyweight builds such as
-  LLVM, Rust, GCC, Chromium, Firefox, WebKitGTK, QtWebEngine, LibreOffice, or
-  `CHECKREQS_MEMORY >= 4 GiB` unless RAM comfortably fits two), `--load-average`,
-  and per-build parallelism caps (`NINJAOPTS`, `CMAKE_BUILD_PARALLEL_LEVEL`,
-  `CARGO_BUILD_JOBS`—never overriding an explicit `-j1`). Multi-job builds share
-  a pure-Rust Linux FIFO jobserver (`MAKEFLAGS` + `SANDBOX_WRITE`), and every
-  spawned process runs in its own process group so failure or
-  `SIGINT`/`SIGTERM` kills the whole child tree via `-pgid`.
+- **Resource-gated parallel builds & dynamic FIFO jobserver:** Ready builds run
+  in critical-path, barrier-first DAG order using 4-tier resource profiles
+  (`Light`/`Standard`/`Heavy`/`Mega`, `*FLAGS`, `CHECKREQS_*`, and opt-in
+  `build-profiles.json` EMA history on live `ROOT == /` weaves). Macro
+  admission checks cgroup v2 limits, zero-double-count unmaterialized peak RAM
+  (via cross-`pid-sandbox` live `RssAnon`), per-mount `st_dev` `PORTAGE_TMPDIR`
+  space, tier concurrency caps, and opt-in `--load-average` hysteresis.
+  Cooperating tools (`emake`, Cargo, and verified BROOT Ninja `>= 1.13`) stay
+  attached to a single wave-scoped FIFO jobserver steered mid-build by an
+  `AsyncFd` Token-Vault and 3-zone asymmetric AIMD controller (`MemAvailable`,
+  memory/IO PSI, `pswpin`), while non-jobserver builds reserve bounded `-jK`
+  slots out of the same global budget. Build children default to `SCHED_BATCH`,
+  `nice +10`, and `IOPRIO_CLASS_BE` priority 7 (overridable via
+  `PORTAGE_NICENESS` / `PORTAGE_IONICE_COMMAND`) and run in isolated process
+  groups with parallel `250ms` `SIGTERM` grace before `-pgid` `SIGKILL`
+  (see [docs/SCHEDULER.md](SCHEDULER.md)).
 - **Serialized merges & `merge-wait` barriers:** Only one package merges or
   unmerges at a time. Ordinary packages merge without stalling unrelated
   sibling builds, whereas `@system` packages, core toolchains (`glibc`, `musl`,
@@ -245,7 +252,7 @@ workspace DAG stays acyclic and Rust-owned logic (`@world`, `CONFIG_PROTECT`,
 | Portage config, repo cache, VDB, or snapshots | `crates/mortis-store/src/{config,cache,vdb,snapshot}/` |
 | `ROOT`-confined paths, `O_NOFOLLOW`, pgrp, or env scrubbing | `crates/mortis-store/src/sys/` |
 | Solver visibility, upgrade rules, DAG ordering, or `depclean` | [docs/SEMANTICS.md](SEMANTICS.md), `crates/mortis-solver/src/{universe,policy,provider,dag,depclean.rs}` |
-| Build admission, FIFO jobserver, or wave scheduler | `crates/mortis-exec/src/{admission,jobserver.rs,plan_dag.rs,scheduler}/` |
+| Build admission, FIFO jobserver, or wave scheduler | [docs/SCHEDULER.md](SCHEDULER.md), `crates/mortis-exec/src/{admission,jobserver.rs,plan_dag.rs,scheduler}/` |
 | Native merge/unmerge transactions & lock hierarchy | `crates/mortis-merge/src/{transaction.rs,transaction_unmerge.rs,preserved.rs,protect.rs}`, `crates/mortis-kernel/src/tx.rs` |
 
 ### Local Verification & Portage Parity
