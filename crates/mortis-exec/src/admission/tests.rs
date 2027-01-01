@@ -393,6 +393,14 @@ fn build_env_honors_emake_ninja_l0_cargo_caps_and_non_fifo_defense() {
         ),
         2
     );
+    // `static_user_cap` honors `CMAKE_BUILD_PARALLEL_LEVEL=2` on both NinjaFamily and FifoMake.
+    let caps_cmake2 = ExistingCaps {
+        make_jobs: Some(16),
+        cmake_jobs: Some(2),
+        ..Default::default()
+    };
+    assert_eq!(static_user_cap(BuildToolKind::NinjaFamily, &caps_cmake2), 2);
+    assert_eq!(static_user_cap(BuildToolKind::FifoMake, &caps_cmake2), 2);
 }
 
 #[test]

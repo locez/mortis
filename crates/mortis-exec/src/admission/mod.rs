@@ -694,7 +694,11 @@ impl AdmissionController {
 fn static_user_cap(tool_kind: BuildToolKind, caps: &ExistingCaps) -> usize {
     let mut cap = caps.make_jobs.unwrap_or(usize::MAX);
     match tool_kind {
-        BuildToolKind::NinjaFamily => cap = cap.min(caps.ninja_jobs.unwrap_or(usize::MAX)),
+        BuildToolKind::NinjaFamily => {
+            cap = cap
+                .min(caps.ninja_jobs.unwrap_or(usize::MAX))
+                .min(caps.cmake_jobs.unwrap_or(usize::MAX));
+        }
         BuildToolKind::FifoCargo => cap = cap.min(caps.cargo_jobs.unwrap_or(usize::MAX)),
         BuildToolKind::NonFifoStatic => {
             cap = cap
@@ -702,7 +706,7 @@ fn static_user_cap(tool_kind: BuildToolKind, caps: &ExistingCaps) -> usize {
                 .min(caps.ninja_jobs.unwrap_or(usize::MAX))
                 .min(caps.cargo_jobs.unwrap_or(usize::MAX));
         }
-        BuildToolKind::FifoMake => {}
+        BuildToolKind::FifoMake => cap = cap.min(caps.cmake_jobs.unwrap_or(usize::MAX)),
     }
     cap.max(1)
 }
