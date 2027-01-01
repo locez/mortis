@@ -15,7 +15,9 @@
 //!   (never overriding `-j1`)**.
 
 mod caps;
+pub mod linux_sys;
 mod probe;
+pub mod profile;
 
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};

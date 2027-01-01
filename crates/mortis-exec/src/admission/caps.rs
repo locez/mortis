@@ -30,6 +30,8 @@ pub struct ExistingCaps {
     pub cmake_jobs: Option<usize>,
     /// Explicit `CARGO_BUILD_JOBS`, if any.
     pub cargo_jobs: Option<usize>,
+    /// Explicit `GOMAXPROCS`, if any.
+    pub gomaxprocs: Option<usize>,
 }
 
 /// Resolves per-package existing parallelism caps from `PortageConfig` in
@@ -44,6 +46,7 @@ pub fn existing_caps_for_pkg(
     let raw_ninjaopts = config.resolve_pkg_var("NINJAOPTS", cpv_str, slot_str, repo);
     let cmake_raw = config.resolve_pkg_var("CMAKE_BUILD_PARALLEL_LEVEL", cpv_str, slot_str, repo);
     let cargo_raw = config.resolve_pkg_var("CARGO_BUILD_JOBS", cpv_str, slot_str, repo);
+    let go_raw = config.resolve_pkg_var("GOMAXPROCS", cpv_str, slot_str, repo);
 
     ExistingCaps {
         make_jobs: raw_makeopts.as_deref().and_then(parse_jobs_flag),
@@ -56,6 +59,10 @@ pub fn existing_caps_for_pkg(
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&n| n > 0),
         cargo_jobs: cargo_raw
+            .as_deref()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0),
+        gomaxprocs: go_raw
             .as_deref()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|&n| n > 0),
@@ -235,19 +242,43 @@ pub fn parse_checkreqs_memory(raw: &str) -> Option<u64> {
     val.checked_mul(mult)
 }
 
-/// Scans an ebuild file for a simple top-level `CHECKREQS_MEMORY=...` hint.
-pub fn scan_ebuild_checkreqs_memory(ebuild_path: &Path) -> Option<u64> {
-    let text = fs::read_to_string(ebuild_path).ok()?;
+/// Static `CHECKREQS_MEMORY` and `CHECKREQS_DISK_BUILD` hints scanned from an ebuild.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckreqsSpec {
+    /// Parsed `CHECKREQS_MEMORY` in bytes, if statically declared.
+    pub memory_bytes: Option<u64>,
+    /// Parsed `CHECKREQS_DISK_BUILD` in bytes, if statically declared.
+    pub disk_build_bytes: Option<u64>,
+}
+
+/// Single-pass ebuild scan extracting static `CHECKREQS_MEMORY=...` and
+/// `CHECKREQS_DISK_BUILD=...` hints.
+pub fn scan_ebuild_checkreqs(ebuild_path: &Path) -> CheckreqsSpec {
+    let Ok(text) = fs::read_to_string(ebuild_path) else {
+        return CheckreqsSpec::default();
+    };
+    let mut spec = CheckreqsSpec::default();
     for line in text.lines() {
         let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix("CHECKREQS_MEMORY=") {
+        let stmt = trimmed.strip_prefix("local ").map_or(trimmed, str::trim);
+        if let Some(rest) = stmt.strip_prefix("CHECKREQS_MEMORY=") {
             let token = rest.split('#').next().unwrap_or(rest).trim();
             if let Some(bytes) = parse_checkreqs_memory(token) {
-                return Some(bytes);
+                spec.memory_bytes = Some(spec.memory_bytes.map_or(bytes, |p| p.max(bytes)));
+            }
+        } else if let Some(rest) = stmt.strip_prefix("CHECKREQS_DISK_BUILD=") {
+            let token = rest.split('#').next().unwrap_or(rest).trim();
+            if let Some(bytes) = parse_checkreqs_memory(token) {
+                spec.disk_build_bytes = Some(spec.disk_build_bytes.map_or(bytes, |p| p.max(bytes)));
             }
         }
     }
-    None
+    spec
+}
+
+/// Scans an ebuild file for a simple top-level `CHECKREQS_MEMORY=...` hint.
+pub fn scan_ebuild_checkreqs_memory(ebuild_path: &Path) -> Option<u64> {
+    scan_ebuild_checkreqs(ebuild_path).memory_bytes
 }
 
 /// Extracts an explicit `-jN`, `-j N`, `--jobs=N`, `--jobs N`, or packed short
@@ -431,6 +462,29 @@ mod tests {
         assert_eq!(
             strip_jobs_flag("--jobs 24 --load-average 28 -O"),
             "--load-average 28 -O"
+        );
+
+        let ebuild = std::env::temp_dir().join(format!(
+            "mortis-checkreqs-{}-{:016x}.ebuild",
+            std::process::id(),
+            mortis_store::sys::safe_fs::random_u64()
+        ));
+        fs::write(
+            &ebuild,
+            "CHECKREQS_MEMORY=\"4G\" # mem\n\tlocal CHECKREQS_DISK_BUILD=11G\n",
+        )
+        .unwrap();
+        let spec = scan_ebuild_checkreqs(&ebuild);
+        assert_eq!(spec.memory_bytes, Some(4 * GIB));
+        assert_eq!(spec.disk_build_bytes, Some(11 * GIB));
+        assert_eq!(scan_ebuild_checkreqs_memory(&ebuild), Some(4 * GIB));
+        let _ = fs::remove_file(&ebuild);
+
+        let mut cfg = PortageConfig::default();
+        cfg.make_conf.insert("GOMAXPROCS".into(), "4".into());
+        assert_eq!(
+            existing_caps_for_pkg(&cfg, "app-misc/demo-1.0", "0", None).gomaxprocs,
+            Some(4)
         );
     }
 
