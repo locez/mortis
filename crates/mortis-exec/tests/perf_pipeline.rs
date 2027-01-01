@@ -554,6 +554,7 @@ fn parallel_staging_overlaps_serializes_commit_honors_barriers_and_cleans_on_abo
     low_metrics.tmpdir = Some(TmpdirSnapshot {
         free_bytes: 256 * 1024 * 1024,
         is_tmpfs: true,
+        ..Default::default()
     });
     let caps_d = make_caps(
         &trace_d,

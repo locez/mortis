@@ -31,22 +31,6 @@ const MAX_FIFO_TOKENS: usize = 4096;
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// RAII guard holding one explicit FIFO jobserver token byte, returning it to
-/// the pipe on [`Drop`] (including task cancellation, abort, or panic).
-#[derive(Debug)]
-pub(crate) struct JobserverTokenGuard {
-    jobserver: Arc<FifoJobserver>,
-    token: Option<u8>,
-}
-
-impl Drop for JobserverTokenGuard {
-    fn drop(&mut self) {
-        if let Some(tok) = self.token.take() {
-            let _ = self.jobserver.release_token(tok);
-        }
-    }
-}
-
 /// Pure-Rust POSIX FIFO jobserver with RAII and Cordis [`Journal`] teardown.
 #[derive(Debug)]
 pub struct FifoJobserver {
@@ -152,15 +136,6 @@ impl FifoJobserver {
                 Err(e) => return Err(e),
             }
         }
-    }
-
-    /// Non-blockingly acquires one token wrapped in an RAII
-    /// [`JobserverTokenGuard`] that releases the byte back into the FIFO on drop.
-    pub(crate) fn try_acquire_guard(self: &Arc<Self>) -> io::Result<Option<JobserverTokenGuard>> {
-        Ok(self.try_acquire_token()?.map(|tok| JobserverTokenGuard {
-            jobserver: Arc::clone(self),
-            token: Some(tok),
-        }))
     }
 
     /// Releases a previously acquired token byte back into the FIFO.
@@ -414,23 +389,8 @@ impl JobserverVault {
     }
 
     /// Unread bytes currently buffered in the FIFO via Linux `ioctl(FIONREAD)`.
-    #[allow(unsafe_code)]
     pub fn fionread_unread(&self) -> Option<usize> {
-        #[cfg(not(target_os = "linux"))]
-        return None;
-        #[cfg(target_os = "linux")]
-        {
-            let mut unread: libc::c_int = 0;
-            // SAFETY: `FIONREAD` on an open pipe/FIFO writes one `c_int`.
-            let rc = unsafe {
-                libc::ioctl(
-                    self.async_fd.as_raw_fd(),
-                    libc::FIONREAD,
-                    std::ptr::addr_of_mut!(unread),
-                )
-            };
-            (rc == 0 && unread >= 0).then_some(unread as usize)
-        }
+        crate::admission::linux_sys::fionread(self.async_fd.as_raw_fd())
     }
 
     /// Live FIFO-backed worker slots `W_fifo` (`t_max - vault - unread + active`).

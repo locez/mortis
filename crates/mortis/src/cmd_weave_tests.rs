@@ -210,6 +210,8 @@ fn run_scheduler_absorbs_repeated_signals_during_merge_and_returns_posix_code() 
             _task: &'a BuildTask,
             _env: &'a BuildEnv,
             _sink: Option<Arc<dyn ExecEventSink>>,
+            _runtime: Arc<mortis_exec::BuildRuntimeHandle>,
+            _cancel: tokio::sync::watch::Receiver<bool>,
         ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
             Box::pin(async { unreachable!("uninstall-only wave") })
         }
@@ -381,6 +383,8 @@ fn run_scheduler_promotes_failed_cpv_on_finalize_wave_err_and_unregisters_signal
             task: &'a BuildTask,
             _env: &'a BuildEnv,
             _sink: Option<Arc<dyn ExecEventSink>>,
+            _runtime: Arc<mortis_exec::BuildRuntimeHandle>,
+            _cancel: tokio::sync::watch::Receiver<bool>,
         ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
             let cpv = task.cpv.clone();
             let slot = task.slot.clone();

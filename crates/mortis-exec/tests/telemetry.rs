@@ -190,7 +190,7 @@ fn admission_status_emits_on_state_transitions_and_clears_without_spam() {
     let probe = StaticProbe::new(HostMetrics {
         psi: Some(PsiSnapshot {
             some_avg10: 12.0,
-            full_avg10: 0.0,
+            ..Default::default()
         }),
         mem: Some(MemSnapshot {
             total_bytes: 32 * GIB,
@@ -199,9 +199,11 @@ fn admission_status_emits_on_state_transitions_and_clears_without_spam() {
         tmpdir: Some(TmpdirSnapshot {
             free_bytes: 20 * GIB,
             is_tmpfs: true,
+            ..Default::default()
         }),
         load_avg_1m: Some(1.0),
         total_cores: 8,
+        ..Default::default()
     });
 
     let release_llvm = Gate::new();
@@ -234,10 +236,7 @@ fn admission_status_emits_on_state_transitions_and_clears_without_spam() {
             // Let multiple 25ms ticks elapse under PSI pressure (verifies no spam).
             tokio::time::sleep(Duration::from_millis(80)).await;
             let mut cool = probe_bg.0.lock().unwrap().clone();
-            cool.psi = Some(PsiSnapshot {
-                some_avg10: 0.0,
-                full_avg10: 0.0,
-            });
+            cool.psi = Some(PsiSnapshot::default());
             probe_bg.set(cool);
             // Wait until MEGA limit triggers while llvm is held open.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);

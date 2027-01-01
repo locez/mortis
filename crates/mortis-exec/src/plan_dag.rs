@@ -1,7 +1,8 @@
 //! Unified execution DAG and `merge-wait` barrier planner shared verbatim by
 //! `--dry-run` and live execution (DRY + Cordis [`EffectPlan`]).
 
-use std::collections::{BTreeSet, HashMap};
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::PathBuf;
 
 use mortis_kernel::{Effect, EffectKey, EffectPlan};
@@ -9,6 +10,9 @@ use mortis_plan::{ActionKind, DepEdgeKind, FetchManifest, PlannedAction, Resolve
 use mortis_pms::Cpv;
 use mortis_solver::SolverData;
 
+use crate::admission::{
+    BuildProfileStore, CheckreqsSpec, PackageProfile, classify_package, scan_ebuild_checkreqs,
+};
 use crate::seam::ExecError;
 
 /// Cordis effect representing one planned action in the execution wave;
@@ -43,6 +47,23 @@ impl Effect for ActionEffect {
     }
 }
 
+/// Pre-computed DAG scheduling priority & resource profile for one node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NodePriority {
+    /// 4-tier + `*FLAGS` + learned resource profile.
+    pub(crate) profile: PackageProfile,
+    /// Critical-path bottom-level work weight (`est_work + max(cp_len[dep])`).
+    pub(crate) cp_len: u32,
+    /// Transitive downstream dependent count.
+    pub(crate) descendants: u32,
+    /// True when this node is a `merge-wait` barrier or unblocks one.
+    pub(crate) unblocks_barrier: bool,
+    /// Highest `cp_len` among direct downstream dependents (for merge priority).
+    pub(crate) max_dep_cp_len: u32,
+    /// Number of direct downstream ebuilds gated on this node in `build_prereqs`.
+    pub(crate) direct_build_deps: u32,
+}
+
 /// Pre-computed DAG node used by both `--dry-run` and live orchestration.
 #[derive(Debug, Clone)]
 pub(crate) struct ExecNode {
@@ -69,6 +90,8 @@ pub(crate) struct ExecNode {
     /// Originating `binrepos.conf` binhost name for binpkg actions (distinct
     /// from the ebuild repository name in `action.repo`).
     pub(crate) binhost: Option<String>,
+    /// Pre-computed critical-path priority & resource profile.
+    pub(crate) priority: NodePriority,
 }
 
 /// Deduplicated fetch unit (one unique distfile or one unique remote binpkg)
@@ -95,11 +118,12 @@ pub(crate) struct CompiledWave {
 
 /// Compiles `plan` into a validated [`CompiledWave`] with Cordis effect
 /// collision detection, `merge-wait` barrier classification, hard/soft blocker
-/// wiring, and deduplicated per-item fetch units.
+/// wiring, critical-path priority & resource profiles, and prioritized fetch units.
 pub(crate) fn compile_wave(
     data: &SolverData,
     plan: &ResolvePlan,
     manifest: Option<&FetchManifest>,
+    profiles: Option<&BuildProfileStore>,
 ) -> Result<CompiledWave, ExecError> {
     let n = plan.actions.len();
 
@@ -197,6 +221,7 @@ pub(crate) fn compile_wave(
         } else {
             (None, None)
         };
+        let profile = classify_action_profile(data, action, profiles);
         nodes.push(ExecNode {
             index: i,
             action: action.clone(),
@@ -207,8 +232,21 @@ pub(crate) fn compile_wave(
             dependents: std::mem::take(&mut dependents[i]),
             local_binpkg_path,
             binhost,
+            priority: NodePriority {
+                profile,
+                cp_len: if action.kind == ActionKind::Ebuild {
+                    profile.est_work
+                } else {
+                    1
+                },
+                descendants: 0,
+                unblocks_barrier: barrier,
+                max_dep_cp_len: 0,
+                direct_build_deps: 0,
+            },
         });
     }
+    compute_dag_priorities(&mut nodes);
 
     let (fetch_units, pending_fetches) = build_fetch_units(&nodes, manifest);
 
@@ -217,6 +255,102 @@ pub(crate) fn compile_wave(
         fetch_units,
         pending_fetches,
     })
+}
+
+fn classify_action_profile(
+    data: &SolverData,
+    action: &PlannedAction,
+    profiles: Option<&BuildProfileStore>,
+) -> PackageProfile {
+    let parsed = action.cpv.parse::<Cpv>().ok();
+    let repo_pkg = parsed.as_ref().and_then(|cpv| {
+        let idxs = data.repos.by_cpn.get(&cpv.cpn())?;
+        idxs.iter()
+            .filter_map(|&idx| data.repos.packages.get(idx))
+            .find(|p| {
+                p.cpv == *cpv
+                    && action
+                        .repo
+                        .as_deref()
+                        .is_none_or(|r| r.is_empty() || p.repo == r)
+            })
+    });
+    let vdb_pkg = parsed.as_ref().and_then(|cpv| {
+        data.vdb
+            .get(&cpv.cpn())
+            .max_by_key(|v| (v.slot.slot == action.slot, v.size))
+    });
+    let checkreqs = if action.kind == ActionKind::Ebuild {
+        action
+            .ebuild_path
+            .as_deref()
+            .map(scan_ebuild_checkreqs)
+            .unwrap_or_default()
+    } else {
+        CheckreqsSpec::default()
+    };
+    let learned = parsed
+        .as_ref()
+        .and_then(|cpv| profiles.and_then(|st| st.get(&cpv.cp())));
+    classify_package(
+        &action.cpv,
+        repo_pkg,
+        vdb_pkg,
+        &data.config,
+        checkreqs,
+        learned,
+    )
+}
+
+/// Computes acyclic critical-path bottom-levels (`cp_len`), transitive
+/// `descendants`, `unblocks_barrier`, and direct build fan-out in one pass.
+fn compute_dag_priorities(nodes: &mut [ExecNode]) {
+    let n = nodes.len();
+    let mut direct_build_deps = vec![0u32; n];
+    for node in nodes.iter() {
+        for &p in &node.build_prereqs {
+            if p < n {
+                direct_build_deps[p] = direct_build_deps[p].saturating_add(1);
+            }
+        }
+    }
+    let mut cp_len: Vec<u32> = nodes.iter().map(|nd| nd.priority.cp_len).collect();
+    let mut max_dep_cp = vec![0u32; n];
+    // Strictly forward topological order (`v > u`) stays cycle-free even on `!!` pairs.
+    for u in (0..n).rev() {
+        let mut best_child = 0u32;
+        for &v in &nodes[u].dependents {
+            if v > u && v < n {
+                best_child = best_child.max(cp_len[v]);
+            }
+        }
+        max_dep_cp[u] = best_child;
+        cp_len[u] = cp_len[u].saturating_add(best_child);
+    }
+    for u in 0..n {
+        let mut visited = BTreeSet::new();
+        let mut q = VecDeque::new();
+        let mut unblocks_barrier = nodes[u].barrier;
+        for &v in &nodes[u].dependents {
+            if v < n && v != u && visited.insert(v) {
+                q.push_back(v);
+            }
+        }
+        while let Some(cur) = q.pop_front() {
+            unblocks_barrier |= nodes[cur].barrier;
+            for &nxt in &nodes[cur].dependents {
+                if nxt < n && nxt != u && visited.insert(nxt) {
+                    q.push_back(nxt);
+                }
+            }
+        }
+        let prio = &mut nodes[u].priority;
+        prio.cp_len = cp_len[u];
+        prio.descendants = visited.len() as u32;
+        prio.unblocks_barrier = unblocks_barrier;
+        prio.max_dep_cp_len = max_dep_cp[u];
+        prio.direct_build_deps = direct_build_deps[u];
+    }
 }
 
 /// Returns `true` when an action must trigger a full `merge-wait` drain barrier
@@ -399,6 +533,31 @@ fn build_fetch_units(
         }
     }
 
+    // Priority-sort fetch units so barrier binpkgs, barrier prerequisites,
+    // high critical-path roots, and zero-prereq nodes claim download slots first.
+    let mut indexed: Vec<(usize, FetchUnit)> = units.into_iter().enumerate().collect();
+    indexed.sort_by_key(|(orig, unit)| {
+        let mut barrier_binpkg = false;
+        let mut unblocks_barrier = false;
+        let mut max_cp = 0u32;
+        let mut min_prereqs = usize::MAX;
+        for &idx in &unit.owners {
+            let nd = &nodes[idx];
+            barrier_binpkg |= nd.barrier && nd.action.kind == ActionKind::Binpkg;
+            unblocks_barrier |= nd.priority.unblocks_barrier;
+            max_cp = max_cp.max(nd.priority.cp_len);
+            min_prereqs = min_prereqs.min(nd.build_prereqs.len());
+        }
+        (
+            Reverse(barrier_binpkg),
+            Reverse(unblocks_barrier),
+            Reverse(max_cp),
+            min_prereqs,
+            *orig,
+        )
+    });
+    let units = indexed.into_iter().map(|(_, u)| u).collect();
+
     (units, pending)
 }
 
@@ -488,7 +647,7 @@ mod tests {
             vdb: mortis_store::vdb::VdbIndex::default(),
             binpkgs: mortis_store::packages::BinpkgIndex::default(),
         };
-        let wave = compile_wave(&data, &plan, None).unwrap();
+        let wave = compile_wave(&data, &plan, None, None).unwrap();
         assert!(wave.nodes[0].barrier);
         assert!(wave.nodes[1].barrier);
         // `new` build does NOT wait on `old` uninstall, only `new` merge waits on `old`.
@@ -535,7 +694,7 @@ mod tests {
             vdb: mortis_store::vdb::VdbIndex::default(),
             binpkgs: mortis_store::packages::BinpkgIndex::default(),
         };
-        let wave = compile_wave(&data, &plan, None).unwrap();
+        let wave = compile_wave(&data, &plan, None, None).unwrap();
         // Hard-blocker in-slot replacement `cat/b-2.0` gates BOTH build and merge of `cat/a-1.0`.
         assert!(wave.nodes[2].build_prereqs.contains(&0));
         assert!(wave.nodes[2].merge_prereqs.contains(&0));
@@ -594,7 +753,7 @@ mod tests {
             vdb: mortis_store::vdb::VdbIndex::default(),
             binpkgs: mortis_store::packages::BinpkgIndex::default(),
         };
-        let wave = compile_wave(&data, &plan, None).unwrap();
+        let wave = compile_wave(&data, &plan, None, None).unwrap();
         assert!(
             wave.nodes[0].build_prereqs.is_empty(),
             "backward Depend/Bdepend must not gate build_prereqs"

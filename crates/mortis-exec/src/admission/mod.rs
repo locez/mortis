@@ -1,67 +1,111 @@
-//! 4-Gate OOM-Proof Admission Controller for parallel ebuild builds.
+//! Closed-loop OOM-proof admission controller & build-tool parallelism emitter.
 //!
-//! - **Gate 1 (PSI)**: Reads `/proc/pressure/memory` (`some avg10 > 5.0` or
-//!   `full avg10 > 2.0` pauses new admissions; clean no-op when unreadable).
-//! - **Gate 2 (Predictive RAM + `tmpfs` `PORTAGE_TMPDIR` + `MEGA`-class +
-//!   `--load-average`)**: Reads `/proc/meminfo`, `statvfs` + `/proc/mounts` on
-//!   `PORTAGE_TMPDIR`, deducts `tmpfs` build reservations from RAM headroom,
-//!   and caps `MEGA`-class builds to 1 concurrent unless available RAM covers
-//!   both plus safety margin.
-//! - **Gate 3 (Build-System-Aware Parallelism)**: Computes per-job
-//!   `K = min(free_cores, ram_headroom / per_thread_est)` and builds bounded
-//!   `NINJAOPTS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `CARGO_BUILD_JOBS`, and
-//!   optional FIFO jobserver `MAKEFLAGS` + `SANDBOX_WRITE` — **strictly
-//!   respecting any existing `-j` cap in `MAKEOPTS`/`NINJAOPTS`/`package.env`
-//!   (never overriding `-j1`)**.
+//! Combines:
+//! - **Macro Admission ([`AdmissionController::evaluate_macro`])**:
+//!   zero-double-count unmaterialized peak RAM (`U_i = P_peak - L_ram_i`),
+//!   per-mount `st_dev` `PORTAGE_TMPDIR` free-space & `tmpfs` accounting, tier
+//!   concurrency caps (`MAX_CONCURRENT_MEGA`, `max_heavy_concurrent`),
+//!   closed-loop PSI/swap hysteresis, opt-in `--load-average` hysteresis +
+//!   pacing, and universal Gate 8 slot-budget saturation protection.
+//! - **Micro Parallelism ([`AimdState`])**: asymmetric 3-zone AIMD driving a
+//!   shared dynamic FIFO [`crate::jobserver::JobserverVault`].
+//! - **Build-Tool Environment (`build_env_os`)**: keeps verified FIFO tools
+//!   (`emake`, `cargo`, BROOT `ninja >= 1.13`) attached under tight RAM,
+//!   preserves non-`-j` `MAKEOPTS` across Portage `emake`, emits
+//!   `NINJAOPTS="-l0"` when `make.conf` sets `NINJAOPTS=-jN`, and bounds
+//!   non-jobserver tools while strictly respecting `env > package.env > make.conf`.
 
+mod aimd;
 mod caps;
 pub mod linux_sys;
 mod probe;
 pub mod profile;
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use crate::jobserver::FifoJobserver;
+use crate::jobserver::{FifoJobserver, build_makeflags_with_jobserver};
 use crate::seam::BuildEnv;
 
+use aimd::max_mem_psi_avg10;
+pub use aimd::{AimdState, AimdTickOutcome, PressureLevel};
 use caps::apply_jobs_flag;
 pub use caps::{
-    ExistingCaps, existing_caps_for_pkg, is_mega_package, parse_checkreqs_memory, parse_jobs_flag,
-    portage_tmpdir_for_pkg, portage_tmpdir_override, sandbox_write_for_pkg,
+    CheckreqsSpec, ExistingCaps, existing_caps_for_pkg, parse_checkreqs_memory, parse_jobs_flag,
+    portage_tmpdir_for_pkg, portage_tmpdir_override, sandbox_write_for_pkg, scan_ebuild_checkreqs,
     scan_ebuild_checkreqs_memory, strip_jobs_flag,
 };
 pub(crate) use caps::{parse_and_strip_job_tokens, sandbox_write_for_pkg_os};
+pub use linux_sys::{CgroupLimits, ProcTreeMem, ProcessTreeSampler, read_cgroup_limits};
 pub use probe::{
     CpuStatSample, HostLoadSampler, HostMetrics, HostProbe, LinuxHostProbe, LiveHostLoad,
     MemSnapshot, PsiSnapshot, TmpdirSnapshot, is_tmpfs_in_mounts, parse_cpu_stat, parse_loadavg,
     parse_loadavg_1m, parse_meminfo, parse_memory_psi, stderr_terminal_cols, stderr_terminal_rows,
 };
+pub use profile::{
+    BuildProfileStore, BuildToolKind, LearnedProfile, PackageProfile, PackageTier,
+    classify_package, probe_broot_ninja_supports_fifo,
+};
 
 pub(super) const MIB: u64 = 1024 * 1024;
 pub(super) const GIB: u64 = 1024 * MIB;
 
-/// Default RAM estimate for a `MEGA`-class package (8 GiB).
-pub const DEFAULT_MEGA_RAM_BYTES: u64 = 8 * GIB;
-/// Default `tmpfs` build-space estimate for a `MEGA`-class package (6 GiB).
-pub const DEFAULT_MEGA_TMP_BYTES: u64 = 6 * GIB;
-/// Default RAM estimate for a standard package (512 MiB).
-pub const DEFAULT_STANDARD_RAM_BYTES: u64 = 512 * MIB;
-/// Default `tmpfs` build-space estimate for a standard package (256 MiB).
-pub const DEFAULT_STANDARD_TMP_BYTES: u64 = 256 * MIB;
-/// Default safety margin retained free in RAM (2 GiB).
-pub const DEFAULT_RAM_SAFETY_MARGIN: u64 = 2 * GIB;
-/// Default per-compiler-thread RAM estimate (1 GiB).
-pub const DEFAULT_PER_THREAD_RAM_BYTES: u64 = GIB;
-/// `CHECKREQS_MEMORY` threshold that classifies any package as `MEGA` (4 GiB).
-pub const MEGA_CHECKREQS_THRESHOLD: u64 = 4 * GIB;
+/// Memory PSI `some` shrink threshold (`avg10` or fast `Δtotal_us` %).
+pub const PSI_SOME_SHRINK: f64 = 5.0;
+/// Memory PSI `full` emergency shrink threshold (`avg10` or fast `Δtotal_us` %).
+pub const PSI_FULL_SHRINK: f64 = 2.0;
+/// Memory PSI `some` hysteresis hold floor (`avg10` %).
+pub const PSI_SOME_HOLD: f64 = 2.0;
+/// Memory PSI `full` early shrink / hold floor (`%`).
+pub const PSI_FULL_HOLD: f64 = 0.5;
+/// Fast memory PSI `some` emergency threshold (`%`).
+pub const PSI_SOME_EMERGENCY: f64 = 15.0;
+/// I/O PSI `full` shrink threshold (`%`).
+pub const IO_PSI_FULL_SHRINK: f64 = 10.0;
+/// I/O PSI `full` hysteresis hold floor (`%`).
+pub const IO_PSI_FULL_HOLD: f64 = 4.0;
+/// Swap-in rate (`Δpswpin / Δt`, pages/s) triggering `YellowShrink` (2 ticks).
+pub const SWAP_IN_RATE_SHRINK: f64 = 500.0;
+/// Swap-in rate (`Δpswpin / Δt`, pages/s) triggering `Emergency` (2 ticks).
+pub const SWAP_IN_RATE_EMERGENCY: f64 = 2000.0;
+/// Swap-in rate (`Δpswpin / Δt`, pages/s) holding AIMD grow-back.
+pub const SWAP_IN_RATE_HOLD: f64 = 100.0;
+/// Hard cap on simultaneous `Mega`-tier builds to prevent 3-way link cliffs.
+pub const MAX_CONCURRENT_MEGA: usize = 2;
+/// Free-space safety floor kept on `tmpfs` `PORTAGE_TMPDIR` mounts (512 MiB).
+pub const TMPFS_FREE_MARGIN_BYTES: u64 = 512 * MIB;
+/// Free-space safety floor kept on disk `PORTAGE_TMPDIR` mounts (256 MiB).
+pub const DISK_FREE_MARGIN_BYTES: u64 = 256 * MIB;
+
+/// Computes the dynamic RAM safety margin preserved free for `total_bytes`:
+/// `min(2 GiB, 15% MemTotal)` floored at `min(512 MiB, 25% MemTotal)`.
+pub fn safety_margin_bytes(total_bytes: u64) -> u64 {
+    let pct15 = ((u128::from(total_bytes) * 15) / 100) as u64;
+    let floor = (total_bytes / 4).min(512 * MIB);
+    pct15.min(2 * GIB).max(floor)
+}
+
+/// Computes the concurrent `Heavy + Mega` build cap from effective CPU cores
+/// and optional effective total RAM (`1..=4`).
+pub fn max_heavy_concurrent(effective_cores: usize, effective_total_ram: Option<u64>) -> usize {
+    let cpu_cap = (effective_cores / 4).clamp(1, 4);
+    match effective_total_ram {
+        Some(total) => {
+            let ram_cap = if total < 14 * GIB {
+                1
+            } else {
+                ((total / (10 * GIB)) as usize).clamp(2, 4)
+            };
+            cpu_cap.min(ram_cap).max(1)
+        }
+        None => cpu_cap,
+    }
+}
 
 /// Computes the hardware-aware default concurrent source-build cap (`1..=8`)
-/// from logical CPU core count and optional total host RAM in bytes.
-///
-/// - CPU cap: `cores` for `<= 2` cores, otherwise `cores / 2`.
-/// - RAM cap (when known): `max(total_gib / 2, 1)`.
-/// - Result: `min(cpu_cap, ram_cap).clamp(1, 8)`.
+/// from effective logical CPU core count and optional effective total RAM.
 pub fn auto_build_jobs_from(cores: usize, total_ram_bytes: Option<u64>) -> usize {
     let cores = cores.max(1);
     let cpu_cap = if cores <= 2 { cores } else { cores / 2 };
@@ -76,84 +120,87 @@ pub fn auto_build_jobs_from(cores: usize, total_ram_bytes: Option<u64>) -> usize
     cap.clamp(1, 8)
 }
 
-/// Probes host logical CPU cores and `/proc/meminfo` `MemTotal` to return the
+/// Probes cgroup-aware effective logical cores and total RAM to return the
 /// hardware-aware default concurrent source-build cap (`1..=8`).
 pub fn auto_build_jobs() -> usize {
-    let cores = std::thread::available_parallelism()
+    let host_cores = std::thread::available_parallelism()
         .map(usize::from)
         .unwrap_or(1);
-    let total_ram = probe::read_meminfo(Path::new("/proc/meminfo")).map(|m| m.total_bytes);
-    auto_build_jobs_from(cores, total_ram)
+    let cg = read_cgroup_limits();
+    let eff_cores = cg.effective_cores(host_cores);
+    let total_ram = probe::read_meminfo(Path::new("/proc/meminfo"))
+        .map(|m| cg.effective_mem_total(m.total_bytes))
+        .or_else(|| cg.cg_soft_bytes());
+    auto_build_jobs_from(eff_cores, total_ram)
 }
 
-/// Resource weight class of a package being admitted for source build.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PackageClass {
-    /// Normal package.
-    Standard,
-    /// Heavyweight / `MEGA`-class build (LLVM, Rust, GCC, Chromium, Firefox,
-    /// WebKitGTK, QtWebEngine, LibreOffice, or `CHECKREQS_MEMORY >= 4 GiB`).
-    Mega,
+/// Per-mount key isolating `tmpfs` vs disk mounts even in mock tests (`dev_id == 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+pub struct MountKey {
+    /// Filesystem `st_dev`.
+    pub dev_id: u64,
+    /// Whether the mount is `tmpfs`.
+    pub is_tmpfs: bool,
 }
 
-/// Per-package hint used by the admission controller.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PackageHint {
-    /// Package CPV (`category/package-version`).
-    pub cpv: String,
-    /// Target `SLOT`.
-    pub slot: String,
-    /// Repository name, if known.
-    pub repo: Option<String>,
-    /// Optional `CHECKREQS_MEMORY` hint in bytes.
-    pub checkreqs_memory_bytes: Option<u64>,
-}
-
-impl PackageHint {
-    /// Classifies this package into [`PackageClass::Mega`] or [`PackageClass::Standard`].
-    pub fn class(&self) -> PackageClass {
-        if is_mega_package(&self.cpv, self.checkreqs_memory_bytes) {
-            PackageClass::Mega
-        } else {
-            PackageClass::Standard
-        }
-    }
-
-    /// Estimated RAM reservation in bytes.
-    pub fn ram_estimate(&self) -> u64 {
-        let base = match self.class() {
-            PackageClass::Mega => DEFAULT_MEGA_RAM_BYTES,
-            PackageClass::Standard => DEFAULT_STANDARD_RAM_BYTES,
-        };
-        self.checkreqs_memory_bytes.unwrap_or(0).max(base)
-    }
-
-    /// Estimated temporary build directory usage in bytes.
-    pub fn tmp_estimate(&self) -> u64 {
-        match self.class() {
-            PackageClass::Mega => DEFAULT_MEGA_TMP_BYTES,
-            PackageClass::Standard => DEFAULT_STANDARD_TMP_BYTES,
+impl From<TmpdirSnapshot> for MountKey {
+    fn from(t: TmpdirSnapshot) -> Self {
+        Self {
+            dev_id: t.dev_id,
+            is_tmpfs: t.is_tmpfs,
         }
     }
 }
 
-/// Snapshot of currently active parallel source builds.
+/// Snapshot of currently active parallel source builds with FIFO / non-FIFO
+/// and per-mount `PORTAGE_TMPDIR` separation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActiveBuilds {
     /// Total in-flight source builds.
     pub total: usize,
-    /// In-flight `MEGA`-class source builds.
-    pub mega_count: usize,
-    /// Sum of parallel job budgets allocated across in-flight builds.
-    pub allocated_cores: usize,
-    /// Sum of RAM reservations across in-flight builds (bytes).
-    pub reserved_ram_bytes: u64,
-    /// Sum of `tmpfs` build-space reservations across in-flight builds (bytes;
-    /// deducted from RAM headroom).
-    pub reserved_tmpfs_bytes: u64,
-    /// Sum of `PORTAGE_TMPDIR` build-space reservations across ALL in-flight
-    /// builds, including disk-backed filesystems (`ext4`/`btrfs`/`xfs`) (`O-09`).
-    pub reserved_tmpdir_bytes: u64,
+    /// In-flight builds attached to the shared FIFO jobserver.
+    pub fifo_count: usize,
+    /// Sum of statically bounded thread budgets across non-FIFO builds.
+    pub non_fifo_reserved: usize,
+    /// Active `Heavy`-tier builds not yet in `install`/`package`.
+    pub compiling_heavy: usize,
+    /// Active `Mega`-tier builds not yet in `install`/`package`.
+    pub compiling_mega: usize,
+    /// Sum of unmaterialized RAM reserves `U_i = max(0, P_peak - L_ram_i)`.
+    pub unmat_ram_bytes: u64,
+    /// Sum of unmaterialized RAM reserves for non-FIFO builds only.
+    pub unmat_non_fifo_ram_bytes: u64,
+    /// Sum of live resident `RssAnon` across FIFO builds only.
+    pub live_fifo_ram_bytes: u64,
+    /// Sum of live resident `RssAnon` across all active builds.
+    pub live_total_ram_bytes: u64,
+    /// True when live `/proc` process-tree RSS measurement is active (not `hidepid=2`).
+    pub live_rss_ok: bool,
+    /// Total unmaterialized `tmpfs` bytes across all active `tmpfs` mounts.
+    pub unmat_tmpfs_bytes: u64,
+    /// Per-mount unmaterialized `PORTAGE_TMPDIR` bytes (both `tmpfs` and disk).
+    pub mount_unmat_tmp: BTreeMap<MountKey, u64>,
+    /// Maximum `per_thread_ram_bytes` among active compiling FIFO builds.
+    pub max_fifo_per_thread_bytes: u64,
+    /// Maximum `per_thread_ram_bytes` among all active compiling builds.
+    pub max_all_per_thread_bytes: u64,
+    /// Maximum `link_headroom_bytes` among active compiling FIFO builds.
+    pub max_fifo_link_headroom_bytes: u64,
+}
+
+/// How parallelism is delivered to an admitted build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParallelismMode {
+    /// Attached to the shared dynamic FIFO jobserver with defense-in-depth `-j<safe_k>`.
+    FifoShared {
+        /// Defense-in-depth cap for unrecognized non-jobserver subprocesses.
+        safe_k: usize,
+    },
+    /// Detached from FIFO with bounded static parallelism `-j<jobs>`.
+    StaticBounded {
+        /// Bounded thread count deducted via `non_fifo_reserved`.
+        jobs: usize,
+    },
 }
 
 /// Reason a build admission was deferred.
@@ -161,38 +208,41 @@ pub struct ActiveBuilds {
 pub enum AdmissionReason {
     /// Concurrent build cap (`--jobs`) reached.
     ConcurrencyLimit,
-    /// Gate 1: Linux memory PSI threshold exceeded.
+    /// Linux memory or I/O PSI threshold exceeded.
     PsiPressure,
-    /// Gate 2: `MEGA`-class concurrency cap reached without sufficient RAM headroom.
+    /// Sustained swap/zram thrashing (`Δpswpin/Δt`).
+    SwapThrash,
+    /// `Mega`-tier concurrency cap or headroom reached.
     MegaLimit,
-    /// Gate 2: Insufficient available RAM headroom (including `tmpfs` deduction).
+    /// Combined `Heavy + Mega` concurrency cap reached.
+    HeavyLimit,
+    /// Insufficient zero-double-count RAM headroom.
     LowMemory,
-    /// Gate 2: Insufficient free space on `PORTAGE_TMPDIR`.
+    /// Insufficient free space on this package's `PORTAGE_TMPDIR` mount.
     LowTmpdirSpace,
-    /// Gate 2 secondary: 1-minute load average exceeds `--load-average`.
+    /// 1-minute load average exceeds `--load-average` (with hysteresis/pacing).
     LoadAverage,
+    /// Global slot budget saturated (`fifo_count + non_fifo_reserved >= target`).
+    SlotBudgetSaturated,
+    /// Draining active FIFO builds to cleanly reseed leaked tokens (`active_fifo == 0`).
+    JobserverDrain,
 }
 
-/// Outcome of evaluating all admission gates for a candidate build.
+/// Outcome of evaluating macro admission Gates 0–8 for a candidate build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmissionDecision {
-    /// Build may start with the allocated parallelism and reservations.
+    /// Candidate may be admitted (caller then clamps AIMD, pre-drains FIFO, and builds env).
     Admit {
-        /// Bounded parallelism (`K`) allocated to this build.
-        parallel_jobs: usize,
-        /// RAM-derived parallelism ceiling (`ram_headroom / per_thread_ram_bytes`),
-        /// or `None` when memory metrics or per-thread estimate are unavailable.
-        max_ram_jobs: Option<usize>,
-        /// RAM reservation to account while in flight.
-        ram_reservation_bytes: u64,
-        /// `tmpfs` reservation to account against RAM while in flight (`0` if not tmpfs).
-        tmpfs_reservation_bytes: u64,
-        /// `PORTAGE_TMPDIR` space reservation to account while in flight (all filesystems).
-        tmpdir_reservation_bytes: u64,
-        /// True when classified as `MEGA`.
-        is_mega: bool,
+        /// Whether this build can share the dynamic FIFO jobserver.
+        can_fifo: bool,
+        /// Remaining macro RAM headroom (`u64::MAX` when memory metrics are absent).
+        admission_headroom: u64,
+        /// Whether the candidate's `PORTAGE_TMPDIR` resides on `tmpfs`.
+        is_tmpfs: bool,
+        /// Mount identity key for per-mount tmpdir tracking.
+        mount_key: MountKey,
     },
-    /// Build must wait before starting.
+    /// Candidate must wait before starting.
     Deny(AdmissionReason),
 }
 
@@ -203,15 +253,13 @@ pub struct AdmissionConfig {
     pub max_jobs: usize,
     /// Optional 1-minute load average cap (`--load-average`).
     pub load_average: Option<f64>,
-    /// Gate 1 PSI `some avg10` pause threshold (default `5.0`).
+    /// Memory PSI `some` shrink threshold (default `5.0`).
     pub psi_some_threshold: f64,
-    /// Gate 1 PSI `full avg10` pause threshold (default `2.0`).
+    /// Memory PSI `full` emergency threshold (default `2.0`).
     pub psi_full_threshold: f64,
-    /// RAM safety margin preserved free (bytes, default 2 GiB).
-    pub safety_margin_bytes: u64,
-    /// Estimated RAM consumed per compiler thread (bytes, default 1 GiB).
-    pub per_thread_ram_bytes: u64,
-    /// `PORTAGE_TMPDIR` directory to check via `statvfs` / `/proc/mounts`.
+    /// Optional explicit RAM safety margin override (`None` = dynamic `safety_margin_bytes`).
+    pub safety_margin_bytes: Option<u64>,
+    /// Default `PORTAGE_TMPDIR` directory.
     pub portage_tmpdir: PathBuf,
 }
 
@@ -220,16 +268,15 @@ impl Default for AdmissionConfig {
         Self {
             max_jobs: 1,
             load_average: None,
-            psi_some_threshold: 5.0,
-            psi_full_threshold: 2.0,
-            safety_margin_bytes: DEFAULT_RAM_SAFETY_MARGIN,
-            per_thread_ram_bytes: DEFAULT_PER_THREAD_RAM_BYTES,
+            psi_some_threshold: PSI_SOME_SHRINK,
+            psi_full_threshold: PSI_FULL_SHRINK,
+            safety_margin_bytes: None,
             portage_tmpdir: PathBuf::from("/var/tmp"),
         }
     }
 }
 
-/// 4-Gate OOM-Proof admission controller.
+/// Closed-loop OOM-proof admission controller.
 #[derive(Debug, Clone)]
 pub struct AdmissionController {
     config: AdmissionConfig,
@@ -246,217 +293,354 @@ impl AdmissionController {
         &self.config
     }
 
-    /// Evaluates Gates 1–3 purely from `metrics` and `active` state.
-    pub fn evaluate(
+    /// Returns the effective RAM safety margin for `total_bytes`.
+    pub fn effective_safety_margin(&self, total_bytes: u64) -> u64 {
+        self.config
+            .safety_margin_bytes
+            .unwrap_or_else(|| safety_margin_bytes(total_bytes))
+    }
+
+    /// Returns `true` when `pkg` can safely attach to the shared FIFO jobserver
+    /// (never detaching solely for RAM; respects explicit user caps & Ninja probe).
+    pub fn can_attach_fifo(
+        pkg: &PackageProfile,
+        caps: &ExistingCaps,
+        pool_cap: usize,
+        ninja_supports_fifo: bool,
+        has_jobserver: bool,
+    ) -> bool {
+        if !has_jobserver || pool_cap <= 1 {
+            return false;
+        }
+        let tool_ok = match pkg.tool_kind {
+            BuildToolKind::FifoMake | BuildToolKind::FifoCargo => true,
+            BuildToolKind::NinjaFamily => ninja_supports_fifo,
+            BuildToolKind::NonFifoStatic => false,
+        };
+        if !tool_ok {
+            return false;
+        }
+        caps.make_jobs.is_none_or(|m| m >= pool_cap)
+            && caps.cargo_jobs.is_none_or(|c| c >= pool_cap)
+            && (pkg.tool_kind != BuildToolKind::NinjaFamily
+                || caps.ninja_jobs.is_none_or(|n| n >= pool_cap))
+    }
+
+    /// Evaluates macro admission Gates 0–8 for candidate `pkg`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_macro(
         &self,
-        pkg: &PackageHint,
+        pkg: &PackageProfile,
+        caps: &ExistingCaps,
         active: &ActiveBuilds,
         metrics: &HostMetrics,
+        aimd: &mut AimdState,
+        pool_cap: usize,
+        ninja_supports_fifo: bool,
+        has_jobserver: bool,
+        drain_to_reseed: bool,
+        now: Instant,
     ) -> AdmissionDecision {
         let max_jobs = self.config.max_jobs.max(1);
         if active.total >= max_jobs {
             return AdmissionDecision::Deny(AdmissionReason::ConcurrencyLimit);
         }
 
-        // Gate 1: Memory PSI (no-op when unreadable; only gates when >= 1 build
-        // is active so persistent external memory pressure cannot deadlock even
-        // a single build indefinitely).
-        if let Some(psi) = metrics.psi
-            && active.total > 0
-            && (psi.some_avg10 > self.config.psi_some_threshold
-                || psi.full_avg10 > self.config.psi_full_threshold)
-        {
+        let can_fifo =
+            Self::can_attach_fifo(pkg, caps, pool_cap, ninja_supports_fifo, has_jobserver);
+        let is_tmpfs = metrics.tmpdir.is_some_and(|t| t.is_tmpfs);
+        let mount_key = metrics.tmpdir.map(MountKey::from).unwrap_or_default();
+        let headroom = metrics.mem.map_or(u64::MAX, |mem| {
+            let margin = self.effective_safety_margin(mem.total_bytes);
+            mem.available_bytes
+                .saturating_sub(margin)
+                .saturating_sub(active.unmat_ram_bytes)
+                .saturating_sub(active.unmat_tmpfs_bytes)
+        });
+
+        // Zero-deadlock invariant: active.total == 0 always makes progress.
+        if active.total == 0 {
+            return AdmissionDecision::Admit {
+                can_fifo,
+                admission_headroom: headroom,
+                is_tmpfs,
+                mount_key,
+            };
+        }
+
+        // Gate 1: Drain-to-reseed pauses new FIFO admissions until active_fifo == 0.
+        if can_fifo && drain_to_reseed {
+            return AdmissionDecision::Deny(AdmissionReason::JobserverDrain);
+        }
+
+        // Gate 2: Closed-loop pressure & live PSI snapshot.
+        if let Some(reason) = aimd.admission_pause_reason(now) {
+            return AdmissionDecision::Deny(reason);
+        }
+        let (some_avg, full_avg) = max_mem_psi_avg10(metrics);
+        if some_avg > self.config.psi_some_threshold || full_avg > self.config.psi_full_threshold {
             return AdmissionDecision::Deny(AdmissionReason::PsiPressure);
         }
 
-        // Gate 2 secondary: --load-average (only gates when >= 1 build is active).
+        // Gate 3: Opt-in --load-average with 10% hysteresis + 2s pacing.
         if let (Some(limit), Some(load1)) = (self.config.load_average, metrics.load_avg_1m)
-            && active.total > 0
-            && load1 > limit
+            && !aimd.check_load_average(limit, load1, now)
         {
             return AdmissionDecision::Deny(AdmissionReason::LoadAverage);
         }
 
-        let is_mega = pkg.class() == PackageClass::Mega;
-        let pkg_ram = pkg.ram_estimate();
-        let pkg_tmp = pkg.tmp_estimate();
-        let is_tmpfs = metrics.tmpdir.is_some_and(|t| t.is_tmpfs);
-        let tmpfs_deduct = if is_tmpfs { pkg_tmp } else { 0 };
-
-        // Gate 2: PORTAGE_TMPDIR free space check (both tmpfs and disk-backed).
+        // Gate 4: Per-mount PORTAGE_TMPDIR free space guard (tmpfs and disk).
         if let Some(tmp) = metrics.tmpdir {
-            let reserved_tmp = active
-                .reserved_tmpdir_bytes
-                .max(active.reserved_tmpfs_bytes);
-            let needed_tmp = reserved_tmp
-                .saturating_add(pkg_tmp)
-                .min(tmp.free_bytes.saturating_add(1));
-            if tmp.free_bytes < needed_tmp && active.total > 0 {
+            let active_mount = active.mount_unmat_tmp.get(&mount_key).copied().unwrap_or(0);
+            let tmp_margin = if tmp.is_tmpfs {
+                TMPFS_FREE_MARGIN_BYTES
+            } else {
+                DISK_FREE_MARGIN_BYTES
+            };
+            let needed_tmp = active_mount
+                .saturating_add(pkg.tmp_est_bytes)
+                .saturating_add(tmp_margin);
+            if tmp.free_bytes < needed_tmp {
                 return AdmissionDecision::Deny(AdmissionReason::LowTmpdirSpace);
             }
         }
 
-        // Gate 2: Predictive RAM + tmpfs deduction + MEGA concurrency cap.
-        let mut ram_headroom: Option<u64> = None;
-        if let Some(mem) = metrics.mem {
-            let reserved = active
-                .reserved_ram_bytes
-                .saturating_add(active.reserved_tmpfs_bytes);
-            let available_after_active = mem.available_bytes.saturating_sub(reserved);
-            let needed = pkg_ram
-                .saturating_add(tmpfs_deduct)
-                .saturating_add(self.config.safety_margin_bytes);
+        // Gate 5: Tier concurrency caps (Mega <= 2, Heavy+Mega <= max_heavy).
+        let is_mega = pkg.tier == PackageTier::Mega;
+        let is_heavy = pkg.tier == PackageTier::Heavy;
+        if is_mega && active.compiling_mega >= MAX_CONCURRENT_MEGA {
+            return AdmissionDecision::Deny(AdmissionReason::MegaLimit);
+        }
+        let max_heavy = max_heavy_concurrent(
+            metrics.total_cores.max(1),
+            metrics.mem.map(|m| m.total_bytes),
+        );
+        if (is_mega || is_heavy)
+            && active.compiling_heavy.saturating_add(active.compiling_mega) >= max_heavy
+        {
+            return AdmissionDecision::Deny(if is_mega && active.compiling_mega >= 1 {
+                AdmissionReason::MegaLimit
+            } else {
+                AdmissionReason::HeavyLimit
+            });
+        }
 
-            if is_mega && active.mega_count >= 1 && available_after_active < needed {
-                return AdmissionDecision::Deny(AdmissionReason::MegaLimit);
+        // Gate 6: Zero-double-count macro RAM check.
+        if metrics.mem.is_some() {
+            let needed =
+                pkg.peak_ram_bytes
+                    .saturating_add(if is_tmpfs { pkg.tmp_est_bytes } else { 0 });
+            if headroom < needed {
+                return AdmissionDecision::Deny(if is_mega && active.compiling_mega >= 1 {
+                    AdmissionReason::MegaLimit
+                } else {
+                    AdmissionReason::LowMemory
+                });
             }
-            if active.total > 0 && available_after_active < needed {
-                return AdmissionDecision::Deny(AdmissionReason::LowMemory);
-            }
-            ram_headroom = Some(
-                available_after_active
-                    .saturating_sub(tmpfs_deduct)
-                    .saturating_sub(self.config.safety_margin_bytes),
-            );
-        } else if is_mega && active.mega_count >= 1 {
+        } else if is_mega && active.compiling_mega >= 1 {
             return AdmissionDecision::Deny(AdmissionReason::MegaLimit);
         }
 
-        // Gate 3: Build-system-aware parallelism K = min(free_cores, ram_headroom / per_thread).
-        let total_cores = metrics.total_cores.max(1);
-        let free_cores = total_cores.saturating_sub(active.allocated_cores).max(1);
-        let max_ram_jobs = match ram_headroom {
-            Some(headroom) if self.config.per_thread_ram_bytes > 0 => {
-                Some((headroom / self.config.per_thread_ram_bytes).max(1) as usize)
-            }
-            _ => None,
-        };
-        let ram_jobs = max_ram_jobs.unwrap_or(free_cores);
-        let parallel_jobs = free_cores.min(ram_jobs).clamp(1, total_cores);
+        // Gate 8 (universal): block BOTH FifoShared and StaticBounded when
+        // active implicit/reserved slots already fill target_global_slots.
+        if active.fifo_count.saturating_add(active.non_fifo_reserved) >= aimd.target_slots().max(1)
+        {
+            return AdmissionDecision::Deny(AdmissionReason::SlotBudgetSaturated);
+        }
 
         AdmissionDecision::Admit {
-            parallel_jobs,
-            max_ram_jobs,
-            ram_reservation_bytes: pkg_ram,
-            tmpfs_reservation_bytes: tmpfs_deduct,
-            tmpdir_reservation_bytes: pkg_tmp,
-            is_mega,
+            can_fifo,
+            admission_headroom: headroom,
+            is_tmpfs,
+            mount_key,
         }
     }
 
-    /// Gate 3: computes [`BuildEnv`] for a package, bounding `NINJAOPTS`,
-    /// `CMAKE_BUILD_PARALLEL_LEVEL`, `CARGO_BUILD_JOBS`, and optional FIFO
-    /// jobserver `MAKEFLAGS` + `SANDBOX_WRITE` while **never overriding an
-    /// explicit user `-j` cap (especially `-j1`)** from `make.conf` or
-    /// `/etc/portage/package.env`.
-    ///
-    /// Never inherits arbitrary ambient `MAKEFLAGS` (`E1-08`): emits clean
-    /// `MAKEFLAGS="-j<base_k> --jobserver-auth=fifo:<path>"` when attached,
-    /// and marks `MAKEFLAGS`, `GNUMAKEFLAGS`, `MFLAGS` (plus `MAKEOPTS` when
-    /// deferring to `make.conf`/`package.env`) in [`BuildEnv::env_remove`].
-    pub fn build_env(
-        &self,
-        allocated_jobs: usize,
+    /// Computes panic-free defense-in-depth `safe_k` for a `FifoShared` build.
+    pub fn compute_fifo_safe_k(
+        target_global_slots: usize,
+        active_after: usize,
         caps: &ExistingCaps,
-        jobserver: Option<&FifoJobserver>,
-        _existing_makeflags: Option<&str>,
-        existing_sandbox_write: Option<&str>,
-    ) -> BuildEnv {
-        self.build_env_os(
-            allocated_jobs,
-            None,
-            caps,
-            jobserver,
-            existing_sandbox_write.map(OsStr::new),
-        )
+    ) -> usize {
+        let target = target_global_slots.max(1);
+        (target / active_after.max(1))
+            .max(2)
+            .min(target)
+            .min(caps.make_jobs.unwrap_or(usize::MAX))
+            .max(1)
     }
 
+    /// Computes RAM- and tier-aware bounded parallelism for a `StaticBounded` build.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_static_k(
+        &self,
+        pkg: &PackageProfile,
+        caps: &ExistingCaps,
+        active: &ActiveBuilds,
+        metrics: &HostMetrics,
+        target_global_slots: usize,
+        admission_headroom: u64,
+        is_tmpfs: bool,
+        ready_count: usize,
+    ) -> usize {
+        let target = target_global_slots.max(1);
+        let max_jobs = self.config.max_jobs.max(1);
+        let cand_footprint = pkg
+            .peak_ram_bytes
+            .saturating_add(if is_tmpfs { pkg.tmp_est_bytes } else { 0 })
+            .max(1);
+        let more_fit = if admission_headroom == u64::MAX {
+            max_jobs
+        } else {
+            ((admission_headroom / cand_footprint) as usize).max(1)
+        };
+        let m_tot = metrics.mem.map(|m| m.total_bytes);
+        let tier_cap = match pkg.tier {
+            PackageTier::Mega => {
+                if m_tot.is_none_or(|t| t >= 32 * GIB) {
+                    2
+                } else {
+                    1
+                }
+            }
+            PackageTier::Heavy => max_heavy_concurrent(metrics.total_cores.max(1), m_tot),
+            PackageTier::Standard | PackageTier::Light => max_jobs,
+        };
+        let expected_conc = active
+            .total
+            .saturating_add(more_fit.min(ready_count.max(1)))
+            .min(max_jobs)
+            .min(tier_cap)
+            .clamp(1, 3);
+        let fair_share = target.div_ceil(expected_conc);
+        let max_safe = target
+            .saturating_sub(active.non_fifo_reserved.saturating_add(active.fifo_count))
+            .max(1);
+        let ram_cap = match metrics.mem {
+            Some(m) if pkg.per_thread_ram_bytes > 0 => {
+                let margin = self.effective_safety_margin(m.total_bytes);
+                let base = m
+                    .available_bytes
+                    .saturating_add(active.live_total_ram_bytes)
+                    .saturating_sub(margin);
+                let r_pool = base.saturating_sub(active.unmat_tmpfs_bytes.min(base / 2));
+                (r_pool / pkg.per_thread_ram_bytes).max(1) as usize
+            }
+            _ => target,
+        };
+        let user_cap = static_user_cap(pkg.tool_kind, caps);
+        fair_share.min(max_safe).min(ram_cap).min(user_cap).max(1)
+    }
+
+    /// Computes [`BuildEnv`] for an admitted build, enforcing Gentoo eclass
+    /// jobserver rules (`emake` non-`-j` preservation in `MAKEFLAGS`,
+    /// `NINJAOPTS="-l0"` override when `make.conf` sets `NINJAOPTS=-jN`,
+    /// defense-in-depth `NINJAOPTS` when `!ninja_supports_fifo`, `GOMAXPROCS`,
+    /// lossless `OsString` `SANDBOX_WRITE`, and strict user cap respect).
     pub(crate) fn build_env_os(
         &self,
-        allocated_jobs: usize,
-        max_ram_jobs: Option<usize>,
+        mode: ParallelismMode,
         caps: &ExistingCaps,
         jobserver: Option<&FifoJobserver>,
+        ninja_supports_fifo: bool,
         existing_sandbox_write: Option<&OsStr>,
     ) -> BuildEnv {
-        let base_k = allocated_jobs
-            .max(1)
-            .min(caps.make_jobs.unwrap_or(usize::MAX))
-            .max(1);
-        let k_ninja = base_k.min(caps.ninja_jobs.unwrap_or(usize::MAX)).max(1);
-        let k_cmake = base_k.min(caps.cmake_jobs.unwrap_or(usize::MAX)).max(1);
-        let k_cargo = base_k.min(caps.cargo_jobs.unwrap_or(usize::MAX)).max(1);
-
-        let mut env_vars = Vec::with_capacity(6);
+        let mut env_vars = Vec::with_capacity(7);
         let mut env_vars_os = Vec::new();
         let mut env_remove = vec!["GNUMAKEFLAGS".to_owned(), "MFLAGS".to_owned()];
-        env_vars.push(("CMAKE_BUILD_PARALLEL_LEVEL".to_owned(), k_cmake.to_string()));
-        env_vars.push(("CARGO_BUILD_JOBS".to_owned(), k_cargo.to_string()));
 
-        // GNU Make 4.4+ resets/disables the FIFO jobserver if `-jN` is passed on
-        // the command line via `emake` (`MAKEOPTS`), so we strip `-j` from
-        // `MAKEOPTS` while exporting clean `-j<base_k> --jobserver-auth=fifo:<path>`
-        // in `MAKEFLAGS`. Gentoo's `multiprocessing.eclass` (`_get_all_makeopts`)
-        // reads `${MAKEOPTS} ${GNUMAKEFLAGS} ${MAKEFLAGS}`, so `makeopts_jobs`
-        // / `get_makeopts_jobs` still recover `<base_k>` cleanly.
-        // Attach the FIFO only when `base_k > 1`, any explicit `MAKEOPTS -j` cap
-        // is `>= js.capacity()`, AND the Gate 3 RAM bound `max_ram_jobs` is
-        // `>= js.capacity()` (never gating on `base_k >= js.capacity()`, so
-        // `MAKEOPTS > cores`, mixed waves, and `counted_cores = 1` keep sharing).
-        let attach_jobserver = jobserver.filter(|js| {
-            base_k > 1
-                && caps.make_jobs.is_none_or(|m| m >= js.capacity())
-                && max_ram_jobs.is_none_or(|r| r >= js.capacity())
-        });
-        if let Some(js) = attach_jobserver {
+        let attached = match (mode, jobserver) {
+            (ParallelismMode::FifoShared { safe_k }, Some(js)) => Some((safe_k.max(1), js)),
+            _ => None,
+        };
+
+        if let Some((raw_safe_k, js)) = attached {
+            let safe_k = raw_safe_k.min(caps.make_jobs.unwrap_or(usize::MAX)).max(1);
+            let k_ninja = safe_k.min(caps.ninja_jobs.unwrap_or(usize::MAX)).max(1);
+            let k_cmake = safe_k.min(caps.cmake_jobs.unwrap_or(usize::MAX)).max(1);
+            let k_cargo = safe_k.min(caps.cargo_jobs.unwrap_or(usize::MAX)).max(1);
+            env_vars.push(("CMAKE_BUILD_PARALLEL_LEVEL".to_owned(), k_cmake.to_string()));
+            env_vars.push(("CARGO_BUILD_JOBS".to_owned(), k_cargo.to_string()));
+            if caps.gomaxprocs.is_none() {
+                env_vars.push(("GOMAXPROCS".to_owned(), safe_k.to_string()));
+            }
             let sanitized = strip_jobs_flag(caps.raw_makeopts.as_deref().unwrap_or_default());
             env_vars.push(("MAKEOPTS".to_owned(), sanitized));
-            env_vars.push(("MAKEFLAGS".to_owned(), js.makeflags_value(None, base_k)));
+            env_vars.push((
+                "MAKEFLAGS".to_owned(),
+                build_makeflags_with_jobserver(caps.raw_makeopts.as_deref(), safe_k, js.path()),
+            ));
             let sb_os = js.sandbox_write_value_os(existing_sandbox_write);
             if let Some(sb_utf8) = sb_os.to_str() {
                 env_vars.push(("SANDBOX_WRITE".to_owned(), sb_utf8.to_owned()));
             } else {
                 env_vars_os.push((OsString::from("SANDBOX_WRITE"), sb_os));
             }
-            // Gentoo's `ninja-utils.eclass` connects Ninja 1.13+ to the shared
-            // FIFO jobserver only when `NINJAOPTS` omits `-j`; keep `-j` only
-            // when the user explicitly capped Ninja below FIFO capacity.
-            if caps.ninja_jobs.is_some_and(|n| n < js.capacity()) {
-                let ninjaopts = apply_jobs_flag(caps.raw_ninjaopts.as_deref(), k_ninja);
-                env_vars.push(("NINJAOPTS".to_owned(), ninjaopts));
+            if !ninja_supports_fifo || caps.ninja_jobs.is_some_and(|n| n < js.capacity()) {
+                env_vars.push((
+                    "NINJAOPTS".to_owned(),
+                    apply_jobs_flag(caps.raw_ninjaopts.as_deref(), k_ninja),
+                ));
             } else if let Some(raw_ninja) = caps.raw_ninjaopts.as_deref() {
-                env_vars.push(("NINJAOPTS".to_owned(), strip_jobs_flag(raw_ninja)));
+                let stripped = strip_jobs_flag(raw_ninja);
+                if stripped.is_empty() {
+                    env_vars.push(("NINJAOPTS".to_owned(), "-l0".to_owned()));
+                } else {
+                    env_vars.push(("NINJAOPTS".to_owned(), stripped));
+                }
+            } else {
+                env_remove.push("NINJAOPTS".to_owned());
+            }
+            BuildEnv {
+                parallel_jobs: safe_k,
+                jobserver_fifo: Some(js.path().to_path_buf()),
+                env_vars,
+                env_vars_os,
+                env_remove,
             }
         } else {
+            let requested = match mode {
+                ParallelismMode::StaticBounded { jobs } => jobs.max(1),
+                ParallelismMode::FifoShared { safe_k } => safe_k.max(1),
+            };
+            let base_k = requested.min(caps.make_jobs.unwrap_or(usize::MAX)).max(1);
+            let k_ninja = base_k.min(caps.ninja_jobs.unwrap_or(usize::MAX)).max(1);
+            let k_cmake = base_k.min(caps.cmake_jobs.unwrap_or(usize::MAX)).max(1);
+            let k_cargo = base_k.min(caps.cargo_jobs.unwrap_or(usize::MAX)).max(1);
             env_remove.push("MAKEFLAGS".to_owned());
-            let ninjaopts = apply_jobs_flag(caps.raw_ninjaopts.as_deref(), k_ninja);
-            env_vars.push(("NINJAOPTS".to_owned(), ninjaopts));
+            env_vars.push(("CMAKE_BUILD_PARALLEL_LEVEL".to_owned(), k_cmake.to_string()));
+            env_vars.push(("CARGO_BUILD_JOBS".to_owned(), k_cargo.to_string()));
+            if caps.gomaxprocs.is_none() {
+                env_vars.push(("GOMAXPROCS".to_owned(), base_k.to_string()));
+            }
+            env_vars.push((
+                "NINJAOPTS".to_owned(),
+                apply_jobs_flag(caps.raw_ninjaopts.as_deref(), k_ninja),
+            ));
             if caps.make_jobs != Some(base_k) {
-                let bounded = apply_jobs_flag(caps.raw_makeopts.as_deref(), base_k);
-                env_vars.push(("MAKEOPTS".to_owned(), bounded));
+                env_vars.push((
+                    "MAKEOPTS".to_owned(),
+                    apply_jobs_flag(caps.raw_makeopts.as_deref(), base_k),
+                ));
             } else if caps.makeopts_from_env {
                 if let Some(raw) = caps.raw_makeopts.as_deref() {
                     env_vars.push(("MAKEOPTS".to_owned(), raw.to_owned()));
                 }
             } else {
-                // Defer to `make.conf`/`package.env` without letting ambient
-                // process `MAKEOPTS` shadow `package.env` (`E3-07`).
                 env_remove.push("MAKEOPTS".to_owned());
             }
-        }
-
-        BuildEnv {
-            parallel_jobs: base_k,
-            jobserver_fifo: attach_jobserver.map(|js| js.path().to_path_buf()),
-            env_vars,
-            env_vars_os,
-            env_remove,
+            BuildEnv {
+                parallel_jobs: base_k,
+                jobserver_fifo: None,
+                env_vars,
+                env_vars_os,
+                env_remove,
+            }
         }
     }
 
-    /// Formats a concise human-readable live throttle reason for
-    /// [`crate::ExecEvent::AdmissionStatus`], returning `None` for normal
-    /// [`AdmissionReason::ConcurrencyLimit`] saturation.
+    /// Formats a concise live throttle reason for [`crate::ExecEvent::AdmissionStatus`],
+    /// returning `None` for normal [`AdmissionReason::ConcurrencyLimit`] saturation.
     pub(crate) fn format_throttle_reason(
         &self,
         reason: AdmissionReason,
@@ -466,27 +650,30 @@ impl AdmissionController {
         match reason {
             AdmissionReason::ConcurrencyLimit => None,
             AdmissionReason::PsiPressure => Some("PSI memory".to_owned()),
+            AdmissionReason::SwapThrash => Some("swap thrash".to_owned()),
             AdmissionReason::MegaLimit => Some("MEGA limit".to_owned()),
+            AdmissionReason::HeavyLimit => Some("Heavy limit".to_owned()),
+            AdmissionReason::SlotBudgetSaturated => Some("slot budget".to_owned()),
+            AdmissionReason::JobserverDrain => Some("jobserver reseed".to_owned()),
             AdmissionReason::LoadAverage => match (metrics.load_avg_1m, self.config.load_average) {
                 (Some(load1), Some(limit)) => Some(format!("load {load1:.1} > {limit:.1}")),
                 _ => Some("load average".to_owned()),
             },
             AdmissionReason::LowMemory => match metrics.mem {
                 Some(mem) => {
-                    let reserved = active
-                        .reserved_ram_bytes
-                        .saturating_add(active.reserved_tmpfs_bytes);
-                    let avail = mem.available_bytes.saturating_sub(reserved);
+                    let avail = mem
+                        .available_bytes
+                        .saturating_sub(active.unmat_ram_bytes)
+                        .saturating_sub(active.unmat_tmpfs_bytes);
                     Some(format!("RAM {} free", format_bytes_short(avail)))
                 }
                 None => Some("low RAM".to_owned()),
             },
             AdmissionReason::LowTmpdirSpace => match metrics.tmpdir {
                 Some(tmp) => {
-                    let reserved_tmp = active
-                        .reserved_tmpdir_bytes
-                        .max(active.reserved_tmpfs_bytes);
-                    let avail = tmp.free_bytes.saturating_sub(reserved_tmp);
+                    let key = MountKey::from(tmp);
+                    let unmat = active.mount_unmat_tmp.get(&key).copied().unwrap_or(0);
+                    let avail = tmp.free_bytes.saturating_sub(unmat);
                     let label = if tmp.is_tmpfs { "tmpfs" } else { "tmpdir" };
                     Some(format!("{label} {} free", format_bytes_short(avail)))
                 }
@@ -494,6 +681,22 @@ impl AdmissionController {
             },
         }
     }
+}
+
+fn static_user_cap(tool_kind: BuildToolKind, caps: &ExistingCaps) -> usize {
+    let mut cap = caps.make_jobs.unwrap_or(usize::MAX);
+    match tool_kind {
+        BuildToolKind::NinjaFamily => cap = cap.min(caps.ninja_jobs.unwrap_or(usize::MAX)),
+        BuildToolKind::FifoCargo => cap = cap.min(caps.cargo_jobs.unwrap_or(usize::MAX)),
+        BuildToolKind::NonFifoStatic => {
+            cap = cap
+                .min(caps.gomaxprocs.unwrap_or(usize::MAX))
+                .min(caps.ninja_jobs.unwrap_or(usize::MAX))
+                .min(caps.cargo_jobs.unwrap_or(usize::MAX));
+        }
+        BuildToolKind::FifoMake => {}
+    }
+    cap.max(1)
 }
 
 fn format_bytes_short(bytes: u64) -> String {
@@ -505,446 +708,5 @@ fn format_bytes_short(bytes: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn hint(cpv: &str) -> PackageHint {
-        PackageHint {
-            cpv: cpv.to_owned(),
-            slot: "0".to_owned(),
-            repo: Some("gentoo".to_owned()),
-            checkreqs_memory_bytes: None,
-        }
-    }
-
-    fn get_env<'a>(env: &'a BuildEnv, k: &str) -> Option<&'a str> {
-        env.env_vars
-            .iter()
-            .find(|(ek, _)| ek == k)
-            .map(|(_, v)| v.as_str())
-    }
-
-    #[test]
-    fn gate1_psi_pauses_when_exceeded_and_passes_when_missing() {
-        let ctrl = AdmissionController::new(AdmissionConfig {
-            max_jobs: 4,
-            ..Default::default()
-        });
-        let pkg = hint("dev-libs/foo-1.0");
-        let active = ActiveBuilds::default();
-
-        let ok_metrics = HostMetrics {
-            psi: None,
-            mem: Some(MemSnapshot {
-                total_bytes: 32 * GIB,
-                available_bytes: 16 * GIB,
-            }),
-            tmpdir: Some(TmpdirSnapshot {
-                free_bytes: 20 * GIB,
-                is_tmpfs: false,
-            }),
-            load_avg_1m: Some(1.0),
-            total_cores: 8,
-        };
-        assert!(matches!(
-            ctrl.evaluate(&pkg, &active, &ok_metrics),
-            AdmissionDecision::Admit { .. }
-        ));
-
-        let mut some_hot = ok_metrics.clone();
-        some_hot.psi = Some(PsiSnapshot {
-            some_avg10: 5.5,
-            full_avg10: 0.0,
-        });
-        // Gate 1 exempts `active.total == 0` so persistent external pressure
-        // cannot deadlock a wave with zero active builds.
-        assert!(matches!(
-            ctrl.evaluate(&pkg, &active, &some_hot),
-            AdmissionDecision::Admit { .. }
-        ));
-
-        let active_one = ActiveBuilds {
-            total: 1,
-            allocated_cores: 2,
-            ..ActiveBuilds::default()
-        };
-        assert_eq!(
-            ctrl.evaluate(&pkg, &active_one, &some_hot),
-            AdmissionDecision::Deny(AdmissionReason::PsiPressure)
-        );
-
-        let mut full_reclaim = ok_metrics.clone();
-        full_reclaim.psi = Some(PsiSnapshot {
-            some_avg10: 0.2,
-            full_avg10: 1.60,
-        });
-        assert!(matches!(
-            ctrl.evaluate(&pkg, &active_one, &full_reclaim),
-            AdmissionDecision::Admit { .. }
-        ));
-
-        let mut full_hot = ok_metrics;
-        full_hot.psi = Some(PsiSnapshot {
-            some_avg10: 0.2,
-            full_avg10: 2.05,
-        });
-        assert!(matches!(
-            ctrl.evaluate(&pkg, &active, &full_hot),
-            AdmissionDecision::Admit { .. }
-        ));
-        assert_eq!(
-            ctrl.evaluate(&pkg, &active_one, &full_hot),
-            AdmissionDecision::Deny(AdmissionReason::PsiPressure)
-        );
-    }
-
-    #[test]
-    fn gate2_mega_and_tmpfs_ram_gating() {
-        let ctrl = AdmissionController::new(AdmissionConfig {
-            max_jobs: 4,
-            ..Default::default()
-        });
-        let llvm = hint("llvm-core/llvm-19.1.0");
-        assert_eq!(llvm.class(), PackageClass::Mega);
-
-        let active_one_mega = ActiveBuilds {
-            total: 1,
-            mega_count: 1,
-            allocated_cores: 4,
-            reserved_ram_bytes: DEFAULT_MEGA_RAM_BYTES,
-            reserved_tmpfs_bytes: DEFAULT_MEGA_TMP_BYTES,
-            reserved_tmpdir_bytes: DEFAULT_MEGA_TMP_BYTES,
-        };
-        let metrics_tight = HostMetrics {
-            psi: Some(PsiSnapshot {
-                some_avg10: 0.0,
-                full_avg10: 0.0,
-            }),
-            mem: Some(MemSnapshot {
-                total_bytes: 32 * GIB,
-                available_bytes: 24 * GIB,
-            }),
-            tmpdir: Some(TmpdirSnapshot {
-                free_bytes: 20 * GIB,
-                is_tmpfs: true,
-            }),
-            load_avg_1m: Some(2.0),
-            total_cores: 16,
-        };
-        assert_eq!(
-            ctrl.evaluate(&llvm, &active_one_mega, &metrics_tight),
-            AdmissionDecision::Deny(AdmissionReason::MegaLimit)
-        );
-
-        let mut metrics_huge = metrics_tight;
-        metrics_huge.mem = Some(MemSnapshot {
-            total_bytes: 96 * GIB,
-            available_bytes: 64 * GIB,
-        });
-        assert!(matches!(
-            ctrl.evaluate(&llvm, &active_one_mega, &metrics_huge),
-            AdmissionDecision::Admit { is_mega: true, .. }
-        ));
-    }
-
-    #[test]
-    fn gate3_respects_existing_caps_and_gnu_make_jobserver_rules() {
-        let ctrl = AdmissionController::new(AdmissionConfig::default());
-        let js = FifoJobserver::new(8).unwrap();
-
-        // 1. Explicit -j1: omit FIFO, leave MAKEOPTS untouched, cap all build systems to 1.
-        let caps_j1 = ExistingCaps {
-            make_jobs: Some(1),
-            raw_makeopts: Some("-j1 -l 4".into()),
-            ..ExistingCaps::default()
-        };
-        let env = ctrl.build_env(8, &caps_j1, Some(&js), None, None);
-        assert_eq!(
-            (env.parallel_jobs, env.jobserver_fifo.is_some()),
-            (1, false)
-        );
-        assert_eq!(get_env(&env, "NINJAOPTS"), Some("-j1"));
-        assert_eq!(get_env(&env, "CMAKE_BUILD_PARALLEL_LEVEL"), Some("1"));
-        assert_eq!(get_env(&env, "CARGO_BUILD_JOBS"), Some("1"));
-        assert_eq!(get_env(&env, "MAKEFLAGS"), None);
-        assert_eq!(get_env(&env, "MAKEOPTS"), None);
-        assert!(env.env_remove.contains(&"MAKEFLAGS".to_owned()));
-        assert!(env.env_remove.contains(&"GNUMAKEFLAGS".to_owned()));
-        assert!(env.env_remove.contains(&"MFLAGS".to_owned()));
-        assert!(env.env_remove.contains(&"MAKEOPTS".to_owned()));
-
-        // 1b. Explicit env_overrides MAKEOPTS="-j1" emits MAKEOPTS instead of removing it.
-        let caps_env_j1 = ExistingCaps {
-            make_jobs: Some(1),
-            raw_makeopts: Some("-j1".into()),
-            makeopts_from_env: true,
-            ..ExistingCaps::default()
-        };
-        let env_explicit = ctrl.build_env(8, &caps_env_j1, Some(&js), Some("-j32"), None);
-        assert_eq!(get_env(&env_explicit, "MAKEOPTS"), Some("-j1"));
-        assert!(!env_explicit.env_remove.contains(&"MAKEOPTS".to_owned()));
-        assert!(env_explicit.env_remove.contains(&"MAKEFLAGS".to_owned()));
-
-        // 2. Explicit package.env -j2 (< FIFO capacity 8): omit FIFO so Make cannot grab 8 tokens.
-        let caps_j2 = ExistingCaps {
-            make_jobs: Some(2),
-            raw_makeopts: Some("-j2 -l 8".into()),
-            ..ExistingCaps::default()
-        };
-        let env_j2 = ctrl.build_env(6, &caps_j2, Some(&js), None, None);
-        assert_eq!(
-            (env_j2.parallel_jobs, env_j2.jobserver_fifo.is_some()),
-            (2, false)
-        );
-        assert_eq!(get_env(&env_j2, "MAKEOPTS"), None);
-        assert_eq!(get_env(&env_j2, "MAKEFLAGS"), None);
-
-        // 3. RAM-throttled allocated_jobs=1 with make.conf -j12: omit FIFO and tighten MAKEOPTS to -j1.
-        let caps_12 = ExistingCaps {
-            make_jobs: Some(12),
-            raw_makeopts: Some("--jobs 12 --load-average 28 -O".into()),
-            ninja_jobs: Some(2),
-            raw_ninjaopts: Some("-l 8 -j2".into()),
-            cmake_jobs: Some(3),
-            cargo_jobs: None,
-            ..ExistingCaps::default()
-        };
-        let env_throttled = ctrl.build_env(1, &caps_12, Some(&js), None, None);
-        assert_eq!(
-            (
-                env_throttled.parallel_jobs,
-                env_throttled.jobserver_fifo.is_some()
-            ),
-            (1, false)
-        );
-        assert_eq!(
-            get_env(&env_throttled, "MAKEOPTS"),
-            Some("--load-average 28 -O -j1")
-        );
-
-        // 4. Normal parallel build (make_jobs 12 >= FIFO 8, base_k=6): attach FIFO & strip -j from MAKEOPTS.
-        // Arbitrary ambient MAKEFLAGS (`-k --foo`) must NOT leak into clean FIFO MAKEFLAGS (`E1-08`).
-        let env2 = ctrl.build_env(6, &caps_12, Some(&js), Some("-k -j32"), Some("/dev/null"));
-        assert_eq!(
-            (env2.parallel_jobs, env2.jobserver_fifo.is_some()),
-            (6, true)
-        );
-        assert_eq!(get_env(&env2, "MAKEOPTS"), Some("--load-average 28 -O"));
-        assert_eq!(
-            get_env(&env2, "MAKEFLAGS"),
-            Some(format!("-j6 --jobserver-auth=fifo:{}", js.path().display()).as_str())
-        );
-        assert_eq!(get_env(&env2, "NINJAOPTS"), Some("-l 8 -j2"));
-        assert_eq!(get_env(&env2, "CMAKE_BUILD_PARALLEL_LEVEL"), Some("3"));
-        assert_eq!(get_env(&env2, "CARGO_BUILD_JOBS"), Some("6"));
-        assert!(
-            get_env(&env2, "SANDBOX_WRITE")
-                .is_some_and(|v| v.contains(&js.path().display().to_string()))
-        );
-
-        // 5. Normal parallel build with no Ninja cap: omits NINJAOPTS -j so eninja joins FIFO.
-        let caps_default_ninja = ExistingCaps {
-            make_jobs: Some(12),
-            raw_makeopts: Some("-j12 -l28".into()),
-            ..ExistingCaps::default()
-        };
-        let env3 = ctrl.build_env(6, &caps_default_ninja, Some(&js), None, None);
-        assert!(env3.jobserver_fifo.is_some());
-        assert_eq!(get_env(&env3, "NINJAOPTS"), None);
-
-        // 6. E-04: RAM-throttled `max_ram_jobs = Some(4) < FIFO 8` detaches FIFO and bounds MAKEOPTS,
-        //    while unthrottled `max_ram_jobs = Some(16) >= FIFO 8` keeps FIFO even when `base_k < 8`
-        //    (e.g. MAKEOPTS > cores, mixed wave, or `counted_cores = 1`).
-        let env_ram_cap = ctrl.build_env_os(4, Some(4), &caps_default_ninja, Some(&js), None);
-        assert!(env_ram_cap.jobserver_fifo.is_none());
-        assert_eq!(get_env(&env_ram_cap, "MAKEOPTS"), Some("-l28 -j4"));
-        assert_eq!(get_env(&env_ram_cap, "NINJAOPTS"), Some("-j4"));
-        let env_unthrottled_mixed =
-            ctrl.build_env_os(6, Some(16), &caps_default_ninja, Some(&js), None);
-        assert!(env_unthrottled_mixed.jobserver_fifo.is_some());
-        assert_eq!(get_env(&env_unthrottled_mixed, "MAKEOPTS"), Some("-l28"));
-    }
-
-    #[test]
-    fn format_throttle_reason_covers_all_gates() {
-        let ctrl = AdmissionController::new(AdmissionConfig {
-            max_jobs: 4,
-            load_average: Some(28.0),
-            ..Default::default()
-        });
-        let active = ActiveBuilds {
-            total: 1,
-            mega_count: 1,
-            allocated_cores: 4,
-            reserved_ram_bytes: GIB,
-            reserved_tmpfs_bytes: 512 * MIB,
-            reserved_tmpdir_bytes: 512 * MIB,
-        };
-        let metrics = HostMetrics {
-            psi: Some(PsiSnapshot {
-                some_avg10: 8.0,
-                full_avg10: 0.0,
-            }),
-            mem: Some(MemSnapshot {
-                total_bytes: 32 * GIB,
-                // After deducting 1.5 GiB reserved -> ~2.1 GiB free
-                available_bytes: (36 * GIB) / 10,
-            }),
-            tmpdir: Some(TmpdirSnapshot {
-                // After deducting 0.5 GiB reserved -> ~1.2 GiB free
-                free_bytes: (17 * GIB) / 10,
-                is_tmpfs: true,
-            }),
-            load_avg_1m: Some(29.4),
-            total_cores: 16,
-        };
-        assert_eq!(
-            ctrl.format_throttle_reason(AdmissionReason::ConcurrencyLimit, &active, &metrics),
-            None
-        );
-        assert_eq!(
-            ctrl.format_throttle_reason(AdmissionReason::PsiPressure, &active, &metrics)
-                .as_deref(),
-            Some("PSI memory")
-        );
-        assert_eq!(
-            ctrl.format_throttle_reason(AdmissionReason::MegaLimit, &active, &metrics)
-                .as_deref(),
-            Some("MEGA limit")
-        );
-        assert_eq!(
-            ctrl.format_throttle_reason(AdmissionReason::LoadAverage, &active, &metrics)
-                .as_deref(),
-            Some("load 29.4 > 28.0")
-        );
-        assert_eq!(
-            ctrl.format_throttle_reason(AdmissionReason::LowMemory, &active, &metrics)
-                .as_deref(),
-            Some("RAM 2.1 GiB free")
-        );
-        assert_eq!(
-            ctrl.format_throttle_reason(AdmissionReason::LowTmpdirSpace, &active, &metrics)
-                .as_deref(),
-            Some("tmpfs 1.2 GiB free")
-        );
-    }
-
-    #[test]
-    fn auto_build_jobs_from_scales_across_hardware_tiers() {
-        let cases = [
-            (0, Some(GIB), 1),
-            (1, Some(GIB), 1),
-            (2, Some(2 * GIB), 1),
-            (2, Some(4 * GIB), 2),
-            (4, Some(8 * GIB), 2),
-            (8, Some(16 * GIB), 4),
-            (16, Some(8 * GIB), 4),
-            (16, Some(32 * GIB), 8),
-            (32, Some(64 * GIB), 8),
-            (8, Some(0), 1),
-            (0, None, 1),
-            (2, None, 2),
-            (8, None, 4),
-            (32, None, 8),
-        ];
-        for (cores, ram, expected) in cases {
-            assert_eq!(
-                auto_build_jobs_from(cores, ram),
-                expected,
-                "cores={cores} ram={ram:?}"
-            );
-        }
-        assert!((1..=8).contains(&auto_build_jobs()));
-    }
-
-    #[test]
-    fn o09_disk_backed_tmpdir_tracks_reserved_tmpdir_bytes_without_ram_deduction() {
-        let ctrl = AdmissionController::new(AdmissionConfig {
-            max_jobs: 4,
-            ..Default::default()
-        });
-        let pkg = hint("dev-libs/foo-1.0");
-        let disk_metrics = HostMetrics {
-            psi: None,
-            mem: Some(MemSnapshot {
-                total_bytes: 32 * GIB,
-                available_bytes: 16 * GIB,
-            }),
-            // Disk-backed ext4/btrfs with 400 MiB free (fits 1 x 256 MiB, NOT 2 x 256 MiB).
-            tmpdir: Some(TmpdirSnapshot {
-                free_bytes: 400 * MIB,
-                is_tmpfs: false,
-            }),
-            load_avg_1m: Some(0.5),
-            total_cores: 8,
-        };
-
-        // First build is admitted with tmpfs_reservation=0 and tmpdir_reservation=256 MiB.
-        let first = ctrl.evaluate(&pkg, &ActiveBuilds::default(), &disk_metrics);
-        let (ram_res, tmpfs_res, tmpdir_res) = match first {
-            AdmissionDecision::Admit {
-                ram_reservation_bytes,
-                tmpfs_reservation_bytes,
-                tmpdir_reservation_bytes,
-                ..
-            } => (
-                ram_reservation_bytes,
-                tmpfs_reservation_bytes,
-                tmpdir_reservation_bytes,
-            ),
-            other => panic!("expected first build admitted, got {other:?}"),
-        };
-        assert_eq!(tmpfs_res, 0, "disk-backed tmpdir must not deduct from RAM");
-        assert_eq!(tmpdir_res, DEFAULT_STANDARD_TMP_BYTES);
-
-        // Second concurrent build sees active.reserved_tmpdir_bytes=256 MiB -> 512 MiB > 400 MiB free!
-        let active_one = ActiveBuilds {
-            total: 1,
-            mega_count: 0,
-            allocated_cores: 2,
-            reserved_ram_bytes: ram_res,
-            reserved_tmpfs_bytes: tmpfs_res,
-            reserved_tmpdir_bytes: tmpdir_res,
-        };
-        assert_eq!(
-            ctrl.evaluate(&pkg, &active_one, &disk_metrics),
-            AdmissionDecision::Deny(AdmissionReason::LowTmpdirSpace)
-        );
-        assert_eq!(
-            ctrl.format_throttle_reason(
-                AdmissionReason::LowTmpdirSpace,
-                &active_one,
-                &disk_metrics
-            )
-            .as_deref(),
-            Some("tmpdir 144 MiB free")
-        );
-
-        // Verify disk-backed reservation is NOT deducted from RAM headroom:
-        // with 3.2 GiB RAM available (margin 2 GiB + 512 MiB active + 512 MiB next = 3.0 GiB),
-        // even a 6 GiB disk tmpdir reservation must NOT trigger LowMemory!
-        let ample_disk_tight_ram = HostMetrics {
-            mem: Some(MemSnapshot {
-                total_bytes: 8 * GIB,
-                available_bytes: 3200 * MIB,
-            }),
-            tmpdir: Some(TmpdirSnapshot {
-                free_bytes: 100 * GIB,
-                is_tmpfs: false,
-            }),
-            ..disk_metrics
-        };
-        let active_big_disk = ActiveBuilds {
-            total: 1,
-            mega_count: 0,
-            allocated_cores: 1,
-            reserved_ram_bytes: 512 * MIB,
-            reserved_tmpfs_bytes: 0,
-            reserved_tmpdir_bytes: 6 * GIB,
-        };
-        assert!(matches!(
-            ctrl.evaluate(&pkg, &active_big_disk, &ample_disk_tight_ram),
-            AdmissionDecision::Admit { .. }
-        ));
-    }
-}
+#[path = "tests.rs"]
+mod tests;

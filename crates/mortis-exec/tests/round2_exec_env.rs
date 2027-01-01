@@ -87,6 +87,8 @@ impl BuildRunner for RecordingBuildRunner {
         task: &'a BuildTask,
         opts: &'a BuildEnv,
         _sink: Option<Arc<dyn ExecEventSink>>,
+        _runtime: Arc<mortis_exec::BuildRuntimeHandle>,
+        _cancel: tokio::sync::watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
         Box::pin(async move {
             self.tasks
@@ -377,10 +379,22 @@ fn env1_subslot_package_env_matches_source_build_through_scheduler_runner_and_me
     let runner = PortageBuildRunner::new(rcfg);
 
     let staged3 = rt()
-        .block_on(runner.build(t3, e3, None))
+        .block_on(runner.build(
+            t3,
+            e3,
+            None,
+            Arc::new(mortis_exec::BuildRuntimeHandle::default()),
+            tokio::sync::watch::channel(false).1,
+        ))
         .expect("build SLOT=0/3");
     let staged4 = rt()
-        .block_on(runner.build(t4, e4, None))
+        .block_on(runner.build(
+            t4,
+            e4,
+            None,
+            Arc::new(mortis_exec::BuildRuntimeHandle::default()),
+            tokio::sync::watch::channel(false).1,
+        ))
         .expect("build SLOT=0/4");
 
     assert_eq!(staged3.slot, "0/3");

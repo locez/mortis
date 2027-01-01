@@ -571,8 +571,14 @@ fn par5_keepwork_and_keeptemp_preserved_across_native_fail_clean_and_portage_mer
             ..BuildTask::default()
         };
         assert!(
-            rt.block_on(runner.build(&task, &BuildEnv::default(), None))
-                .is_err()
+            rt.block_on(runner.build(
+                &task,
+                &BuildEnv::default(),
+                None,
+                std::sync::Arc::new(mortis_exec::BuildRuntimeHandle::default()),
+                tokio::sync::watch::channel(false).1,
+            ))
+            .is_err()
         );
         assert_eq!(bdir.join("temp/keep.log").is_file(), expect_temp);
         assert_eq!(bdir.join("work/src.c").is_file(), expect_work);

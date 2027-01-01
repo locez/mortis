@@ -86,6 +86,8 @@ impl BuildRunner for RecordingRunner {
         task: &'a BuildTask,
         _opts: &'a BuildEnv,
         _sink: Option<Arc<dyn ExecEventSink>>,
+        _runtime: Arc<mortis_exec::BuildRuntimeHandle>,
+        _cancel: tokio::sync::watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
         Box::pin(async move {
             self.build_tasks.lock().unwrap().push(task.clone());
@@ -308,7 +310,13 @@ fn build_task_replacing_versions_populated_from_vdb_and_exported_to_ebuild() {
     let runtime = rt();
     runtime.block_on(real_runner.pretend(&pretend[0])).unwrap();
     runtime
-        .block_on(real_runner.build(&built[0], &BuildEnv::default(), None))
+        .block_on(real_runner.build(
+            &built[0],
+            &BuildEnv::default(),
+            None,
+            Arc::new(mortis_exec::BuildRuntimeHandle::default()),
+            tokio::sync::watch::channel(false).1,
+        ))
         .unwrap();
     let lines = fs::read_to_string(&env_log).unwrap();
     assert!(lines.contains("pretend|1.0 1.1"), "got: {lines}");

@@ -18,7 +18,7 @@ use mortis_store::vdb::VdbIndex;
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::admission::{AdmissionConfig, parse_jobs_flag, portage_tmpdir_for_pkg};
+use crate::admission::{AdmissionConfig, HostProbe, parse_jobs_flag, portage_tmpdir_for_pkg};
 use crate::emerge_log::EmergeLog;
 use crate::plan_dag::{CompiledWave, ExecNode};
 use crate::runner_env::pkg_test_allowed;
@@ -535,14 +535,15 @@ pub(super) fn finish_dry_run(
     }
 }
 
-pub(super) fn jobserver_capacity(options: &ExecOptions, data: &SolverData) -> usize {
-    let host_cores = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1);
-    if let Some(makeopts_jobs) = data.config.var("MAKEOPTS").and_then(parse_jobs_flag) {
-        makeopts_jobs.max(1)
-    } else {
-        host_cores.max(options.jobs.max(1))
+pub(super) fn jobserver_capacity(
+    data: &SolverData,
+    host_probe: &dyn HostProbe,
+    tmpdir: &Path,
+) -> usize {
+    let eff_cores = host_probe.probe(tmpdir).total_cores.max(1);
+    match data.config.var("MAKEOPTS").and_then(parse_jobs_flag) {
+        Some(makeopts_jobs) => makeopts_jobs.min(eff_cores).max(1),
+        None => eff_cores,
     }
 }
 
@@ -783,6 +784,22 @@ mod tests {
             dependents: BTreeSet::new(),
             local_binpkg_path: None,
             binhost: None,
+            priority: crate::plan_dag::NodePriority {
+                profile: crate::admission::PackageProfile {
+                    tier: crate::admission::PackageTier::Standard,
+                    tool_kind: crate::admission::BuildToolKind::FifoMake,
+                    peak_ram_bytes: 1024 * 1024 * 1024,
+                    per_thread_ram_bytes: 384 * 1024 * 1024,
+                    link_headroom_bytes: 256 * 1024 * 1024,
+                    tmp_est_bytes: 256 * 1024 * 1024,
+                    est_work: 8,
+                },
+                cp_len: 8,
+                descendants: 0,
+                unblocks_barrier: false,
+                max_dep_cp_len: 0,
+                direct_build_deps: 0,
+            },
         };
 
         // PAR-4: hydrated `dconf` with eclass `IUSE=test` sets `run_tests=true, test_meta_precomputed=true`.

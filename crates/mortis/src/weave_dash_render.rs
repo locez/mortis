@@ -368,9 +368,15 @@ fn push_build_lines(
         "36;1",
         &format!("[{}/{} jobs]", s.building.len(), s.max_jobs),
     );
-    let header = match adm {
-        Some(adm_str) => format!("{pfx}{badge} {adm_str}"),
-        None => format!("{pfx}{badge}"),
+    let js_badge = s.jobserver.map(|(t, c)| {
+        let code = if t < c { "33" } else { "36" };
+        style.paint(code, &format!("[jobserver {t}/{c}]"))
+    });
+    let header = match (js_badge, adm) {
+        (Some(js), Some(adm_str)) => format!("{pfx}{badge} {js} {adm_str}"),
+        (Some(js), None) => format!("{pfx}{badge} {js}"),
+        (None, Some(adm_str)) => format!("{pfx}{badge} {adm_str}"),
+        (None, None) => format!("{pfx}{badge}"),
     };
     out.push(clip_ansi(&header, limit));
 
@@ -388,19 +394,33 @@ fn push_build_lines(
         .iter()
         .map(|(_, b)| format_secs_short(now.saturating_duration_since(b.started_at)))
         .collect();
+    let tag_strs: Vec<String> = shown
+        .iter()
+        .map(|(_, b)| {
+            if b.using_jobserver {
+                "[js]".to_owned()
+            } else {
+                format!("-j{}", b.parallel_jobs.max(1))
+            }
+        })
+        .collect();
     let time_w = elapsed_strs
         .iter()
         .map(String::len)
         .max()
         .unwrap_or(3)
         .max(3);
+    let tag_w = tag_strs.iter().map(String::len).max().unwrap_or(0);
     let phase_w = shown
         .iter()
         .filter_map(|(_, b)| b.phase.as_deref().map(str::len))
         .max()
         .unwrap_or(0);
     let phase_reserve = if phase_w > 0 { phase_w + 2 } else { 0 };
-    let max_name = limit.saturating_sub(7 + time_w + phase_reserve).max(16);
+    let tag_reserve = if tag_w > 0 { tag_w + 2 } else { 0 };
+    let max_name = limit
+        .saturating_sub(7 + time_w + phase_reserve + tag_reserve)
+        .max(16);
     let col_w = shown
         .iter()
         .map(|(c, _)| visible_len(c))
@@ -409,7 +429,9 @@ fn push_build_lines(
         .min(max_name)
         .max(32.min(max_name));
 
-    for (idx, ((cpv, build), elapsed)) in shown.iter().zip(&elapsed_strs).enumerate() {
+    for (idx, (((cpv, build), elapsed), tag)) in
+        shown.iter().zip(&elapsed_strs).zip(&tag_strs).enumerate()
+    {
         let is_last = extra == 0 && idx + 1 == shown.len();
         let name = short_filename(cpv, col_w);
         let pad = " ".repeat(col_w.saturating_sub(visible_len(&name)) + 2);
@@ -424,9 +446,14 @@ fn push_build_lines(
         } else {
             String::new()
         };
+        let tag_pad = " ".repeat(tag_w.saturating_sub(tag.len()) + 2);
+        let tag_col = format!(
+            "{}{tag_pad}",
+            style.paint(if build.using_jobserver { "36" } else { "2" }, tag)
+        );
         out.push(clip_ansi(
             &format!(
-                "{}{}{pad}{phase_col}{}",
+                "{}{}{pad}{phase_col}{tag_col}{}",
                 tree_branch(is_last, style),
                 style.paint("32", &name),
                 style.paint("2", &format!("{elapsed:>time_w$}"))
@@ -504,7 +531,6 @@ fn merge_line(s: &LiveState, now: Instant, style: Style) -> String {
 }
 
 fn load_line(load: &LiveHostLoad, style: Style) -> Option<String> {
-    const GIB: u64 = 1024 * 1024 * 1024;
     let sep = style.paint("2", "  |  ");
     let mut parts = Vec::with_capacity(4);
 
@@ -535,10 +561,11 @@ fn load_line(load: &LiveHostLoad, style: Style) -> Option<String> {
         && mem.total_bytes > 0
     {
         let used = mem.total_bytes.saturating_sub(mem.available_bytes);
+        let margin = mortis_exec::safety_margin_bytes(mem.total_bytes);
         let avail_ratio = mem.available_bytes as f64 / mem.total_bytes as f64;
-        let code = if avail_ratio < 0.08 || mem.available_bytes < 2 * GIB {
+        let code = if avail_ratio < 0.08 || mem.available_bytes < margin {
             "31;1"
-        } else if avail_ratio < 0.15 || mem.available_bytes < 4 * GIB {
+        } else if avail_ratio < 0.15 || mem.available_bytes < margin.saturating_mul(2) {
             "33;1"
         } else {
             "36"
@@ -552,7 +579,9 @@ fn load_line(load: &LiveHostLoad, style: Style) -> Option<String> {
     if let Some(psi) = load.psi
         && (psi.some_avg10 >= 1.0 || psi.full_avg10 >= 0.5)
     {
-        let code = if psi.some_avg10 >= 5.0 || psi.full_avg10 >= 2.0 {
+        let code = if psi.some_avg10 >= mortis_exec::PSI_SOME_SHRINK
+            || psi.full_avg10 >= mortis_exec::PSI_FULL_SHRINK
+        {
             "31;1"
         } else {
             "33;1"

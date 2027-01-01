@@ -343,6 +343,8 @@ impl BuildRunner for PanickingRunner {
         task: &'a BuildTask,
         _opts: &'a BuildEnv,
         _sink: Option<Arc<dyn ExecEventSink>>,
+        _runtime: Arc<mortis_exec::BuildRuntimeHandle>,
+        _cancel: tokio::sync::watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
         let cpv = task.cpv.clone();
         let slot = task.slot.clone();
@@ -530,6 +532,8 @@ impl BuildRunner for BlockingPretendRunner {
         _task: &'a BuildTask,
         _opts: &'a BuildEnv,
         _sink: Option<Arc<dyn ExecEventSink>>,
+        _runtime: Arc<mortis_exec::BuildRuntimeHandle>,
+        _cancel: tokio::sync::watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
         Box::pin(async { unreachable!("cancelled during pretend") })
     }
@@ -641,11 +645,23 @@ fn buildpkg_and_buildsyspkg_invoke_package_phase_and_sandbox_write_preserved() {
     };
     let runtime = rt();
     runtime
-        .block_on(runner.build(&task, &BuildEnv::default(), None))
+        .block_on(runner.build(
+            &task,
+            &BuildEnv::default(),
+            None,
+            Arc::new(mortis_exec::BuildRuntimeHandle::default()),
+            tokio::sync::watch::channel(false).1,
+        ))
         .unwrap();
     task.in_system = false;
     runtime
-        .block_on(runner.build(&task, &BuildEnv::default(), None))
+        .block_on(runner.build(
+            &task,
+            &BuildEnv::default(),
+            None,
+            Arc::new(mortis_exec::BuildRuntimeHandle::default()),
+            tokio::sync::watch::channel(false).1,
+        ))
         .unwrap();
 
     let lines: Vec<String> = fs::read_to_string(&args_file)

@@ -1,6 +1,7 @@
 //! Per-wave state machine, completion handlers, and readiness predicates for
 //! [`super::Scheduler`].
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,9 +13,7 @@ use mortis_plan::{
     SCHEMA_VERSION,
 };
 
-use crate::admission::ActiveBuilds;
 use crate::emerge_log::EmergeLog;
-use crate::jobserver::JobserverTokenGuard;
 use crate::native_finalize::merge_elogs;
 use crate::plan_dag::CompiledWave;
 use crate::seam::{
@@ -52,20 +51,6 @@ impl CascadeAborts {
 pub(super) struct BarrierState {
     pub(super) target: usize,
     pub(super) waited: bool,
-}
-
-#[derive(Debug)]
-pub(super) struct ActiveBuildMeta {
-    /// Core budget subtracted from `ActiveBuilds::allocated_cores` (`1` for
-    /// builds attached to the shared FIFO jobserver so non-FIFO sibling builds
-    /// cannot overcommit on top of the active FIFO pool).
-    pub(super) counted_cores: usize,
-    pub(super) ram_reservation_bytes: u64,
-    pub(super) tmpfs_reservation_bytes: u64,
-    pub(super) tmpdir_reservation_bytes: u64,
-    pub(super) is_mega: bool,
-    pub(super) using_jobserver: bool,
-    pub(super) fifo_token: Option<JobserverTokenGuard>,
 }
 
 #[derive(Debug)]
@@ -726,12 +711,18 @@ pub(super) fn select_merge_candidate(
     active_builds: usize,
     parallel_binpkg_staging: bool,
 ) -> Option<usize> {
+    let merge_key = |i: usize| {
+        let p = &wave.nodes[i].priority;
+        (p.max_dep_cp_len, p.direct_build_deps, Reverse(i))
+    };
     // Avoid head-of-line blocking ready non-barrier packages behind a barrier
     // package that is waiting for active builds to drain to 0.
     if active_builds > 0
-        && let Some(non_barrier) = (0..wave.nodes.len()).find(|&i| {
-            !wave.nodes[i].barrier && is_merge_ready(wave, state, i, parallel_binpkg_staging)
-        })
+        && let Some(non_barrier) = (0..wave.nodes.len())
+            .filter(|&i| {
+                !wave.nodes[i].barrier && is_merge_ready(wave, state, i, parallel_binpkg_staging)
+            })
+            .max_by_key(|&i| merge_key(i))
     {
         return Some(non_barrier);
     }
@@ -740,11 +731,14 @@ pub(super) fn select_merge_candidate(
     {
         return Some(b.target);
     }
-    (0..wave.nodes.len()).find(|&i| is_merge_ready(wave, state, i, parallel_binpkg_staging))
+    (0..wave.nodes.len())
+        .filter(|&i| is_merge_ready(wave, state, i, parallel_binpkg_staging))
+        .max_by_key(|&i| merge_key(i))
 }
 
 pub(super) fn collect_build_candidates(wave: &CompiledWave, state: &WaveState) -> Vec<usize> {
-    wave.nodes
+    let mut ready: Vec<usize> = wave
+        .nodes
         .iter()
         .filter(|node| {
             node.action.kind == ActionKind::Ebuild
@@ -752,50 +746,18 @@ pub(super) fn collect_build_candidates(wave: &CompiledWave, state: &WaveState) -
                 && node.build_prereqs.iter().all(|&p| state.is_completed_ok(p))
         })
         .map(|node| node.index)
-        .collect()
-}
-
-pub(super) fn release_active_build(
-    idx: usize,
-    active_builds: &mut ActiveBuilds,
-    active_meta: &mut BTreeMap<usize, ActiveBuildMeta>,
-) {
-    if let Some(m) = active_meta.remove(&idx) {
-        active_builds.total = active_builds.total.saturating_sub(1);
-        active_builds.mega_count = active_builds
-            .mega_count
-            .saturating_sub(usize::from(m.is_mega));
-        active_builds.allocated_cores = active_builds
-            .allocated_cores
-            .saturating_sub(m.counted_cores);
-        active_builds.reserved_ram_bytes = active_builds
-            .reserved_ram_bytes
-            .saturating_sub(m.ram_reservation_bytes);
-        active_builds.reserved_tmpfs_bytes = active_builds
-            .reserved_tmpfs_bytes
-            .saturating_sub(m.tmpfs_reservation_bytes);
-        active_builds.reserved_tmpdir_bytes = active_builds
-            .reserved_tmpdir_bytes
-            .saturating_sub(m.tmpdir_reservation_bytes);
-        drop(m.fifo_token);
-
-        let active_fifo = active_meta.values().filter(|v| v.using_jobserver).count();
-        let max_held = active_fifo.saturating_sub(1);
-        let mut held = active_meta
-            .values()
-            .filter(|v| v.fifo_token.is_some())
-            .count();
-        if held > max_held {
-            for meta in active_meta.values_mut() {
-                if held <= max_held {
-                    break;
-                }
-                if meta.fifo_token.take().is_some() {
-                    held -= 1;
-                }
-            }
-        }
-    }
+        .collect();
+    ready.sort_by_key(|&i| {
+        let p = &wave.nodes[i].priority;
+        (
+            Reverse(p.unblocks_barrier),
+            Reverse(p.cp_len),
+            Reverse(p.descendants),
+            Reverse(p.profile.est_work),
+            i,
+        )
+    });
+    ready
 }
 
 pub(super) fn emit_item_finished(sink: Option<&dyn ExecEventSink>, report: &ExecItemReport) {

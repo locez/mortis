@@ -162,8 +162,13 @@ pub fn classify_package(
     if tier >= PackageTier::Standard {
         let (lto, dbg, par_ld) = inspect_flags(config, cpv, &slot_s, repo, is_cargo);
         if lto {
-            peak = peak.saturating_add(link);
+            let extra = if tier == PackageTier::Heavy && !is_cargo {
+                link.saturating_mul(2)
+            } else {
+                link
+            };
             link = link.saturating_mul(2);
+            peak = peak.saturating_add(extra);
         } else if dbg || par_ld {
             peak = peak.saturating_add(link / 2);
         }
@@ -666,7 +671,7 @@ mod tests {
             None,
         );
         assert_eq!(lto.link_headroom_bytes, 4 * GIB);
-        assert_eq!(lto.peak_ram_bytes, 5 * GIB);
+        assert_eq!(lto.peak_ram_bytes, 7 * GIB);
         assert_eq!(lto.per_thread_ram_bytes, GIB);
         cfg.make_conf
             .insert("CXXFLAGS".into(), "-O2 -flto=jobserver".into());

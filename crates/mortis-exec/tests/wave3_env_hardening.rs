@@ -639,8 +639,14 @@ fn pythonsafepath_never_leaks_and_sibling_imports_work_while_hijacks_stay_blocke
     b_env.env_vars.push(("PORTAGE_INST_UID".into(), uid));
     b_env.env_vars.push(("PORTAGE_INST_GID".into(), gid));
 
-    rt().block_on(runner.build(&task, &b_env, None))
-        .expect("PortageBuildRunner with live /usr/bin/ebuild must succeed on sibling import");
+    rt().block_on(runner.build(
+        &task,
+        &b_env,
+        None,
+        std::sync::Arc::new(mortis_exec::BuildRuntimeHandle::default()),
+        tokio::sync::watch::channel(false).1,
+    ))
+    .expect("PortageBuildRunner with live /usr/bin/ebuild must succeed on sibling import");
 
     let dump_txt = fs::read_to_string(&build_dump).unwrap();
     assert!(

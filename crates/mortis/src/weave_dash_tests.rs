@@ -379,6 +379,23 @@ fn renders_pretend_admission_build_phase_fetch_retry_and_finalize() {
         "{llvm_row}"
     );
     assert_eq!(visible_len(rust_row), visible_len(llvm_row));
+    assert!(rust_row.contains("[js]"), "{rust_row}");
+
+    // Dynamic JobserverStatus badge renders `[jobserver T/C]` on the Build row.
+    assert!(s.apply(
+        &ExecEvent::JobserverStatus {
+            target: 11,
+            capacity: 16,
+        },
+        now
+    ));
+    let with_js = dashboard_lines(&s, now, PLAIN, 110);
+    assert!(
+        with_js
+            .iter()
+            .any(|l| l == "Build    [2/4 jobs] [jobserver 11/16] (waiting: MEGA limit, 3 queued)"),
+        "{with_js:#?}"
+    );
 
     // Next progress clears retry indicator.
     s.apply(
@@ -616,7 +633,7 @@ fn weave_bottom_load_row_renders_metrics_thresholds_psi_and_respects_height_cap(
         }),
         psi: Some(PsiSnapshot {
             some_avg10: 0.2,
-            full_avg10: 0.0,
+            ..Default::default()
         }),
     });
     let plain = dashboard_lines(&s, t0, PLAIN, 120);
@@ -641,6 +658,7 @@ fn weave_bottom_load_row_renders_metrics_thresholds_psi_and_respects_height_cap(
         psi: Some(PsiSnapshot {
             some_avg10: 12.4,
             full_avg10: 3.1,
+            ..Default::default()
         }),
     });
     let stressed_plain = dashboard_lines(&s, t0, PLAIN, 120);

@@ -216,6 +216,9 @@ impl ExecEventSink for Ndjson {
             ExecEvent::AdmissionStatus { reason, waiting } => {
                 json!({"event": "admission_status", "reason": reason, "waiting": waiting})
             }
+            ExecEvent::JobserverStatus { target, capacity } => {
+                json!({"event": "jobserver_status", "target": target, "capacity": capacity})
+            }
             ExecEvent::BuildStarted {
                 cpv,
                 parallel_jobs,

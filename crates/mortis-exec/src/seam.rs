@@ -9,6 +9,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use mortis_fetch::{Engine as FetchEngine, EngineOptions, Transport};
 use mortis_kernel::Capabilities;
@@ -240,6 +241,105 @@ pub struct MergedSummary {
     pub world_atom: Option<String>,
 }
 
+/// Lifecycle phase of an in-flight source ebuild observed by the scheduler.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BuildPhaseKind {
+    /// Phase not yet observed (`setup` or mock build).
+    #[default]
+    Unknown = 0,
+    /// `src_unpack`.
+    Unpack = 1,
+    /// `src_prepare`.
+    Prepare = 2,
+    /// `src_configure`.
+    Configure = 3,
+    /// `src_compile`.
+    Compile = 4,
+    /// `src_test`.
+    Test = 5,
+    /// `src_install` (compilers/linkers exited).
+    Install = 6,
+    /// `package` (`FEATURES=buildpkg`, compilers/linkers exited).
+    Package = 7,
+}
+
+impl BuildPhaseKind {
+    /// Parses a Portage build phase banner name into a [`BuildPhaseKind`].
+    pub fn from_phase_name(phase: &str) -> Self {
+        match phase {
+            "unpack" => Self::Unpack,
+            "prepare" => Self::Prepare,
+            "configure" => Self::Configure,
+            "compile" => Self::Compile,
+            "test" => Self::Test,
+            "install" => Self::Install,
+            "package" => Self::Package,
+            _ => Self::Unknown,
+        }
+    }
+
+    /// Returns `true` once compilers and linkers have exited (`install`/`package`).
+    pub fn is_post_compile(self) -> bool {
+        matches!(self, Self::Install | Self::Package)
+    }
+
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Unpack,
+            2 => Self::Prepare,
+            3 => Self::Configure,
+            4 => Self::Compile,
+            5 => Self::Test,
+            6 => Self::Install,
+            7 => Self::Package,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Lock-free runtime telemetry handle shared between [`crate::Scheduler`] and
+/// an active [`BuildRunner::build`] invocation (`root_pid` + current build phase).
+#[derive(Debug, Default)]
+pub struct BuildRuntimeHandle {
+    root_pid: AtomicU32,
+    phase: AtomicU8,
+    forced_sigkill: AtomicBool,
+}
+
+impl BuildRuntimeHandle {
+    /// Records the spawned root `ebuild` process ID (`0` when exited/unset).
+    pub fn set_root_pid(&self, pid: u32) {
+        self.root_pid.store(pid, Ordering::Release);
+    }
+
+    /// Returns the active root `ebuild` PID, or `None` if not spawned / reaped.
+    pub fn root_pid(&self) -> Option<u32> {
+        let p = self.root_pid.load(Ordering::Acquire);
+        (p > 0).then_some(p)
+    }
+
+    /// Updates the currently observed Portage build phase.
+    pub fn set_phase(&self, phase: BuildPhaseKind) {
+        self.phase.store(phase as u8, Ordering::Release);
+    }
+
+    /// Returns the currently observed Portage build phase.
+    pub fn phase(&self) -> BuildPhaseKind {
+        BuildPhaseKind::from_u8(self.phase.load(Ordering::Acquire))
+    }
+
+    /// Marks that cancellation had to escalate past `SIGTERM` to `-pgid` `SIGKILL`.
+    pub fn mark_forced_sigkill(&self) {
+        self.forced_sigkill.store(true, Ordering::Release);
+    }
+
+    /// Returns `true` when cancellation escalated to `-pgid` `SIGKILL`.
+    pub fn forced_sigkill(&self) -> bool {
+        self.forced_sigkill.load(Ordering::Acquire)
+    }
+}
+
 /// Seam: source ebuild builder (`ebuild clean..install` in Phase 3A; never
 /// `ebuild merge` / `qmerge`).
 pub trait BuildRunner: Send + Sync {
@@ -248,13 +348,16 @@ pub trait BuildRunner: Send + Sync {
 
     /// Runs `clean setup unpack prepare configure compile [test] install`.
     ///
-    /// When `sink` is `Some`, implementations may emit live telemetry such as
-    /// [`ExecEvent::BuildPhase`] while the build is in flight.
+    /// Implementations populate `runtime` with the spawned child PID and live
+    /// build phase (even when `sink` is `None`), and honor `cancel` for graceful
+    /// `SIGTERM` -> `SIGKILL` process-group teardown.
     fn build<'a>(
         &'a self,
         task: &'a BuildTask,
         opts: &'a BuildEnv,
         sink: Option<Arc<dyn ExecEventSink>>,
+        runtime: Arc<BuildRuntimeHandle>,
+        cancel: tokio::sync::watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<StagedBuild, ExecError>>;
 
     /// Cleans temporary build state for `task`.
@@ -419,6 +522,13 @@ pub enum ExecEvent<'a> {
         /// Number of ready builds currently waiting on admission gates.
         waiting: usize,
     },
+    /// Dynamic FIFO jobserver effective slot budget changed.
+    JobserverStatus {
+        /// Active dynamic target slot budget (`1..=capacity`).
+        target: usize,
+        /// Wave-scoped FIFO pool ceiling.
+        capacity: usize,
+    },
     /// Parallel build started.
     BuildStarted {
         /// Package CPV.
@@ -510,6 +620,12 @@ pub trait ExecEventSink: Send + Sync {
 /// `@world` when `ExecOptions::oneshot` is false.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorldTargets(pub Vec<String>);
+
+/// Optional capability specifying the on-disk path for the Phase-3 EMA
+/// build-profile cache (`build-profiles.json`). Opt-in only so tests and
+/// `ROOT != /` runs never touch host cache files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuildProfileCache(pub PathBuf);
 
 /// Optional capability carrying `@world` atoms to deselect after all planned
 /// unmerges succeed (e.g. targeted `depclean` / `prune`).

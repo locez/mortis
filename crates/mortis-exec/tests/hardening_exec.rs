@@ -734,7 +734,13 @@ fn vdb8_packdebug_preserves_tarball_and_honors_package_env() {
             ..BuildTask::default()
         };
         let staged = rt()
-            .block_on(runner.build(&task, &BuildEnv::default(), None))
+            .block_on(runner.build(
+                &task,
+                &BuildEnv::default(),
+                None,
+                Arc::new(mortis_exec::BuildRuntimeHandle::default()),
+                tokio::sync::watch::channel(false).1,
+            ))
             .unwrap();
         let saw = fs::read_to_string(&pkg_saw_debug)
             .unwrap()

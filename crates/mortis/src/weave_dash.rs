@@ -144,6 +144,8 @@ impl ActiveFile {
 pub(crate) struct ActiveBuild {
     pub(crate) started_at: Instant,
     pub(crate) phase: Option<String>,
+    pub(crate) parallel_jobs: usize,
+    pub(crate) using_jobserver: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,6 +192,7 @@ pub(crate) struct LiveState {
     pub(crate) fetch_done_count: usize,
     pub(crate) fetch_failed_count: usize,
     pub(crate) building: BTreeMap<String, ActiveBuild>,
+    pub(crate) jobserver: Option<(usize, usize)>,
     pub(crate) barrier: Option<(String, usize)>,
     pub(crate) merging: Option<(String, Instant)>,
     pub(crate) finalizing: Option<Instant>,
@@ -223,6 +226,7 @@ impl LiveState {
             fetch_done_count: 0,
             fetch_failed_count: 0,
             building: BTreeMap::new(),
+            jobserver: None,
             barrier: None,
             merging: None,
             finalizing: None,
@@ -326,12 +330,27 @@ impl LiveState {
                     false
                 }
             }
-            ExecEvent::BuildStarted { cpv, .. } => {
+            ExecEvent::JobserverStatus { target, capacity } => {
+                let next = Some((target, capacity));
+                if self.jobserver != next {
+                    self.jobserver = next;
+                    true
+                } else {
+                    false
+                }
+            }
+            ExecEvent::BuildStarted {
+                cpv,
+                parallel_jobs,
+                using_jobserver,
+            } => {
                 self.building.insert(
                     cpv.to_owned(),
                     ActiveBuild {
                         started_at: now,
                         phase: None,
+                        parallel_jobs,
+                        using_jobserver,
                     },
                 );
                 true

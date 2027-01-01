@@ -35,6 +35,8 @@ pub struct CgroupLimits {
     pub mem_avail_bytes: Option<u64>,
     /// `memory.pressure` at the binding memory-constrained ancestor (or leaf).
     pub mem_pressure: Option<RawPsi>,
+    /// `io.pressure` at the tightest/leaf cgroup ancestor.
+    pub io_pressure: Option<RawPsi>,
 }
 
 impl CgroupLimits {
@@ -179,8 +181,8 @@ pub fn read_cgroup_limits_in(cgroup_root: &Path, self_cgroup_content: &str) -> C
         cur.push(seg);
         dirs.push(cur.clone());
     }
-    let (mut out, mut bind_avail, mut leaf_used, mut leaf_psi) =
-        (CgroupLimits::default(), None, None, None);
+    let (mut out, mut bind_avail, mut leaf_used, mut leaf_psi, mut leaf_io) =
+        (CgroupLimits::default(), None, None, None, None);
     for dir in dirs {
         let rd = |f: &str| fs::read_to_string(dir.join(f)).ok();
         let q = rd("cpu.max").and_then(|s| parse_cpu_max(&s));
@@ -191,12 +193,14 @@ pub fn read_cgroup_limits_in(cgroup_root: &Path, self_cgroup_content: &str) -> C
         let stat_h = rd("memory.stat").map(|s| parse_cgroup_mem_stat_non_reclaimable(&s));
         let used_h = min_opt(cur_h, stat_h);
         let psi_h = rd("memory.pressure").and_then(|s| parse_psi(&s));
+        let io_h = rd("io.pressure").and_then(|s| parse_psi(&s));
         out.cpu_quota_cores = min_opt(out.cpu_quota_cores, q);
         out.cpuset_cores = min_opt(out.cpuset_cores, cs);
         out.mem_max_bytes = min_opt(out.mem_max_bytes, max_h);
         out.mem_high_bytes = min_opt(out.mem_high_bytes, high_h);
         leaf_used = used_h.or(leaf_used);
         leaf_psi = psi_h.or(leaf_psi);
+        leaf_io = io_h.or(leaf_io);
         if let Some(soft_h) = min_opt(max_h, high_h) {
             let avail_h = soft_h.saturating_sub(used_h.unwrap_or(0));
             if bind_avail.is_none_or(|prev| avail_h <= prev) {
@@ -209,6 +213,7 @@ pub fn read_cgroup_limits_in(cgroup_root: &Path, self_cgroup_content: &str) -> C
     }
     out.mem_used_bytes = out.mem_used_bytes.or(leaf_used);
     out.mem_pressure = out.mem_pressure.or(leaf_psi);
+    out.io_pressure = leaf_io;
     out
 }
 

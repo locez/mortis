@@ -1,114 +1,151 @@
-//! Host telemetry probe (`/proc/pressure/memory`, `/proc/meminfo`,
-//! `/proc/loadavg`, `/proc/mounts`, and `statvfs(3)` on `PORTAGE_TMPDIR`).
+//! Host telemetry probe (`/proc/pressure/{memory,io}`, `/proc/meminfo`,
+//! `/proc/vmstat`, `/proc/stat`, `/proc/loadavg`, `/proc/mounts`, cgroup v2
+//! ancestor limits, and `statvfs(3)` + `st_dev` on `PORTAGE_TMPDIR`).
 
 use std::ffi::CString;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// Linux memory PSI snapshot parsed from `/proc/pressure/memory`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+use super::linux_sys::{RawPsi, parse_psi, read_cgroup_limits, read_vmstat_pswpin};
+
+/// Linux PSI snapshot (`avg10` percentages + cumulative `total` microseconds).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct PsiSnapshot {
     /// `some avg10` percentage.
     pub some_avg10: f64,
     /// `full avg10` percentage.
     pub full_avg10: f64,
+    /// Cumulative `some total=` stall microseconds.
+    pub some_total_us: u64,
+    /// Cumulative `full total=` stall microseconds.
+    pub full_total_us: u64,
 }
 
-/// Host memory snapshot parsed from `/proc/meminfo`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+impl From<RawPsi> for PsiSnapshot {
+    fn from(r: RawPsi) -> Self {
+        Self {
+            some_avg10: r.some_avg10,
+            full_avg10: r.full_avg10,
+            some_total_us: r.some_total_us,
+            full_total_us: r.full_total_us,
+        }
+    }
+}
+
+/// Host (or cgroup-constrained) memory snapshot.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MemSnapshot {
-    /// Total RAM in bytes (`MemTotal`).
+    /// Effective total RAM in bytes (`min(MemTotal, cg_soft)`).
     pub total_bytes: u64,
-    /// Available RAM in bytes (`MemAvailable`).
+    /// Effective available RAM in bytes (`min(MemAvailable, cg_avail)`).
     pub available_bytes: u64,
 }
 
-/// Filesystem capacity and `tmpfs` status for `PORTAGE_TMPDIR`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Filesystem capacity, mount identity (`st_dev`), usage, and `tmpfs` status.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TmpdirSnapshot {
     /// Free bytes available to non-root processes (`f_bavail * f_frsize`).
     pub free_bytes: u64,
+    /// Used bytes on the mount (`(f_blocks - f_bfree) * f_frsize`).
+    pub used_bytes: u64,
+    /// Filesystem device identifier (`st_dev`) for per-mount accounting.
+    pub dev_id: u64,
     /// True when `PORTAGE_TMPDIR` resides on a `tmpfs` mount.
     pub is_tmpfs: bool,
 }
 
-/// Combined host resource telemetry fed into [`super::AdmissionController::evaluate`].
+/// Combined host + cgroup v2 resource telemetry fed into admission and AIMD.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HostMetrics {
-    /// Memory PSI (`None` when `/proc/pressure/memory` is unavailable).
+    /// Host memory PSI (`/proc/pressure/memory`).
     pub psi: Option<PsiSnapshot>,
-    /// Memory info (`None` when `/proc/meminfo` is unavailable).
+    /// Memory-constrained cgroup v2 `memory.pressure`, if different from root.
+    pub cgroup_mem_psi: Option<PsiSnapshot>,
+    /// Host/cgroup I/O PSI (`/proc/pressure/io`).
+    pub io_psi: Option<PsiSnapshot>,
+    /// Effective memory info (`min(host, cgroup v2)`).
     pub mem: Option<MemSnapshot>,
-    /// `PORTAGE_TMPDIR` stats (`None` when `statvfs` fails).
+    /// `PORTAGE_TMPDIR` mount stats (`None` when `statvfs` fails).
     pub tmpdir: Option<TmpdirSnapshot>,
     /// 1-minute load average (`None` when `/proc/loadavg` is unavailable).
     pub load_avg_1m: Option<f64>,
-    /// Logical CPU core count.
+    /// Cumulative swap-in page counter (`pswpin` from `/proc/vmstat`).
+    pub vmstat_pswpin: Option<u64>,
+    /// Cumulative `/proc/stat` CPU counters (for non-nice foreground courtesy).
+    pub cpu_stat: Option<CpuStatSample>,
+    /// Effective logical CPU cores (`min(host, cpuset, cgroup cpu.max)`).
     pub total_cores: usize,
+    /// True when cgroup CPU limits constrain `total_cores < host_logical_cores`.
+    pub cgroup_cpu_constrained: bool,
 }
 
 impl Default for HostMetrics {
     fn default() -> Self {
         Self {
             psi: None,
+            cgroup_mem_psi: None,
+            io_psi: None,
             mem: None,
             tmpdir: None,
             load_avg_1m: None,
+            vmstat_pswpin: None,
+            cpu_stat: None,
             total_cores: 1,
+            cgroup_cpu_constrained: false,
         }
     }
 }
 
 /// Seam: host telemetry probe (`LinuxHostProbe` in production; mockable in tests).
 pub trait HostProbe: Send + Sync + std::fmt::Debug {
-    /// Probes current PSI, RAM, `PORTAGE_TMPDIR`, load average, and CPU cores.
+    /// Probes current PSI, RAM, `PORTAGE_TMPDIR`, swap/CPU stats, and cgroup envelope.
     fn probe(&self, tmpdir: &Path) -> HostMetrics;
 }
 
-/// Production Linux host telemetry probe reading `/proc` and `statvfs`.
+/// Production Linux host telemetry probe reading `/proc`, cgroup v2, and `statvfs`.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LinuxHostProbe;
 
 impl HostProbe for LinuxHostProbe {
     fn probe(&self, tmpdir: &Path) -> HostMetrics {
-        let total_cores = std::thread::available_parallelism()
-            .map(|n| n.get())
+        let host_cores = std::thread::available_parallelism()
+            .map(usize::from)
             .unwrap_or(1);
+        let cg = read_cgroup_limits();
+        let total_cores = cg.effective_cores(host_cores);
+        let cgroup_cpu_constrained = cg.cgroup_cpu_constrained(host_cores);
+        let mem = read_meminfo(Path::new("/proc/meminfo")).map(|m| MemSnapshot {
+            total_bytes: cg.effective_mem_total(m.total_bytes),
+            available_bytes: cg.effective_mem_avail(m.available_bytes),
+        });
+        let psi = read_psi(Path::new("/proc/pressure/memory"));
+        let cgroup_mem_psi = cg
+            .cg_soft_bytes()
+            .and(cg.mem_pressure)
+            .map(PsiSnapshot::from);
+        let io_psi = read_psi(Path::new("/proc/pressure/io"))
+            .or_else(|| cg.io_pressure.map(PsiSnapshot::from));
         HostMetrics {
-            psi: read_memory_psi(Path::new("/proc/pressure/memory")),
-            mem: read_meminfo(Path::new("/proc/meminfo")),
+            psi,
+            cgroup_mem_psi,
+            io_psi,
+            mem,
             tmpdir: probe_tmpdir(tmpdir),
             load_avg_1m: read_loadavg_1m(Path::new("/proc/loadavg")),
+            vmstat_pswpin: read_vmstat_pswpin(),
+            cpu_stat: read_cpu_stat(Path::new("/proc/stat")),
             total_cores,
+            cgroup_cpu_constrained,
         }
     }
 }
 
-/// Parses Linux `/proc/pressure/memory` content into a [`PsiSnapshot`].
+/// Parses Linux `/proc/pressure/*` content into a [`PsiSnapshot`].
 pub fn parse_memory_psi(content: &str) -> Option<PsiSnapshot> {
-    let mut some_avg10 = None;
-    let mut full_avg10 = None;
-    for line in content.lines() {
-        let mut parts = line.split_whitespace();
-        let kind = parts.next()?;
-        for kv in parts {
-            if let Some(val) = kv.strip_prefix("avg10=")
-                && let Ok(parsed) = val.parse::<f64>()
-            {
-                match kind {
-                    "some" => some_avg10 = Some(parsed),
-                    "full" => full_avg10 = Some(parsed),
-                    _ => {}
-                }
-            }
-        }
-    }
-    Some(PsiSnapshot {
-        some_avg10: some_avg10?,
-        full_avg10: full_avg10.unwrap_or(0.0),
-    })
+    parse_psi(content).map(PsiSnapshot::from)
 }
 
 /// Parses Linux `/proc/meminfo` content into a [`MemSnapshot`].
@@ -129,8 +166,12 @@ pub fn parse_meminfo(content: &str) -> Option<MemSnapshot> {
 }
 
 /// Cumulative Linux CPU jiffies parsed from the aggregate `cpu ` line of `/proc/stat`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CpuStatSample {
+    /// Unniced foreground user-space jiffies (`user`).
+    pub user: u64,
+    /// Niced background user-space jiffies (`nice`, where polite builds accrue).
+    pub nice: u64,
     /// Non-idle jiffies (`user + nice + system + irq + softirq + steal`).
     pub busy: u64,
     /// Total jiffies (`busy + idle + iowait`).
@@ -140,13 +181,31 @@ pub struct CpuStatSample {
 impl CpuStatSample {
     /// Computes aggregate CPU utilization percentage (`0.0..=100.0`) since `prev`.
     pub fn pct_since(self, prev: Self) -> Option<f64> {
-        let total_delta = self.total.saturating_sub(prev.total);
-        if total_delta == 0 {
-            return None;
-        }
-        let busy_delta = self.busy.saturating_sub(prev.busy).min(total_delta);
-        Some((busy_delta as f64 / total_delta as f64) * 100.0)
+        ratio_pct(
+            self.busy.saturating_sub(prev.busy),
+            self.total.saturating_sub(prev.total),
+        )
     }
+
+    /// Computes non-nice foreground `user` CPU percentage (`0.0..=100.0`) since `prev`.
+    pub fn user_pct_since(self, prev: Self) -> Option<f64> {
+        ratio_pct(
+            self.user.saturating_sub(prev.user),
+            self.total.saturating_sub(prev.total),
+        )
+    }
+
+    /// Computes `nice` background CPU percentage (`0.0..=100.0`) since `prev`.
+    pub fn nice_pct_since(self, prev: Self) -> Option<f64> {
+        ratio_pct(
+            self.nice.saturating_sub(prev.nice),
+            self.total.saturating_sub(prev.total),
+        )
+    }
+}
+
+fn ratio_pct(num: u64, den: u64) -> Option<f64> {
+    (den > 0).then(|| (num.min(den) as f64 / den as f64) * 100.0)
 }
 
 /// Lightweight Linux host load snapshot for live TTY dashboard display.
@@ -154,13 +213,13 @@ impl CpuStatSample {
 pub struct LiveHostLoad {
     /// 1m / 5m / 15m load averages from `/proc/loadavg`.
     pub load_avg: Option<(f64, f64, f64)>,
-    /// Logical CPU core count.
+    /// Effective logical CPU core count.
     pub total_cores: usize,
     /// Aggregate CPU utilization percentage (`0.0..=100.0`) over the previous interval.
     pub cpu_pct: Option<f64>,
-    /// Memory snapshot (`MemTotal` / `MemAvailable`) from `/proc/meminfo`.
+    /// Memory snapshot (`MemTotal` / `MemAvailable`, cgroup-aware).
     pub mem: Option<MemSnapshot>,
-    /// Memory PSI snapshot from `/proc/pressure/memory`.
+    /// Memory PSI snapshot (max of host and binding cgroup `avg10`).
     pub psi: Option<PsiSnapshot>,
 }
 
@@ -180,11 +239,12 @@ impl Default for HostLoadSampler {
 }
 
 impl HostLoadSampler {
-    /// Creates a new sampler caching the host logical CPU count.
+    /// Creates a new sampler caching the effective cgroup-aware CPU count.
     pub fn new() -> Self {
-        let total_cores = std::thread::available_parallelism()
-            .map(|n| n.get())
+        let host_cores = std::thread::available_parallelism()
+            .map(usize::from)
             .unwrap_or(1);
+        let total_cores = read_cgroup_limits().effective_cores(host_cores);
         Self {
             total_cores,
             prev_cpu: None,
@@ -193,8 +253,7 @@ impl HostLoadSampler {
         }
     }
 
-    /// Reads `/proc/{loadavg,meminfo,pressure/memory,stat}` immediately and
-    /// updates the cached snapshot.
+    /// Reads `/proc` + cgroup v2 immediately and updates the cached snapshot.
     pub fn sample(&mut self, now: Instant) -> LiveHostLoad {
         let cur_cpu = read_cpu_stat(Path::new("/proc/stat"));
         let cpu_pct = match (self.prev_cpu, cur_cpu) {
@@ -204,12 +263,31 @@ impl HostLoadSampler {
         if cur_cpu.is_some() {
             self.prev_cpu = cur_cpu;
         }
+        let cg = read_cgroup_limits();
+        let mem = read_meminfo(Path::new("/proc/meminfo")).map(|m| MemSnapshot {
+            total_bytes: cg.effective_mem_total(m.total_bytes),
+            available_bytes: cg.effective_mem_avail(m.available_bytes),
+        });
+        let host_psi = read_psi(Path::new("/proc/pressure/memory"));
+        let cg_psi = cg
+            .cg_soft_bytes()
+            .and(cg.mem_pressure)
+            .map(PsiSnapshot::from);
+        let psi = match (host_psi, cg_psi) {
+            (Some(h), Some(c)) => Some(PsiSnapshot {
+                some_avg10: h.some_avg10.max(c.some_avg10),
+                full_avg10: h.full_avg10.max(c.full_avg10),
+                some_total_us: h.some_total_us,
+                full_total_us: h.full_total_us,
+            }),
+            (a, b) => a.or(b),
+        };
         let snap = LiveHostLoad {
             load_avg: read_loadavg(Path::new("/proc/loadavg")),
             total_cores: self.total_cores,
             cpu_pct,
-            mem: read_meminfo(Path::new("/proc/meminfo")),
-            psi: read_memory_psi(Path::new("/proc/pressure/memory")),
+            mem,
+            psi,
         };
         self.last_sample = Some(now);
         self.cached = Some(snap);
@@ -264,7 +342,12 @@ pub fn parse_cpu_stat(content: &str) -> Option<CpuStatSample> {
         .saturating_add(softirq)
         .saturating_add(steal);
     let total = busy.saturating_add(idle).saturating_add(iowait);
-    Some(CpuStatSample { busy, total })
+    Some(CpuStatSample {
+        user,
+        nice,
+        busy,
+        total,
+    })
 }
 
 /// Detects whether `target` resolves under a `tmpfs` mount from `/proc/mounts`
@@ -302,7 +385,7 @@ fn unescape_mount_path(raw: &str) -> String {
         .replace("\\134", "\\")
 }
 
-fn read_memory_psi(path: &Path) -> Option<PsiSnapshot> {
+fn read_psi(path: &Path) -> Option<PsiSnapshot> {
     let content = fs::read_to_string(path).ok()?;
     parse_memory_psi(&content)
 }
@@ -328,13 +411,16 @@ fn read_cpu_stat(path: &Path) -> Option<CpuStatSample> {
 
 fn probe_tmpdir(path: &Path) -> Option<TmpdirSnapshot> {
     let probe_path = existing_ancestor(path)?;
-    let free_bytes = statvfs_available_bytes(&probe_path)?;
+    let (free_bytes, used_bytes) = statvfs_usage(&probe_path)?;
+    let dev_id = fs::metadata(&probe_path).map(|m| m.dev()).unwrap_or(0);
     let canonical = fs::canonicalize(&probe_path).unwrap_or(probe_path);
     let is_tmpfs = fs::read_to_string("/proc/mounts")
         .map(|mounts| is_tmpfs_in_mounts(&canonical, &mounts))
         .unwrap_or(false);
     Some(TmpdirSnapshot {
         free_bytes,
+        used_bytes,
+        dev_id,
         is_tmpfs,
     })
 }
@@ -384,9 +470,10 @@ pub fn stderr_terminal_rows() -> Option<usize> {
         .filter(|&n| n > 0)
 }
 
-/// Narrowly scoped `unsafe` wrapper around POSIX `statvfs(3)`.
+/// Narrowly scoped `unsafe` wrapper around POSIX `statvfs(3)` returning
+/// `(free_bytes_non_root, used_bytes)`.
 #[allow(unsafe_code)]
-fn statvfs_available_bytes(path: &Path) -> Option<u64> {
+fn statvfs_usage(path: &Path) -> Option<(u64, u64)> {
     let c_path = CString::new(path.as_os_str().as_bytes()).ok()?;
     let mut vfs = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
     // SAFETY: `c_path` is a valid NUL-terminated path and `vfs` is a properly
@@ -402,7 +489,12 @@ fn statvfs_available_bytes(path: &Path) -> Option<u64> {
     } else {
         vfs.f_bsize
     };
-    Some(vfs.f_bavail.saturating_mul(frsize))
+    let free = vfs.f_bavail.saturating_mul(frsize);
+    let used = vfs
+        .f_blocks
+        .saturating_sub(vfs.f_bfree)
+        .saturating_mul(frsize);
+    Some((free, used))
 }
 
 #[cfg(test)]
@@ -418,6 +510,7 @@ mod tests {
         .unwrap();
         assert_eq!(psi.some_avg10, 1.25);
         assert_eq!(psi.full_avg10, 0.0);
+        assert_eq!(psi.some_total_us, 100);
 
         let mem = parse_meminfo("MemTotal: 16384000 kB\nMemAvailable: 8192000 kB\n").unwrap();
         assert_eq!(mem.total_bytes, 16_384_000 * 1024);
@@ -447,10 +540,14 @@ mod tests {
         assert_eq!(parse_loadavg("1.25"), None);
 
         let s1 = parse_cpu_stat("cpu  100 10 40 800 50 0 0 0 0 0\ncpu0 50 5 20 400 25\n").unwrap();
-        let s2 = parse_cpu_stat("cpu  175 10 65 820 50 5 5 0 0 0\n").unwrap();
-        // busy delta = 75 + 25 + 5 + 5 = 110; total delta = 110 + 20 = 130
+        let s2 = parse_cpu_stat("cpu  175 30 65 820 50 5 5 0 0 0\n").unwrap();
+        // busy delta = 75 + 20 + 25 + 5 + 5 = 130; total delta = 130 + 20 = 150
         let pct = s2.pct_since(s1).unwrap();
-        assert!((pct - (110.0 / 130.0 * 100.0)).abs() < 1e-6, "got {pct}");
+        assert!((pct - (130.0 / 150.0 * 100.0)).abs() < 1e-6, "got {pct}");
+        let upct = s2.user_pct_since(s1).unwrap();
+        assert!((upct - (75.0 / 150.0 * 100.0)).abs() < 1e-6, "got {upct}");
+        let npct = s2.nice_pct_since(s1).unwrap();
+        assert!((npct - (20.0 / 150.0 * 100.0)).abs() < 1e-6, "got {npct}");
         assert_eq!(s1.pct_since(s1), None);
 
         let t0 = Instant::now();
@@ -458,7 +555,6 @@ mod tests {
         let first = sampler.sample(t0);
         assert!(first.total_cores >= 1);
         assert_eq!(first.cpu_pct, None);
-        // Within interval returns cached snapshot without re-sampling.
         let cached = sampler.sample_if_due(t0 + Duration::from_millis(200), Duration::from_secs(1));
         assert_eq!(cached, first);
     }

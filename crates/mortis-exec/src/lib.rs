@@ -43,12 +43,16 @@ pub mod seam;
 
 pub use admission::{
     ActiveBuilds, AdmissionConfig, AdmissionController, AdmissionDecision, AdmissionReason,
-    CpuStatSample, ExistingCaps, HostLoadSampler, HostMetrics, HostProbe, LinuxHostProbe,
-    LiveHostLoad, MemSnapshot, PackageClass, PackageHint, PsiSnapshot, TmpdirSnapshot,
-    auto_build_jobs, auto_build_jobs_from, stderr_terminal_cols, stderr_terminal_rows,
+    AimdState, AimdTickOutcome, BuildProfileStore, BuildToolKind, CgroupLimits, CheckreqsSpec,
+    CpuStatSample, ExistingCaps, HostLoadSampler, HostMetrics, HostProbe, LearnedProfile,
+    LinuxHostProbe, LiveHostLoad, MemSnapshot, MountKey, PSI_FULL_SHRINK, PSI_SOME_SHRINK,
+    PackageProfile, PackageTier, ParallelismMode, PressureLevel, ProcTreeMem, ProcessTreeSampler,
+    PsiSnapshot, TmpdirSnapshot, auto_build_jobs, auto_build_jobs_from, classify_package,
+    max_heavy_concurrent, probe_broot_ninja_supports_fifo, safety_margin_bytes,
+    stderr_terminal_cols, stderr_terminal_rows,
 };
 pub use emerge_log::EmergeLog;
-pub use jobserver::FifoJobserver;
+pub use jobserver::{FifoJobserver, JobserverVault};
 pub use mortis_merge::mtimedb;
 pub use native_merge::NativeMergeProvider;
 pub use plan_dag::{is_toolchain_cpv, needs_merge_wait};
@@ -56,7 +60,8 @@ pub use portage_merge::{PortageMergeConfig, PortageMergeProvider};
 pub use portage_runner::{PortageBuildRunner, PortageRunnerConfig, build_phase_args};
 pub use scheduler::Scheduler;
 pub use seam::{
-    ActionFetcher, BinpkgMergeTask, BoxFuture, BuildEnv, BuildFailure, BuildRunner, BuildTask,
-    ExecError, ExecEvent, ExecEventSink, FinalizeOutcome, MergeOutcome, MergeProvider,
-    MergedSummary, MortisFetcher, StagedBuild, WorldDeselect, WorldTargets,
+    ActionFetcher, BinpkgMergeTask, BoxFuture, BuildEnv, BuildFailure, BuildPhaseKind,
+    BuildProfileCache, BuildRunner, BuildRuntimeHandle, BuildTask, ExecError, ExecEvent,
+    ExecEventSink, FinalizeOutcome, MergeOutcome, MergeProvider, MergedSummary, MortisFetcher,
+    StagedBuild, WorldDeselect, WorldTargets,
 };

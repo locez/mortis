@@ -9,8 +9,8 @@ use std::sync::{Arc, Mutex};
 
 use mortis_exec::mtimedb::MtimeDb;
 use mortis_exec::{
-    ActionFetcher, AdmissionConfig, BuildRunner, EmergeLog, ExecEventSink, HostProbe,
-    MergeProvider, Scheduler, WorldDeselect, WorldTargets,
+    ActionFetcher, AdmissionConfig, BuildProfileCache, BuildRunner, EmergeLog, ExecEventSink,
+    HostProbe, MergeProvider, Scheduler, WorldDeselect, WorldTargets,
 };
 use mortis_kernel::Capabilities;
 use mortis_plan::{
@@ -337,6 +337,13 @@ pub(crate) fn execute_resolved_weave(
     )
     .map_err(|e| e.to_string())?;
 
+    if !args.exec.dry_run
+        && mortis_store::sys::safe_fs::is_root_slash(&data.config.root)
+        && let Some(path) = default_build_profile_cache_path()
+    {
+        let _ = caps.provide(BuildProfileCache(path));
+    }
+
     let tracker = if args.exec.dry_run {
         None
     } else {
@@ -485,6 +492,23 @@ fn execute_empty_plan(
     Ok(0)
 }
 
+fn default_build_profile_cache_path() -> Option<std::path::PathBuf> {
+    if mortis_store::sys::safe_fs::is_effective_root() {
+        return Some(std::path::PathBuf::from(
+            "/var/cache/mortis/build-profiles.json",
+        ));
+    }
+    std::env::var_os("XDG_CACHE_HOME")
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|s| !s.is_empty())
+                .map(|h| std::path::PathBuf::from(h).join(".cache"))
+        })
+        .map(|dir| dir.join("mortis").join("build-profiles.json"))
+}
+
 fn copy_cap<T: 'static + Send + Sync + Clone>(src: &Capabilities, dst: &mut Capabilities) {
     if let Some(val) = src.optional::<T>() {
         let _ = dst.provide(val.clone());
@@ -505,6 +529,7 @@ fn replace_exec_sink(src: &Capabilities, sink: Arc<dyn ExecEventSink>) -> Capabi
     copy_cap::<WorldTargets>(src, &mut dst);
     copy_cap::<WorldDeselect>(src, &mut dst);
     copy_cap::<AdmissionConfig>(src, &mut dst);
+    copy_cap::<BuildProfileCache>(src, &mut dst);
     copy_cap::<FetchManifest>(src, &mut dst);
     copy_cap::<weave_out::LiveDashboard>(src, &mut dst);
     let _ = dst.provide(sink);

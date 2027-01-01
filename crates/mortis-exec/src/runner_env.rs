@@ -4,11 +4,14 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
+use std::future::{Future, poll_fn};
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::pin::pin;
 use std::process::{ExitStatus, Stdio};
 use std::sync::Mutex as StdMutex;
+use std::task::Poll;
 use std::time::Duration;
 
 use mortis_plan::ElogEntry;
@@ -27,14 +30,13 @@ use crate::build_elogs::{
     collect_build_dir_elogs, has_non_echo_elog_modules, has_non_empty_build_dir_elogs,
 };
 use crate::portage_merge::{PortageMergeConfig, PortageMergeProvider};
-use crate::seam::BuildTask;
+use crate::seam::{BuildRuntimeHandle, BuildTask};
 
 /// Upper bound when reading small `build-info/` control files (`S-06`).
 pub(crate) const MAX_BUILD_INFO_BYTES: u64 = 1024 * 1024;
 
 /// Effective CPU and I/O scheduling politeness applied to spawned `ebuild`
 /// build processes in `pre_exec`.
-#[allow(dead_code)] // Wired into PortageBuildRunner in Stage 2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChildPoliteness {
     pub(crate) niceness: Option<libc::c_int>,
@@ -68,7 +70,6 @@ pub(crate) fn target_nice_priority(delta: i32) -> Option<libc::c_int> {
 
 /// Resolves default or user-configured child politeness (`PORTAGE_NICENESS`,
 /// `PORTAGE_IONICE_COMMAND`). Explicit `"0"` disables both `nice +10` and `SCHED_BATCH`.
-#[allow(dead_code)] // Wired into PortageBuildRunner in Stage 2.
 pub(crate) fn resolve_child_politeness(
     raw_niceness: Option<&str>,
     raw_ionice_cmd: Option<&str>,
@@ -88,7 +89,7 @@ pub(crate) fn resolve_child_politeness(
 }
 
 /// Async-signal-safe `pre_exec` helper applying [`ChildPoliteness`] best-effort.
-#[allow(unsafe_code, dead_code)] // Wired into PortageBuildRunner in Stage 2.
+#[allow(unsafe_code)]
 pub(crate) unsafe fn apply_child_politeness_pre_exec(politeness: ChildPoliteness) {
     if let Some(n) = politeness.niceness {
         // SAFETY: `setpriority(2)` on current child is async-signal-safe.
@@ -641,6 +642,61 @@ impl Drop for StageDirCleanupGuard {
     fn drop(&mut self) {
         let _ = remove_path_nofollow(&self.path);
     }
+}
+
+/// Awaits `child`, honoring optional async `cancel` with `-pgid` `SIGTERM` ->
+/// `250ms` grace -> `-pgid` `SIGKILL`. Returns `Ok(status)` or `Err(None)` on
+/// graceful cancellation (`Err(Some(io_err))` on wait I/O error).
+pub(crate) async fn wait_child_with_graceful_cancel(
+    child: &mut tokio::process::Child,
+    cancel: Option<tokio::sync::watch::Receiver<bool>>,
+    runtime: Option<&BuildRuntimeHandle>,
+) -> Result<ExitStatus, Option<io::Error>> {
+    let Some(mut rx) = cancel else {
+        return child.wait().await.map_err(Some);
+    };
+    let raced = {
+        let mut wait_fut = pin!(child.wait());
+        let mut cancel_fut = pin!(async {
+            loop {
+                if *rx.borrow() {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            }
+        });
+        poll_fn(|cx| {
+            if let Poll::Ready(r) = wait_fut.as_mut().poll(cx) {
+                return Poll::Ready(Some(r));
+            }
+            if cancel_fut.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(None);
+            }
+            Poll::Pending
+        })
+        .await
+    };
+    if let Some(res) = raced {
+        return res.map_err(Some);
+    }
+    if let Some(pid) = child.id() {
+        let _ = mortis_store::sys::pgrp::kill_process_group(pid, false);
+    }
+    if tokio::time::timeout(Duration::from_millis(250), child.wait())
+        .await
+        .is_err()
+    {
+        if let Some(rt) = runtime {
+            rt.mark_forced_sigkill();
+        }
+        if let Some(pid) = child.id() {
+            let _ = mortis_store::sys::pgrp::kill_process_group(pid, true);
+        }
+        let _ = child.wait().await;
+    }
+    Err(None)
 }
 
 /// Runs `cmd` in an isolated process group with `.kill_on_drop(true)` and

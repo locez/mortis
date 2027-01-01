@@ -294,7 +294,7 @@ fn psi_mega_and_package_env_j1_caps_are_enforced_in_scheduler() {
     let probe = StaticProbe::new(HostMetrics {
         psi: Some(PsiSnapshot {
             some_avg10: 12.0,
-            full_avg10: 0.0,
+            ..Default::default()
         }),
         mem: Some(MemSnapshot {
             total_bytes: 32 * GIB,
@@ -303,9 +303,11 @@ fn psi_mega_and_package_env_j1_caps_are_enforced_in_scheduler() {
         tmpdir: Some(TmpdirSnapshot {
             free_bytes: 20 * GIB,
             is_tmpfs: true,
+            ..Default::default()
         }),
         load_avg_1m: Some(1.0),
         total_cores: 8,
+        ..Default::default()
     });
 
     let both_active = Gate::new();
@@ -361,10 +363,7 @@ fn psi_mega_and_package_env_j1_caps_are_enforced_in_scheduler() {
                 "Gate 1 exempts active.total == 0 while PSI pauses additional parallel builds"
             );
             let mut cool = probe_bg.0.lock().unwrap().clone();
-            cool.psi = Some(PsiSnapshot {
-                some_avg10: 0.0,
-                full_avg10: 0.0,
-            });
+            cool.psi = Some(PsiSnapshot::default());
             probe_bg.set(cool);
         });
         let sched = Scheduler::new(
@@ -509,10 +508,7 @@ impl mortis_exec::HostProbe for PathAwareProbe {
         self.probed.lock().unwrap().push(tmpdir.to_path_buf());
         let is_tmpfs = tmpdir != std::path::Path::new("/var/tmp/notmpfs");
         HostMetrics {
-            psi: Some(PsiSnapshot {
-                some_avg10: 0.0,
-                full_avg10: 0.0,
-            }),
+            psi: Some(PsiSnapshot::default()),
             mem: Some(MemSnapshot {
                 total_bytes: 32 * GIB,
                 // 24 GiB available:
@@ -524,9 +520,11 @@ impl mortis_exec::HostProbe for PathAwareProbe {
             tmpdir: Some(TmpdirSnapshot {
                 free_bytes: 40 * GIB,
                 is_tmpfs,
+                ..Default::default()
             }),
             load_avg_1m: Some(1.0),
             total_cores: 8,
+            ..Default::default()
         }
     }
 }
@@ -611,10 +609,7 @@ fn package_env_notmpfs_override_probes_disk_tmpdir_for_mega_builds() {
 fn fifo_parallel_builds_do_not_starve_third_job_to_j1() {
     let trace = TraceState::new();
     let probe = StaticProbe::new(HostMetrics {
-        psi: Some(PsiSnapshot {
-            some_avg10: 0.0,
-            full_avg10: 0.0,
-        }),
+        psi: Some(PsiSnapshot::default()),
         mem: Some(MemSnapshot {
             total_bytes: 96 * GIB,
             available_bytes: 32 * GIB,
@@ -622,9 +617,11 @@ fn fifo_parallel_builds_do_not_starve_third_job_to_j1() {
         tmpdir: Some(TmpdirSnapshot {
             free_bytes: 40 * GIB,
             is_tmpfs: false,
+            ..Default::default()
         }),
         load_avg_1m: Some(1.0),
         total_cores: 32,
+        ..Default::default()
     });
 
     let all_active = Gate::new();

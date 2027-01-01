@@ -42,14 +42,14 @@ pub use crate::build_log::{FAILURE_LOG_TAIL_LINES, append_log_note, read_log_tai
 use crate::build_log::{PhaseWatcherGuard, extract_failure_details, format_build_failure};
 pub use crate::portage_merge::{PortageMergeConfig, PortageMergeProvider};
 use crate::runner_env::{
-    MAX_BUILD_INFO_BYTES, RestoreImageGuard, StageDirCleanupGuard, apply_ionice_best_effort,
-    backfill_build_id_from_pkgdir, dispatch_build_dir_elogs, parse_portage_niceness,
-    pkg_test_allowed, run_command_pgrp_status, run_command_pgrp_stderr, scan_ebuild_test_meta,
-    target_nice_priority,
+    ChildPoliteness, MAX_BUILD_INFO_BYTES, RestoreImageGuard, StageDirCleanupGuard,
+    apply_child_politeness_pre_exec, apply_ionice_best_effort, backfill_build_id_from_pkgdir,
+    dispatch_build_dir_elogs, pkg_test_allowed, resolve_child_politeness, run_command_pgrp_status,
+    run_command_pgrp_stderr, scan_ebuild_test_meta, wait_child_with_graceful_cancel,
 };
 use crate::seam::{
-    BoxFuture, BuildEnv, BuildFailure, BuildRunner, BuildTask, ExecError, ExecEventSink,
-    StagedBuild,
+    BoxFuture, BuildEnv, BuildFailure, BuildPhaseKind, BuildRunner, BuildRuntimeHandle, BuildTask,
+    ExecError, ExecEventSink, StagedBuild,
 };
 
 static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -200,6 +200,7 @@ impl PortageBuildRunner {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_ebuild_logged(
         &self,
         task: &BuildTask,
@@ -207,6 +208,8 @@ impl PortageBuildRunner {
         phases: &[&str],
         opts: &BuildEnv,
         sink: Option<Arc<dyn ExecEventSink>>,
+        runtime: Option<Arc<BuildRuntimeHandle>>,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<PathBuf, ExecError> {
         let (log_path, log_file) = self
             .create_log_file(&task.cpv, phase_tag)
@@ -270,20 +273,20 @@ impl PortageBuildRunner {
             cmd.env(k, v);
         }
 
-        // E2-12: apply PORTAGE_NICENESS via setpriority(2) in pre_exec.
-        if let Some(target_nice) = self.effective_niceness(task) {
+        // Apply default/user CPU+IO politeness (SCHED_BATCH + nice +10 + BE prio 7
+        // when unset; explicit PORTAGE_NICENESS="0" disables both nice & SCHED_BATCH).
+        let (politeness, ionice_cmd) = self.effective_politeness(task);
+        if politeness.niceness.is_some() || politeness.sched_batch || politeness.ioprio_be_lowest {
             #[allow(unsafe_code)]
-            // SAFETY: `setpriority(2)` is async-signal-safe and mutates only
-            // the newly forked child process prior to `execve`.
+            // SAFETY: `apply_child_politeness_pre_exec` uses strictly async-signal-safe
+            // syscalls mutating only the forked child before `execve`.
             unsafe {
                 cmd.pre_exec(move || {
-                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, target_nice);
+                    apply_child_politeness_pre_exec(politeness);
                     Ok(())
                 });
             }
         }
-
-        let ionice_cmd = self.effective_ionice_command(task);
 
         let mut child = cmd.spawn().map_err(|e| {
             ExecError::Build(Box::new(BuildFailure {
@@ -298,37 +301,48 @@ impl PortageBuildRunner {
         // Declared after `child` so on future drop/abort `pg_guard` signals
         // `-pgid` before `child` is dropped/reaped (immune to PID recycling).
         let mut pg_guard = child.id().and_then(ProcessGroupGuard::new);
+        let _pid_reset = match (&runtime, child.id()) {
+            (Some(rt), Some(pid)) => {
+                rt.set_root_pid(pid);
+                Some(PidResetGuard(Arc::clone(rt)))
+            }
+            _ => None,
+        };
         if let (Some(pid), Some(ionice)) = (child.id(), ionice_cmd.as_deref()) {
             apply_ionice_best_effort(ionice, pid).await;
         }
-        let watcher = (phase_tag == "build")
-            .then_some(sink)
-            .flatten()
-            .map(|s| PhaseWatcherGuard::spawn(task.cpv.clone(), log_path.clone(), s));
+        let watcher = (phase_tag == "build").then(|| {
+            PhaseWatcherGuard::spawn(task.cpv.clone(), log_path.clone(), sink, runtime.clone())
+        });
 
-        let wait_res = child.wait().await;
-        // Disarm IMMEDIATELY after `child.wait().await` reaps the child,
-        // before any further `.await` or early `?` return, so Drop can NEVER
-        // signal a recycled PID.
+        let wait_res =
+            wait_child_with_graceful_cancel(&mut child, cancel, runtime.as_deref()).await;
+        // Disarm IMMEDIATELY after `child` is reaped, before any further `.await`
+        // or early `?` return, so Drop can NEVER signal a recycled PID.
         if let Some(guard) = pg_guard.as_mut() {
             guard.disarm();
         }
+        drop(_pid_reset);
         if let Some(guard) = watcher {
             guard.stop().await;
         }
-        let status = wait_res.map_err(|e| {
-            ExecError::Build(Box::new(BuildFailure {
-                cpv: task.cpv.clone(),
-                phase: (phase_tag == "pretend").then(|| "pretend".to_owned()),
-                exit_code: None,
-                headline: None,
-                log_path: Some(log_path.clone()),
-                message: format!(
-                    "failed waiting on {}: {e}",
-                    self.config.ebuild_bin.display()
-                ),
-            }))
-        })?;
+        let status = match wait_res {
+            Ok(status) => status,
+            Err(None) => return Err(ExecError::Aborted("build cancelled".to_owned())),
+            Err(Some(e)) => {
+                return Err(ExecError::Build(Box::new(BuildFailure {
+                    cpv: task.cpv.clone(),
+                    phase: (phase_tag == "pretend").then(|| "pretend".to_owned()),
+                    exit_code: None,
+                    headline: None,
+                    log_path: Some(log_path.clone()),
+                    message: format!(
+                        "failed waiting on {}: {e}",
+                        self.config.ebuild_bin.display()
+                    ),
+                })));
+            }
+        };
 
         if status.success() {
             Ok(log_path)
@@ -347,26 +361,27 @@ impl PortageBuildRunner {
             })))
         }
     }
-    fn effective_niceness(&self, task: &BuildTask) -> Option<libc::c_int> {
-        let cfg = self.config.portage_config.as_ref()?;
-        let raw = cfg.resolve_pkg_var(
-            "PORTAGE_NICENESS",
-            &task.cpv,
-            &task.slot,
-            task.repo.as_deref(),
-        )?;
-        parse_portage_niceness(&raw).and_then(target_nice_priority)
-    }
-
-    fn effective_ionice_command(&self, task: &BuildTask) -> Option<String> {
-        let cfg = self.config.portage_config.as_ref()?;
-        cfg.resolve_pkg_var(
-            "PORTAGE_IONICE_COMMAND",
-            &task.cpv,
-            &task.slot,
-            task.repo.as_deref(),
-        )
-        .filter(|s| !s.trim().is_empty())
+    fn effective_politeness(&self, task: &BuildTask) -> (ChildPoliteness, Option<String>) {
+        let (raw_nice, raw_ionice) = match self.config.portage_config.as_ref() {
+            Some(cfg) => (
+                cfg.resolve_pkg_var(
+                    "PORTAGE_NICENESS",
+                    &task.cpv,
+                    &task.slot,
+                    task.repo.as_deref(),
+                ),
+                cfg.resolve_pkg_var(
+                    "PORTAGE_IONICE_COMMAND",
+                    &task.cpv,
+                    &task.slot,
+                    task.repo.as_deref(),
+                ),
+            ),
+            None => (None, None),
+        };
+        let politeness = resolve_child_politeness(raw_nice.as_deref(), raw_ionice.as_deref());
+        let ionice_cmd = raw_ionice.filter(|s| !s.trim().is_empty());
+        (politeness, ionice_cmd)
     }
 
     /// Returns `true` when `FEATURES=buildpkg` (or `FEATURES=buildsyspkg` for
@@ -513,7 +528,15 @@ impl BuildRunner for PortageBuildRunner {
                 return Ok(());
             }
             let res = self
-                .run_ebuild_logged(task, "pretend", &["pretend"], &BuildEnv::default(), None)
+                .run_ebuild_logged(
+                    task,
+                    "pretend",
+                    &["pretend"],
+                    &BuildEnv::default(),
+                    None,
+                    None,
+                    None,
+                )
                 .await;
             let log_path = match &res {
                 Ok(p) => Some(p.as_path()),
@@ -533,6 +556,8 @@ impl BuildRunner for PortageBuildRunner {
         task: &'a BuildTask,
         opts: &'a BuildEnv,
         sink: Option<Arc<dyn ExecEventSink>>,
+        runtime: Arc<BuildRuntimeHandle>,
+        cancel: tokio::sync::watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
         Box::pin(async move {
             let t0 = Instant::now();
@@ -541,7 +566,15 @@ impl BuildRunner for PortageBuildRunner {
             let split_pkg = build_pkg && self.needs_split_package_phase(task);
             let phases = build_phase_args(run_tests, build_pkg && !split_pkg);
             let log_path = match self
-                .run_ebuild_logged(task, "build", &phases, opts, sink)
+                .run_ebuild_logged(
+                    task,
+                    "build",
+                    &phases,
+                    opts,
+                    sink,
+                    Some(Arc::clone(&runtime)),
+                    Some(cancel.clone()),
+                )
                 .await
             {
                 Ok(p) => p,
@@ -561,8 +594,9 @@ impl BuildRunner for PortageBuildRunner {
                 (build_dir.as_deref(), self.config.portage_config.as_ref())
             {
                 if split_pkg && let Some(idir) = image_dir.as_deref() {
+                    runtime.set_phase(BuildPhaseKind::Package);
                     if let Err(err) = self
-                        .run_package_phase_with_mask(task, opts, bdir, idir, pcfg)
+                        .run_package_phase_with_mask(task, opts, bdir, idir, pcfg, Some(cancel))
                         .await
                     {
                         let fail_log = match &err {
@@ -598,7 +632,15 @@ impl BuildRunner for PortageBuildRunner {
     fn clean<'a>(&'a self, task: &'a BuildTask) -> BoxFuture<'a, Result<(), ExecError>> {
         Box::pin(async move {
             let _ = self
-                .run_ebuild_logged(task, "clean", &["clean"], &BuildEnv::default(), None)
+                .run_ebuild_logged(
+                    task,
+                    "clean",
+                    &["clean"],
+                    &BuildEnv::default(),
+                    None,
+                    None,
+                    None,
+                )
                 .await?;
             Ok(())
         })
@@ -650,6 +692,7 @@ impl PortageBuildRunner {
         build_dir: &Path,
         image_dir: &Path,
         pcfg: &PortageConfig,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> Result<(), ExecError> {
         verify_real_dir(build_dir).map_err(ExecError::Io)?;
         let build_info = build_dir.join("build-info");
@@ -723,7 +766,7 @@ impl PortageBuildRunner {
         }
 
         let pkg_res = self
-            .run_ebuild_logged(task, "package", &["package"], opts, None)
+            .run_ebuild_logged(task, "package", &["package"], opts, None, None, cancel)
             .await;
         if let Some(mut guard) = restore_guard {
             guard.restore_now().map_err(ExecError::Io)?;
@@ -877,6 +920,15 @@ async fn copy_image_tree_for_pkg(src: &Path, dst: &Path) -> Result<(), ExecError
         )));
     }
     Ok(())
+}
+
+/// RAII guard clearing `BuildRuntimeHandle::root_pid` to `0` on drop/reap.
+struct PidResetGuard(Arc<BuildRuntimeHandle>);
+
+impl Drop for PidResetGuard {
+    fn drop(&mut self) {
+        self.0.set_root_pid(0);
+    }
 }
 
 #[cfg(test)]

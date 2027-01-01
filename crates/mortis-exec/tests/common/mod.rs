@@ -183,10 +183,7 @@ pub fn digests_of(data: &[u8]) -> Digests {
 
 pub fn ample_metrics() -> HostMetrics {
     HostMetrics {
-        psi: Some(PsiSnapshot {
-            some_avg10: 0.0,
-            full_avg10: 0.0,
-        }),
+        psi: Some(PsiSnapshot::default()),
         mem: Some(MemSnapshot {
             total_bytes: 64 * GIB,
             available_bytes: 48 * GIB,
@@ -194,9 +191,11 @@ pub fn ample_metrics() -> HostMetrics {
         tmpdir: Some(TmpdirSnapshot {
             free_bytes: 40 * GIB,
             is_tmpfs: false,
+            ..Default::default()
         }),
         load_avg_1m: Some(0.5),
         total_cores: 8,
+        ..Default::default()
     }
 }
 
@@ -304,6 +303,9 @@ impl ExecEventSink for TraceSink {
                 Some(r) => format!("admission:{r}:waiting={waiting}"),
                 None => format!("admission:clear:waiting={waiting}"),
             },
+            ExecEvent::JobserverStatus { target, capacity } => {
+                format!("jobserver:{target}/{capacity}")
+            }
             ExecEvent::BuildStarted {
                 cpv,
                 parallel_jobs,
@@ -393,6 +395,8 @@ impl BuildRunner for MockRunner {
         task: &'a BuildTask,
         opts: &'a BuildEnv,
         _sink: Option<Arc<dyn ExecEventSink>>,
+        _runtime: Arc<mortis_exec::BuildRuntimeHandle>,
+        _cancel: tokio::sync::watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
         Box::pin(async move {
             self.trace

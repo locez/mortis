@@ -1,16 +1,16 @@
 //! Per-package `PortageConfig` cap/override resolution (`MAKEOPTS`, `NINJAOPTS`,
-//! `CMAKE_BUILD_PARALLEL_LEVEL`, `CARGO_BUILD_JOBS`, `PORTAGE_TMPDIR` via
-//! `/etc/portage/package.env`), `MEGA`-class classification, and flag parsers.
+//! `CMAKE_BUILD_PARALLEL_LEVEL`, `CARGO_BUILD_JOBS`, `GOMAXPROCS`,
+//! `PORTAGE_TMPDIR` via `/etc/portage/package.env`), `CHECKREQS_*` scanning,
+//! and flag parsers.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use mortis_pms::Cpv;
 use mortis_store::config::PortageConfig;
 
-use super::{GIB, MEGA_CHECKREQS_THRESHOLD, MIB};
+use super::{GIB, MIB};
 
 /// Existing user-configured parallelism caps extracted from `make.conf`,
 /// `/etc/portage/package.env`, and process `env_overrides` (never overridden upward).
@@ -194,32 +194,6 @@ pub fn portage_tmpdir_for_pkg(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/var/tmp"))
-}
-
-/// Returns `true` when `cpv` is a known `MEGA`-class package or declares
-/// `CHECKREQS_MEMORY >= 4 GiB`.
-pub fn is_mega_package(cpv_str: &str, checkreqs_memory_bytes: Option<u64>) -> bool {
-    if checkreqs_memory_bytes.is_some_and(|bytes| bytes >= MEGA_CHECKREQS_THRESHOLD) {
-        return true;
-    }
-    let cp = cpv_str
-        .parse::<Cpv>()
-        .map(|c| c.cp())
-        .unwrap_or_else(|_| cpv_str.to_owned());
-    if cp.starts_with("llvm-core/") {
-        return true;
-    }
-    matches!(
-        cp.as_str(),
-        "sys-devel/llvm"
-            | "dev-lang/rust"
-            | "sys-devel/gcc"
-            | "www-client/chromium"
-            | "www-client/firefox"
-            | "net-libs/webkit-gtk"
-            | "dev-qt/qtwebengine"
-            | "app-office/libreoffice"
-    )
 }
 
 /// Parses a `check-reqs.eclass` `CHECKREQS_MEMORY` value (e.g. `"8G"`,
@@ -455,8 +429,6 @@ mod tests {
         assert_eq!(parse_checkreqs_memory("\"8G\""), Some(8 * GIB));
         assert_eq!(parse_checkreqs_memory("4096M"), Some(4 * GIB));
         assert_eq!(parse_checkreqs_memory("2048"), Some(2 * GIB));
-        assert!(is_mega_package("app-misc/custom-1.0", Some(4 * GIB)));
-        assert!(!is_mega_package("app-misc/custom-1.0", Some(GIB)));
         assert_eq!(parse_jobs_flag("--jobs 24 --load-average 28"), Some(24));
         assert_eq!(parse_jobs_flag("-j1"), Some(1));
         assert_eq!(
@@ -580,7 +552,13 @@ mod tests {
 
         let js = FifoJobserver::new(16).unwrap();
         let ctrl = AdmissionController::new(AdmissionConfig::default());
-        let env = ctrl.build_env_os(16, Some(16), &caps, Some(&js), None);
+        let env = ctrl.build_env_os(
+            crate::admission::ParallelismMode::FifoShared { safe_k: 16 },
+            &caps,
+            Some(&js),
+            true,
+            None,
+        );
         assert!(env.jobserver_fifo.is_some());
         let makeopts = env
             .env_vars
@@ -588,6 +566,21 @@ mod tests {
             .find(|(k, _)| k == "MAKEOPTS")
             .map(|(_, v)| v.as_str());
         assert_eq!(makeopts, Some("-k -l8 -- TARGET=all"));
+        let makeflags = env
+            .env_vars
+            .iter()
+            .find(|(k, _)| k == "MAKEFLAGS")
+            .map(|(_, v)| v.as_str());
+        assert_eq!(
+            makeflags,
+            Some(
+                format!(
+                    "-k -l8 -j16 --jobserver-auth=fifo:{} -- TARGET=all",
+                    js.path().display()
+                )
+                .as_str()
+            )
+        );
         let ninjaopts = env
             .env_vars
             .iter()

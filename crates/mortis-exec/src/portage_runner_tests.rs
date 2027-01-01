@@ -1,7 +1,14 @@
 use super::*;
-use crate::seam::ExecEvent;
+use crate::seam::{BuildPhaseKind, BuildRuntimeHandle, ExecEvent};
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::sync::Mutex;
+
+fn dummy_build_ctx() -> (Arc<BuildRuntimeHandle>, tokio::sync::watch::Receiver<bool>) {
+    (
+        Arc::new(BuildRuntimeHandle::default()),
+        tokio::sync::watch::channel(false).1,
+    )
+}
 
 fn make_fake_runner(label: &str, script: &str) -> (PathBuf, PortageBuildRunner, BuildTask) {
     let dir = std::env::temp_dir().join(format!(
@@ -104,7 +111,9 @@ fn process_group_guard_disarm_prevents_signal_and_source_order_is_safe() {
     // in `run_ebuild_logged` so cancellation during watcher teardown never
     // kills a reaped PID.
     let src = include_str!("portage_runner.rs");
-    let wait_pos = src.find("let wait_res = child.wait().await;").unwrap();
+    let wait_pos = src
+        .find("wait_child_with_graceful_cancel(&mut child, cancel, runtime.as_deref()).await;")
+        .unwrap();
     let after_wait = &src[wait_pos..];
     let disarm_pos = after_wait.find("guard.disarm();").unwrap();
     let stop_pos = after_wait.find("guard.stop().await;").unwrap();
@@ -163,8 +172,9 @@ fn portage_build_runner_logs_and_tails_on_failure_with_fake_ebuild() {
         ],
         ..BuildEnv::default()
     };
+    let (brt, cancel) = dummy_build_ctx();
     let staged = rt
-        .block_on(runner.build(&task_no_pretend, &env, None))
+        .block_on(runner.build(&task_no_pretend, &env, None, brt, cancel))
         .unwrap();
     let recorded = fs::read_to_string(&args_record).unwrap();
     assert!(recorded.contains("--ignore-default-opts"));
@@ -187,8 +197,9 @@ fn portage_build_runner_logs_and_tails_on_failure_with_fake_ebuild() {
     // Failure captures concise phase + exit_code + headline + log_path without inlining raw tail.
     let mut fail_env = env;
     fail_env.env_vars.push(("FAIL_BUILD".into(), "1".into()));
+    let (brt, cancel) = dummy_build_ctx();
     let err = rt
-        .block_on(runner.build(&task_no_pretend, &fail_env, None))
+        .block_on(runner.build(&task_no_pretend, &fail_env, None, brt, cancel))
         .unwrap_err();
     match &err {
         ExecError::Build(fail) => {
@@ -244,12 +255,16 @@ fn portage_build_runner_emits_live_build_phase_transitions() {
         .enable_all()
         .build()
         .unwrap();
+    let (brt, cancel) = dummy_build_ctx();
     rt.block_on(runner.build(
         &task,
         &BuildEnv::default(),
         Some(Arc::clone(&collector) as Arc<dyn ExecEventSink>),
+        Arc::clone(&brt),
+        cancel,
     ))
     .unwrap();
+    assert_eq!(brt.phase(), BuildPhaseKind::Install);
 
     let seen: Vec<String> = collector
         .0
@@ -632,7 +647,8 @@ fn wave3_ebuild_env_scrub_roots_niceness_ionice_fail_clean_and_test_policy() {
         .enable_all()
         .build()
         .unwrap();
-    rt.block_on(runner.build(&task, &BuildEnv::default(), None))
+    let (brt, cancel) = dummy_build_ctx();
+    rt.block_on(runner.build(&task, &BuildEnv::default(), None, brt, cancel))
         .unwrap();
 
     let dumped = fs::read_to_string(&env_dump).unwrap();
@@ -712,8 +728,9 @@ fn wave3_ebuild_env_scrub_roots_niceness_ionice_fail_clean_and_test_policy() {
         defined_phases: vec!["compile".into()],
         ..BuildTask::default()
     };
+    let (brt, cancel) = dummy_build_ctx();
     assert!(
-        rt.block_on(fc_runner.build(&fc_task, &BuildEnv::default(), None))
+        rt.block_on(fc_runner.build(&fc_task, &BuildEnv::default(), None, brt, cancel))
             .is_err()
     );
     assert!(
@@ -733,8 +750,9 @@ fn wave3_ebuild_env_scrub_roots_niceness_ionice_fail_clean_and_test_policy() {
         log_dir: base.join("fc-logs"),
         portage_config: Some(fc_cfg),
     });
+    let (brt, cancel) = dummy_build_ctx();
     assert!(
-        rt.block_on(noclean_runner.build(&fc_task, &BuildEnv::default(), None))
+        rt.block_on(noclean_runner.build(&fc_task, &BuildEnv::default(), None, brt, cancel))
             .is_err()
     );
     assert!(

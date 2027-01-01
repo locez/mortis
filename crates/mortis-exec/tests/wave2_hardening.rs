@@ -423,6 +423,8 @@ impl BuildRunner for PanickingPretendRunner {
         task: &'a BuildTask,
         _opts: &'a BuildEnv,
         _sink: Option<Arc<dyn ExecEventSink>>,
+        _runtime: Arc<mortis_exec::BuildRuntimeHandle>,
+        _cancel: tokio::sync::watch::Receiver<bool>,
     ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
         let cpv = task.cpv.clone();
         let slot = task.slot.clone();
@@ -504,6 +506,8 @@ fn o09_scheduler_serializes_builds_on_tight_disk_backed_tmpdir() {
             task: &'a BuildTask,
             _opts: &'a BuildEnv,
             _sink: Option<Arc<dyn ExecEventSink>>,
+            _runtime: Arc<mortis_exec::BuildRuntimeHandle>,
+            _cancel: tokio::sync::watch::Receiver<bool>,
         ) -> BoxFuture<'a, Result<StagedBuild, ExecError>> {
             let active = Arc::clone(&self.active);
             let max_seen = Arc::clone(&self.max_seen);
@@ -550,9 +554,11 @@ fn o09_scheduler_serializes_builds_on_tight_disk_backed_tmpdir() {
         tmpdir: Some(TmpdirSnapshot {
             free_bytes: 400 * 1024 * 1024,
             is_tmpfs: false,
+            ..Default::default()
         }),
         load_avg_1m: Some(0.5),
         total_cores: 8,
+        ..Default::default()
     };
     let mut caps = caps_with_runner(
         &trace,

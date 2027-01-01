@@ -15,7 +15,7 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
-use crate::seam::{ExecEvent, ExecEventSink};
+use crate::seam::{BuildPhaseKind, BuildRuntimeHandle, ExecEvent, ExecEventSink};
 
 /// Number of trailing log lines scanned for failure headlines and daemon stderr tails.
 pub const FAILURE_LOG_TAIL_LINES: usize = 40;
@@ -43,8 +43,19 @@ pub(crate) struct PhaseWatcherGuard {
 }
 
 impl PhaseWatcherGuard {
-    pub(crate) fn spawn(cpv: String, log_path: PathBuf, sink: Arc<dyn ExecEventSink>) -> Self {
-        let handle = tokio::spawn(watch_build_phases(cpv, log_path, sink, PHASE_POLL_INTERVAL));
+    pub(crate) fn spawn(
+        cpv: String,
+        log_path: PathBuf,
+        sink: Option<Arc<dyn ExecEventSink>>,
+        runtime: Option<Arc<BuildRuntimeHandle>>,
+    ) -> Self {
+        let handle = tokio::spawn(watch_build_phases(
+            cpv,
+            log_path,
+            sink,
+            runtime,
+            PHASE_POLL_INTERVAL,
+        ));
         Self {
             handle: Some(handle),
         }
@@ -66,12 +77,13 @@ impl Drop for PhaseWatcherGuard {
     }
 }
 
-/// Polls `log_path` incrementally for Portage phase banners and emits
-/// [`ExecEvent::BuildPhase`] strictly on phase transitions.
+/// Polls `log_path` incrementally for Portage phase banners, updating `runtime`
+/// unconditionally and emitting [`ExecEvent::BuildPhase`] when `sink` is set.
 async fn watch_build_phases(
     cpv: String,
     log_path: PathBuf,
-    sink: Arc<dyn ExecEventSink>,
+    sink: Option<Arc<dyn ExecEventSink>>,
+    runtime: Option<Arc<BuildRuntimeHandle>>,
     poll_interval: Duration,
 ) {
     let mut ticker =
@@ -113,7 +125,12 @@ async fn watch_build_phases(
                             && last_phase != Some(phase)
                         {
                             last_phase = Some(phase);
-                            sink.event(&ExecEvent::BuildPhase { cpv: &cpv, phase });
+                            if let Some(rt) = &runtime {
+                                rt.set_phase(BuildPhaseKind::from_phase_name(phase));
+                            }
+                            if let Some(s) = &sink {
+                                s.event(&ExecEvent::BuildPhase { cpv: &cpv, phase });
+                            }
                         }
                         start = end + 1;
                     }
@@ -653,7 +670,8 @@ mod tests {
                 let handle = tokio::spawn(watch_build_phases(
                     "app-misc/demo-1.0".to_owned(),
                     candidate.clone(),
-                    Arc::clone(&collector) as Arc<dyn ExecEventSink>,
+                    Some(Arc::clone(&collector) as Arc<dyn ExecEventSink>),
+                    None,
                     Duration::from_millis(15),
                 ));
                 tokio::time::sleep(Duration::from_millis(65)).await;

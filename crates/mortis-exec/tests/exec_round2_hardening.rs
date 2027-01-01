@@ -3,8 +3,8 @@
 //! - `E-02`: `MergeWorker` `-pgid` process-group kill & `SIGKILL` signal reporting
 //! - `E-03`: `has_unmerged_acct_prereq` `--nodeps` (`acct-*` before `baselayout`) &
 //!   `hard_blocker_owners` cycle-free staging
-//! - `E-04` + `E-10`: RAM-throttled FIFO detach (`max_ram_jobs`), `MAKEOPTS > cores`
-//!   retention, `counted_cores = 1`, and RAII extra-FIFO token holding
+//! - `E-04` + `E-10`: tight-RAM FIFO retention + vault pre-drain, `MAKEOPTS > cores`
+//!   retention, `non_fifo_reserved`, and `JobserverVault` conservation
 //! - `E-05`: shared shell/sandbox env scrubbing on `MergeWorker` & `PortageBuildRunner`
 //! - `E-06`: `plan_dag` backward edges & `cascade_skip_dependents` stop at `Done`/`Merging`
 //! - `E-08`: bounded daemon stdout/stderr framing & Python lone-surrogate sanitization
@@ -329,9 +329,12 @@ fn e03_nodeps_acct_before_baselayout_and_hard_blocker_chain_never_deadlock() {
 }
 
 #[test]
-fn e04_e10_scheduler_detaches_fifo_under_ram_throttle_and_holds_extra_fifo_token() {
-    // Part A: RAM-throttled build (6 GiB available -> 4 GiB headroom -> max_ram_jobs=4 < FIFO 8)
-    // must detach from FIFO and bound MAKEOPTS/NINJAOPTS to -j4.
+fn e04_e10_scheduler_keeps_fifo_with_vault_pre_drain_under_tight_ram_and_accounts_implicit_tokens()
+{
+    // Part A: Under tight RAM (6 GiB available -> 4 GiB usable on 8c/16 GiB, MAKEOPTS="-j8"),
+    // a Heavy FIFO-capable build (`net-analyzer/wireshark`, 768 MiB/thr -> target=5 < cap=8)
+    // MUST stay attached to the shared FIFO jobserver while JobserverVault synchronously
+    // pre-drains excess tokens down to `target - 1 = 4` BEFORE spawning (no static `-j` detach!).
     let mut data = empty_solver_data();
     data.config.vars.insert("MAKEOPTS".into(), "-j8".into());
     data.config
@@ -346,53 +349,97 @@ fn e04_e10_scheduler_detaches_fifo_under_ram_throttle_and_holds_extra_fifo_token
         tmpdir: Some(TmpdirSnapshot {
             free_bytes: 20 * GIB,
             is_tmpfs: false,
+            ..Default::default()
         }),
         load_avg_1m: Some(0.5),
         total_cores: 8,
+        ..Default::default()
     };
     let trace_ram = TraceState::new();
+    let started_ram = Gate::new();
+    let release_ram = Gate::new();
+    let mut runner_ram = MockRunner::new(Arc::clone(&trace_ram));
+    runner_ram.build_gates.insert(
+        "net-analyzer/wireshark-4.6.10".into(),
+        Arc::clone(&release_ram),
+    );
+    let sr = Arc::clone(&started_ram);
+    runner_ram.on_build_start = Some(Arc::new(move |_| sr.open()));
     let caps_ram = build_caps(
         &trace_ram,
-        Arc::new(MockRunner::new(Arc::clone(&trace_ram))),
+        Arc::new(runner_ram),
         Arc::new(MockMerger::new(Arc::clone(&trace_ram))),
         StaticProbe::new(tight_ram),
     );
-    let rep_ram = rt()
-        .block_on(
-            Scheduler::new(
-                ExecOptions {
-                    jobs: 2,
-                    ..Default::default()
-                },
-                Arc::new(AtomicBool::new(false)),
-            )
-            .run(
-                &data,
-                &plan(vec![action(ActionKind::Ebuild, "app-misc/ram-1.0")]),
-                &caps_ram,
-            ),
+    let trace_ram_bg = Arc::clone(&trace_ram);
+    let data_ref = &data;
+    let (rep_ram, tight_pipe_tokens) = rt().block_on(async move {
+        let probe = tokio::spawn(async move {
+            started_ram.wait("tight_ram_fifo_started").await;
+            let env_ram = trace_ram_bg
+                .build_envs
+                .lock()
+                .unwrap()
+                .get("net-analyzer/wireshark-4.6.10")
+                .cloned()
+                .unwrap();
+            let fifo_path = env_ram
+                .jobserver_fifo
+                .clone()
+                .expect("tight-RAM FIFO build must stay attached (vaulted, not detached)");
+            assert!(
+                env_ram
+                    .env_vars
+                    .iter()
+                    .any(|(k, v)| k == "MAKEFLAGS" && v.contains("--jobserver-auth=fifo:")),
+                "expected MAKEFLAGS FIFO auth: {:?}",
+                env_ram.env_vars
+            );
+            use std::io::{Read, Write};
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo_path)
+                .unwrap();
+            let mut drained = Vec::new();
+            let mut buf = [0u8; 32];
+            while let Ok(n) = f.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                drained.extend_from_slice(&buf[..n]);
+            }
+            if !drained.is_empty() {
+                f.write_all(&drained).unwrap();
+            }
+            release_ram.open();
+            drained.len()
+        });
+        let r = Scheduler::new(
+            ExecOptions {
+                jobs: 2,
+                ..Default::default()
+            },
+            Arc::new(AtomicBool::new(false)),
         )
+        .run(
+            data_ref,
+            &plan(vec![action(
+                ActionKind::Ebuild,
+                "net-analyzer/wireshark-4.6.10",
+            )]),
+            &caps_ram,
+        )
+        .await
         .unwrap();
+        (r, probe.await.unwrap())
+    });
     assert!(rep_ram.is_success());
-    let env_ram = trace_ram
-        .build_envs
-        .lock()
-        .unwrap()
-        .get("app-misc/ram-1.0")
-        .cloned()
-        .unwrap();
-    assert!(
-        env_ram.jobserver_fifo.is_none(),
-        "RAM-throttled build (max_ram_jobs=4 < cap=8) must detach from FIFO: {env_ram:?}"
-    );
-    assert_eq!(env_ram.parallel_jobs, 4);
-    assert!(
-        env_ram
-            .env_vars
-            .iter()
-            .any(|(k, v)| k == "MAKEOPTS" && v.contains("-j4")),
-        "expected bounded MAKEOPTS -j4: {:?}",
-        env_ram.env_vars
+    assert_eq!(
+        tight_pipe_tokens, 4,
+        "4 GiB usable / 768 MiB/thr = target 5 -> vault must pre-drain FIFO to 4 explicit tokens"
     );
 
     // Part B: 2 concurrent unthrottled FIFO builds (MAKEOPTS="-j8", ample RAM):
