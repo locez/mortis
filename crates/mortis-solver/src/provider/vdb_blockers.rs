@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use mortis_pms::{Blocker, Cpn, SlotDep, parse_dep_expr};
+use mortis_pms::{Blocker, Cpn, SlotDep, is_supported_eapi, parse_dep_expr};
 use resolvo::{DenseIndex, SolvableId};
 
 use super::{CandidateMeta, PortageProvider, VdbReverseBlocker};
@@ -12,7 +12,6 @@ use crate::model::{
     DepClass, GroundedAtom, GroundedExpr, ground_dep_expr, ground_dep_expr_for_eapi,
 };
 use crate::policy::routing::{DepRouteCtx, SolvableKind, parse_eapi_num, route_dep_class};
-use crate::policy::visibility::eapi_is_supported;
 use crate::universe::PortageUniverse;
 use crate::updates::rewrite_dep_expr;
 
@@ -355,7 +354,7 @@ pub(super) fn collect_vdb_reverse_blockers(
         let (rdepend, idepend, pdepend) = if dynamic_deps && vdb_repo.is_some() {
             let (eff_cpv, _) = universe.effective_vdb_cpv_slot(vdb_idx);
             match universe.repos.find(&eff_cpv, vdb_repo) {
-                Some(live) if eapi_is_supported(&vdb.eapi) && eapi_is_supported(&live.eapi) => (
+                Some(live) if is_supported_eapi(&vdb.eapi) && is_supported_eapi(&live.eapi) => (
                     live.rdepend.as_str(),
                     live.idepend.as_str(),
                     live.pdepend.as_str(),

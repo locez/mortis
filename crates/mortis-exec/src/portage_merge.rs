@@ -17,7 +17,7 @@ mod worker;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -130,6 +130,29 @@ fn dir_mtime_ns(path: &Path) -> Option<(i64, i64)> {
         .ok()
         .filter(|m| m.is_dir())
         .map(|m| (m.mtime(), m.mtime_nsec()))
+}
+
+/// Resolves effective `PORTAGE_TMPDIR` for a `run-phase` request, preferring
+/// any valid absolute per-package `"portage_tmpdir"` override in `req` (e.g.
+/// from `package.env` via `DaemonLifecycleHook`, rejecting relative paths or
+/// `..` traversal) ahead of the provider's global `PORTAGE_TMPDIR`.
+pub(crate) fn resolve_phase_portage_tmpdir(
+    req: &serde_json::Value,
+    default_tmpdir: Option<&Path>,
+) -> Option<PathBuf> {
+    let is_safe_tmpdir =
+        |p: &Path| p.is_absolute() && !p.components().any(|c| matches!(c, Component::ParentDir));
+    req.get("portage_tmpdir")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| is_safe_tmpdir(p))
+        .or_else(|| {
+            default_tmpdir
+                .filter(|p| !p.as_os_str().is_empty() && is_safe_tmpdir(p))
+                .map(Path::to_path_buf)
+        })
 }
 
 #[derive(Debug, Default)]
@@ -518,7 +541,8 @@ impl PortageMergeProvider {
                     self.config.root.clone()
                 }
             });
-        let portage_tmpdir = self.config.portage_tmpdir.clone();
+        let portage_tmpdir =
+            resolve_phase_portage_tmpdir(&req, self.config.portage_tmpdir.as_deref());
         let cpv_err = cpv_label.to_owned();
         let phase_err = phase.clone();
         let staged = tokio::task::spawn_blocking(move || {
@@ -541,6 +565,7 @@ impl PortageMergeProvider {
         })?;
 
         if let Some(obj) = req.as_object_mut() {
+            obj.remove("portage_tmpdir");
             obj.insert("build_dir".to_owned(), serde_json::json!(staged.path()));
             obj.entry("config_root")
                 .or_insert_with(|| serde_json::json!(self.config.config_root));

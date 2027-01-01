@@ -370,7 +370,7 @@ fn linkage_map_and_preserved_libs_full_preserve_and_prune_lifecycle() {
             paths: vec!["/usr/lib64/libdep.so.1.0".into()],
         },
     );
-    reg.store(&reg_path).unwrap();
+    PreservedLibRegistry::store_standalone(&reg, &reg_path).unwrap();
     let json_text = fs::read_to_string(&reg_path).unwrap();
     assert!(json_text.contains("\t\"dev-libs/foo:0\": ["));
     assert!(json_text.contains("\"42\""));
@@ -472,7 +472,7 @@ fn config_protect_three_way_confmem_keep_and_cfg_dedup() {
     );
     write_file(&cfg0, v2);
 
-    confmem.store(&confmem_path).unwrap();
+    ConfMem::store_standalone(&confmem, &confmem_path).unwrap();
     let mut confmem2 = ConfMem::load(&confmem_path).unwrap();
     assert_eq!(confmem2.entries.get("/etc/app.conf"), Some(&md5_hex(v2)));
 

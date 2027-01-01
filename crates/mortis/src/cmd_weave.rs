@@ -768,14 +768,19 @@ fn matching_installed_world_atom(data: &SolverData, target: &str) -> Option<Stri
             return false;
         }
         if let Some(want_ver) = req_ver {
-            let have = pkg.cpv.version.as_str();
+            let have = &pkg.cpv.version;
             if ver_glob {
-                return have.starts_with(want_ver);
+                return want_ver.parse::<mortis_pms::Version>().map_or_else(
+                    |_| have.as_str().starts_with(want_ver),
+                    |w| have.matches_glob(&w),
+                );
             }
-            let cmp = crate::completions::cmp_pms_version(have, want_ver);
+            let cmp = want_ver
+                .parse::<mortis_pms::Version>()
+                .map_or_else(|_| have.as_str().cmp(want_ver), |w| have.cmp(&w));
             let ok = match op {
-                "=" => have == want_ver,
-                "~" => strip_rev(have) == strip_rev(want_ver),
+                "=" => cmp.is_eq(),
+                "~" => strip_rev(have.as_str()) == strip_rev(want_ver),
                 ">=" => cmp.is_ge(),
                 "<=" => cmp.is_le(),
                 ">" => cmp.is_gt(),

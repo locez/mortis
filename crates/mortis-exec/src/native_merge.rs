@@ -290,12 +290,18 @@ impl NativeMergeProvider {
         )
     }
 
-    fn make_hook(&self, slot: String) -> (DaemonLifecycleHook, Arc<AtomicBool>) {
+    fn make_hook(
+        &self,
+        slot: String,
+        portage_tmpdir: &Path,
+    ) -> (DaemonLifecycleHook, Arc<AtomicBool>) {
         let env_flushed = Arc::new(AtomicBool::new(false));
         let hook = DaemonLifecycleHook {
             daemon: self.portage_daemon.clone(),
             handle: tokio::runtime::Handle::current(),
             slot,
+            portage_tmpdir: (!portage_tmpdir.as_os_str().is_empty())
+                .then(|| portage_tmpdir.to_path_buf()),
             wave_flags: Arc::clone(&self.wave_flags),
             env_flushed: Arc::clone(&env_flushed),
         };
@@ -362,6 +368,7 @@ struct DaemonLifecycleHook {
     daemon: PortageMergeProvider,
     handle: tokio::runtime::Handle,
     slot: String,
+    portage_tmpdir: Option<PathBuf>,
     wave_flags: Arc<WaveFlags>,
     env_flushed: Arc<AtomicBool>,
 }
@@ -377,6 +384,7 @@ impl LifecycleHook for DaemonLifecycleHook {
             "build_dir": req.build_dir,
             "image_dir": req.image_dir,
             "vdb_dir": req.vdb_dir,
+            "portage_tmpdir": self.portage_tmpdir,
             "merge_type": if req.is_binpkg { "binary" } else { "source" },
             "replacing_versions": req.replacing_versions.join(" "),
             "replaced_by_version": req.replaced_by_version,
@@ -483,7 +491,7 @@ impl MergeProvider for NativeMergeProvider {
             let pkgdir = self.pkgdir.clone();
             let chost = self.chost.clone();
             let task_owned = task.clone();
-            let (hook, env_flushed) = self.make_hook(task.slot.clone());
+            let (hook, env_flushed) = self.make_hook(task.slot.clone(), &cfg.tmpdir);
             let cpv = task.cpv.clone();
             let res = tokio::task::spawn_blocking(move || {
                 let engine = MergeEngine::new(&cfg, &hook)
@@ -579,7 +587,7 @@ impl MergeProvider for NativeMergeProvider {
             let elog_system_fallback = eff_elog_system.clone();
             let elog_classes_fallback = eff_elog_classes.clone();
             let wave_flags = Arc::clone(&self.wave_flags);
-            let (hook, env_flushed) = self.make_hook(eff_slot.clone());
+            let (hook, env_flushed) = self.make_hook(eff_slot.clone(), &cfg.tmpdir);
             let cpv = staged.cpv.clone();
             let cpv_for_elog = staged.cpv.clone();
             let build_dir_for_post = build_dir.clone();
@@ -713,7 +721,7 @@ impl MergeProvider for NativeMergeProvider {
             let this = self.clone();
             let task_owned = task.clone();
             let cfg_for_flush = cfg.clone();
-            let (hook, env_flushed) = self.make_hook(task.slot.clone());
+            let (hook, env_flushed) = self.make_hook(task.slot.clone(), &cfg.tmpdir);
             let cpv = task.cpv.clone();
             let res = tokio::task::spawn_blocking(move || {
                 let input = binpkg_input(&task_owned);
@@ -787,7 +795,7 @@ impl MergeProvider for NativeMergeProvider {
                 return res;
             }
             let cfg_for_flush = cfg.clone();
-            let (hook, env_flushed) = self.make_hook(slot);
+            let (hook, env_flushed) = self.make_hook(slot, &cfg.tmpdir);
             let cpv_owned = cpv.to_owned();
             let reason_owned = reason.to_owned();
             let mut report = tokio::task::spawn_blocking(move || {

@@ -774,3 +774,122 @@ fn merge10_lz4_lzip_lzop_gpkg_delegates_to_portage_preserving_soft_blockers() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn package_env_symlinked_portage_tmpdir_and_portage_subdir_succeed_in_native_merge_hook() {
+    let dir = mk_tmp("pkgenv-sym-tmpdir");
+    let root = dir.join("root");
+    let global_tmp = dir.join("global-tmp");
+    let real_fast = dir.join("mnt-nvme/fast");
+    let tmpfs_portage = dir.join("mnt-tmpfs/portage");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&global_tmp).unwrap();
+    fs::create_dir_all(real_fast.join("tmp")).unwrap();
+    fs::create_dir_all(tmpfs_portage.join("app-misc/fastpkg-1.0/image/usr/bin")).unwrap();
+    fs::create_dir_all(tmpfs_portage.join("app-misc/fastpkg-1.0/build-info")).unwrap();
+
+    let fast_link = dir.join("fast");
+    std::os::unix::fs::symlink(&real_fast, &fast_link).unwrap();
+    std::os::unix::fs::symlink(&tmpfs_portage, real_fast.join("tmp/portage")).unwrap();
+
+    let pkg_tmpdir = fast_link.join("tmp");
+    let build_dir = pkg_tmpdir.join("portage/app-misc/fastpkg-1.0");
+    let real_bdir = tmpfs_portage.join("app-misc/fastpkg-1.0");
+    fs::write(real_bdir.join("image/usr/bin/fastbin"), b"ok\n").unwrap();
+    fs::write(real_bdir.join("build-info/CATEGORY"), "app-misc\n").unwrap();
+    fs::write(real_bdir.join("build-info/PF"), "fastpkg-1.0\n").unwrap();
+    fs::write(real_bdir.join("build-info/SLOT"), "0\n").unwrap();
+    fs::write(real_bdir.join("build-info/EAPI"), "8\n").unwrap();
+    fs::write(real_bdir.join("build-info/DEFINED_PHASES"), "postinst\n").unwrap();
+    {
+        use std::io::Write;
+        let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        enc.write_all(b"export PKGENV_TMPDIR_OK=1\n").unwrap();
+        fs::write(
+            real_bdir.join("build-info/environment.bz2"),
+            enc.finish().unwrap(),
+        )
+        .unwrap();
+    }
+
+    let fake_py = dir.join("fake-py.sh");
+    let rpc_log = dir.join("rpc.jsonl");
+    fs::write(
+        &fake_py,
+        format!(
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               printf '%s\\n' \"$line\" >> \"{}\"\n\
+               case \"$line\" in\n\
+                 *'\"cmd\":\"quit\"'*) printf '{{\"ok\":true,\"notices\":[]}}\\n'; exit 0 ;;\n\
+                 *) printf '{{\"ok\":true,\"notices\":[]}}\\n' ;;\n\
+               esac\n\
+             done\n",
+            rpc_log.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_py, Permissions::from_mode(0o755)).unwrap();
+
+    let mut pcfg = PortageConfig {
+        config_root: root.clone(),
+        root: root.clone(),
+        ..PortageConfig::default()
+    };
+    pcfg.features.insert("noclean".into());
+    pcfg.vars.insert(
+        "PORTAGE_TMPDIR".into(),
+        global_tmp.to_string_lossy().into_owned(),
+    );
+    pcfg.user_package_env
+        .push(("app-misc/fastpkg".into(), vec!["fast.conf".into()]));
+    pcfg.env_files.insert(
+        "fast.conf".into(),
+        BTreeMap::from([(
+            "PORTAGE_TMPDIR".into(),
+            pkg_tmpdir.to_string_lossy().into_owned(),
+        )]),
+    );
+
+    let mut provider = NativeMergeProvider::from_config(&pcfg, None);
+    provider.portage_daemon = PortageMergeProvider::new(PortageMergeConfig {
+        python_bin: fake_py,
+        config_root: root.clone(),
+        root: root.clone(),
+        portage_tmpdir: Some(global_tmp),
+        ..PortageMergeConfig::default()
+    });
+
+    let staged = StagedBuild {
+        cpv: "app-misc/fastpkg-1.0".into(),
+        slot: "0".into(),
+        ebuild_path: real_bdir.join("build-info/fastpkg-1.0.ebuild"),
+        build_dir: Some(build_dir),
+        image_dir: Some(pkg_tmpdir.join("portage/app-misc/fastpkg-1.0/image")),
+        log_path: None,
+        elapsed_ms: 1,
+    };
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(provider.merge_ebuild(&staged)).unwrap();
+    assert!(root.join("usr/bin/fastbin").is_file());
+    assert_eq!(
+        fs::read_to_string(real_bdir.join("temp/environment")).unwrap(),
+        "export PKGENV_TMPDIR_OK=1\n"
+    );
+
+    let log_text = fs::read_to_string(&rpc_log).unwrap();
+    assert!(
+        log_text.contains("\"cmd\":\"run-phase\"") && log_text.contains("\"phase\":\"postinst\""),
+        "expected postinst run-phase RPC:\n{log_text}"
+    );
+    assert!(
+        !log_text.contains("\"portage_tmpdir\""),
+        "portage_tmpdir must be stripped before wire RPC:\n{log_text}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

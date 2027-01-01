@@ -271,7 +271,7 @@ fn m01_cp_slot_self_masking_foreign_prune_guard_and_unmerge_crash_recovery() {
             paths: vec!["/usr/lib64/libbar.so.1".into()],
         },
     );
-    reg_with_stale.store(&fx.reg_path()).unwrap();
+    PreservedLibRegistry::store_standalone(&reg_with_stale, &fx.reg_path()).unwrap();
     // Merge an unrelated package to invoke Step 10 `prune_unused_preserved`.
     fx.merge("app-misc/trigger-1.0", "0", |img| {
         put(img, "/usr/share/doc/trigger", 0o644, b"ok");
@@ -309,7 +309,7 @@ fn m01_cp_slot_self_masking_foreign_prune_guard_and_unmerge_crash_recovery() {
             paths: vec!["/usr/lib64/libbaz.so.1".into()],
         },
     );
-    reg_pre_crash.store(&fx.reg_path()).unwrap();
+    PreservedLibRegistry::store_standalone(&reg_pre_crash, &fx.reg_path()).unwrap();
     // Retry unmerge while VDB entry still exists AND registry already holds `dev-libs/baz:0`.
     eng.unmerge("dev-libs/baz-1.0", "retry-after-crash")
         .unwrap();

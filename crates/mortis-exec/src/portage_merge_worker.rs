@@ -24,11 +24,19 @@ use crate::portage_runner::FAILURE_LOG_TAIL_LINES;
 use crate::seam::ExecError;
 
 /// Embedded slim native Portage lifecycle bridge (`run-phase`, `elog-process`, `env-update`).
-pub(super) const MERGE_HELPER_PY: &str = include_str!("merge_helper.py");
+pub(super) const MERGE_HELPER_PY: &str = concat!(
+    include_str!("merge_common.py"),
+    "\n",
+    include_str!("merge_helper.py"),
+);
 
 /// Embedded cold-path `--merge=portage` fallback helper
 /// (`merge-ebuild`, `merge-binpkg`, `unmerge`, `finalize-wave`).
-pub(super) const PORTAGE_MERGE_FALLBACK_PY: &str = include_str!("portage_merge_fallback.py");
+pub(super) const PORTAGE_MERGE_FALLBACK_PY: &str = concat!(
+    include_str!("merge_common.py"),
+    "\n",
+    include_str!("portage_merge_fallback.py"),
+);
 
 /// Embedded Python helper script backing a [`MergeWorker`] daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

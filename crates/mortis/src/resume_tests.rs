@@ -367,3 +367,71 @@ fn observer_sink_transient_error_keeps_mem_and_finalize_retries_and_finalize_on_
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn two_resume_select_n_overridden_by_select_y_stays_not_oneshot() {
+    let parse_weave = |argv: &[&str]| match crate::args::parse(argv.iter().map(Into::into)).unwrap()
+    {
+        crate::args::Command::Weave(w) => w,
+        other => panic!("expected Weave, got {other:?}"),
+    };
+    let mut cfg = mortis_store::config::PortageConfig::default();
+    cfg.vars
+        .insert("EMERGE_DEFAULT_OPTS".to_owned(), "--oneshot".to_owned());
+
+    // 1. Portage wrote `mtimedb["resume"]["myopts"] = {"--select": "n"}`.
+    //    User runs `mortis weave --resume --select=y`, fails mid-wave, and saves `myopts`.
+    let portage_myopts = BTreeMap::from([("--select".to_owned(), serde_json::json!("n"))]);
+    let mut first = crate::default_opts::replay_weave_defaults(
+        &parse_weave(&["weave", "--resume", "--select=y"]),
+        &cfg,
+        false,
+    );
+    opts::restore_myopts(&mut first, &portage_myopts);
+    assert!(!first.request.selection.oneshot && !first.exec.oneshot);
+
+    let persisted = merge_resumed_myopts(portage_myopts.clone(), &first);
+    assert!(
+        !persisted.contains_key("--select"),
+        "stale --select must not survive merge_resumed_myopts: {persisted:?}"
+    );
+    assert_eq!(persisted.get("--oneshot"), Some(&serde_json::json!("n")));
+
+    // Second `mortis weave --resume` (even with `EMERGE_DEFAULT_OPTS="--oneshot"`)
+    // MUST stay `oneshot == false` so `@selected` recording is preserved.
+    let mut second = crate::default_opts::replay_weave_defaults(
+        &parse_weave(&["weave", "--resume"]),
+        &cfg,
+        false,
+    );
+    opts::restore_myopts(&mut second, &persisted);
+    assert!(!second.request.selection.oneshot && !second.exec.oneshot);
+
+    // 2. Without `--select=y`, `{"--select": "n"}` canonicalizes cleanly to `{"--oneshot": true}`.
+    let mut keep_oneshot = parse_weave(&["weave", "--resume"]);
+    opts::restore_myopts(&mut keep_oneshot, &portage_myopts);
+    assert!(keep_oneshot.request.selection.oneshot && keep_oneshot.exec.oneshot);
+    let kept_myopts = merge_resumed_myopts(portage_myopts, &keep_oneshot);
+    assert!(!kept_myopts.contains_key("--select"));
+    assert_eq!(kept_myopts.get("--oneshot"), Some(&serde_json::json!(true)));
+
+    // 3. `{"--select": "y"}` from Portage preserves explicit non-oneshot across `--resume`,
+    //    while explicit `--resume -1` still overrides it to `{"--oneshot": true}`.
+    let select_y = BTreeMap::from([("--select".to_owned(), serde_json::json!("y"))]);
+    let mut res_y = crate::default_opts::replay_weave_defaults(
+        &parse_weave(&["weave", "--resume"]),
+        &cfg,
+        false,
+    );
+    opts::restore_myopts(&mut res_y, &select_y);
+    assert!(!res_y.request.selection.oneshot && !res_y.exec.oneshot);
+    let persisted_y = merge_resumed_myopts(select_y.clone(), &res_y);
+    assert!(!persisted_y.contains_key("--select"));
+    assert_eq!(persisted_y.get("--oneshot"), Some(&serde_json::json!("n")));
+
+    let mut res_1 = parse_weave(&["weave", "--resume", "-1"]);
+    opts::restore_myopts(&mut res_1, &select_y);
+    let persisted_1 = merge_resumed_myopts(select_y, &res_1);
+    assert!(!persisted_1.contains_key("--select"));
+    assert_eq!(persisted_1.get("--oneshot"), Some(&serde_json::json!(true)));
+}

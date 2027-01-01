@@ -8,7 +8,7 @@ merging/VDB writing, paired with Portage's own `ebuild(1)` build phases
 applies — never `ebuild merge`/`qmerge`) and persistent lifecycle hook
 helper.
 
-Every on-disk artifact remains 100% compatible with Portage 3.0.83 so native
+Every on-disk artifact remains 100% compatible with modern Portage so native
 `emerge` can inspect, resume, or take over at any time. Companion references:
 [docs/SEMANTICS.md](SEMANTICS.md) (canonical resolver & execution rule tables,
 `RuleId`s, and Portage subsystem ownership map),
@@ -31,8 +31,8 @@ decoupled at L2).
 | L0 | `mortis-plan` | Versioned `serde` wire contract (`schema_version = 1`): `FetchManifest`, `FetchReport`, `ResolveRequest` (grouped into typed `SelectionPolicy`, `UpgradePolicy`, `BinpkgPolicy`, `GraphPolicy` `#[serde(flatten)]` sub-policies + nested `AutounmaskPolicy` with full `schema_version = 1` wire compatibility), `ResolvePlan`, `ConflictReport`, `ConfigChange`, `LicenseAlternative`, `DepcleanRequest`, `DepcleanPlan`, `ExecOptions`, `ExecReport`, `SyncReport` (incl. additive `SyncDiffSummary`, `SyncUpgradableEntry`, `SyncRemovedInstalled`), and lifecycle hook envelopes (`HookEvent`, `HookOnError`, `PreResolveRequest`, `ConfigWriterRequest`, `PostWeaveRequest`, `PostPruneRequest`, `PostDeselectRequest`, `HookResponse`); `PlanSource` & `Resolver` seams. |
 | L1 | `mortis-store` | Portage on-disk readers & evaluators: cascading config/profiles, `repos.conf` sync settings (`load_sync_repos`), parallel `md5-cache` + `/var/cache/edb/dep` loader with columnar binary snapshots and targeted diff/hydration (`cache::{mod,scan,snapshot,diff,hydrate}`), parallel & single-package VDB reader (`vdb::{mod,owners}`), VDB `CONTENTS` parser & parallel reverse-owner lookup (`contents`), `profiles/use*.desc` reader (`use_desc`), `USE_ORDER` & visibility evaluator (`use_eval`), `layout.conf`, `Manifest`, `Packages`, streaming digests, OFD locks, GnuPG keybox/keyring, `SignatureVerifier` seam (`pgp`), `gpkg-1` verification, and lifecycle hooks discovery, root security checks, and pure-Rust `watch`/`stamp` fast-path (`hooks/`). |
 | L2 | `mortis-fetch` | Async concurrent HTTP/1.1 + `rustls` (`ring`) prefetcher: `Transport` & `EventSink` seams, keyed `FetchEffect` planning, mirror `layout.conf` cache, per-host AIMD limiter, `Range` resume, strong-ETag chunking, crash-safe atomic landing. |
-| L2 | `mortis-solver` | Pure-Rust `resolvo` CDCL SAT solver (Stage A), Portage 3.0.83 package/binpkg exclude/include/live filter matcher (`provider::exclude`, shared with `depclean`), 5-class DAG & VDB-relaxed Tarjan SCC scheduler with USE-flag AST & binpkg build-cycle diagnostics (Stage B, `dag/graph.rs`), multi-gap structured `--autounmask-write` conflict analysis & Mixed UNSAT fixability guards (`conflict/`), warm `PortageConfig` reload (`Engine::reload_config`), VDB-only `depclean` & `why`, parallel full-repo `why_all` & USE-evaluated `deps_tree`, UX diagnostics (`skipped_updates`, `rebuild_causes`), and `NativePlanSource` (`impl PlanSource`). |
-| L2 | `mortis-merge` | Pure-Rust package merge & unmerge engine: `.gpkg.tar` pure-Rust decompression (`zstd`/`xz`/`bz2`/`gz`) & PAX/xattr/ownership tar extraction (legacy `.tbz2`/xpak transparently delegated to Portage), `CONFIG_PROTECT`/`confmem`, merged-usr collision protection, ELF `PT_DYNAMIC` & `preserved_libs_registry`, VDB `#format=1` writer, Portage 3.0.83 `/var/cache/edb/mtimedb` JSON reader/writer (`mtimedb`), and `LifecycleHook` seam. |
+| L2 | `mortis-solver` | Pure-Rust `resolvo` CDCL SAT solver (Stage A), modern Portage package/binpkg exclude/include/live filter matcher (`provider::exclude`, shared with `depclean`), 5-class DAG & VDB-relaxed Tarjan SCC scheduler with USE-flag AST & binpkg build-cycle diagnostics (Stage B, `dag/graph.rs`), multi-gap structured `--autounmask-write` conflict analysis & Mixed UNSAT fixability guards (`conflict/`), warm `PortageConfig` reload (`Engine::reload_config`), VDB-only `depclean` & `why`, parallel full-repo `why_all` & USE-evaluated `deps_tree`, UX diagnostics (`skipped_updates`, `rebuild_causes`), and `NativePlanSource` (`impl PlanSource`). |
+| L2 | `mortis-merge` | Pure-Rust package merge & unmerge engine: `.gpkg.tar` pure-Rust decompression (`zstd`/`xz`/`bz2`/`gz`) & PAX/xattr/ownership tar extraction (legacy `.tbz2`/xpak transparently delegated to Portage), `CONFIG_PROTECT`/`confmem`, merged-usr collision protection, ELF `PT_DYNAMIC` & `preserved_libs_registry`, VDB `#format=1` writer, modern Portage `/var/cache/edb/mtimedb` JSON reader/writer (`mtimedb`), and `LifecycleHook` seam. |
 | L3 | `mortis-exec` | Hybrid pipelined execution scheduler: `BuildRunner`, `MergeProvider` (`NativeMergeProvider` default using slim `merge_helper.py` + pure-Rust `phase_env.rs` `environment.bz2` staging, and cold-path `PortageMergeProvider` daemon running `portage_merge_fallback.py`), `ActionFetcher`, and `ExecEventSink` seams; 4-gate admission controller; Linux FIFO jobserver; `ProcessGroupGuard`; `merge-wait` drain barrier; structured `FinalizeOutcome` (`recorded_world`, `deselected_world`) -> `ExecReport`; `EmergeLog`; re-exports `mortis_merge::mtimedb` (`mortis_exec::mtimedb`). |
 | L4 | `mortis` | `mortis` binary (`upgrade`, `weave`, `prune`, `resolve`, `replay`, `fetch`, `sync`, `search`, `why`, `deps`, `show`, `files`, `belongs`, `use`, `doctor`, `--deselect`, `completions`, top-level emerge/eix shorthands): `lexopt` CLI unified under `flag_defs.rs` + `flag_spec.rs` + `flag_apply.rs` + `flag_tables.rs` + `flag_help.rs` driving `args*.rs`, idempotent `EMERGE_DEFAULT_OPTS` inheritance (`default_opts.rs`), `mtimedb["myopts"]` persistence (`resume_opts.rs`), and dynamic shell completions (`completions/`); query & diagnostic commands (`query.rs`, `query_why.rs`, `query_show.rs`, `query_card.rs`, `cmd_deps.rs`, `cmd_files.rs`, `cmd_use.rs`, `cmd_doctor.rs`, `doctor_checks.rs`), lifecycle hook executor / built-in `zz-mortis` config writer / bounded `--autounmask-write` loop (`hook_exec/`), parallel repository sync engine, post-sync snapshot diff & `repo.postsync.d` / `postsync.d` runner (`sync/`), `--resume`/`--skipfirst` recovery (`resume.rs`), `--merge=native\|portage`, Portage probe (`PlanSource`), Cordis `weave` wiring, `-pv` flat & `-t`/`--tree` plan renderers (`resolve_out.rs`, `resolve_tree.rs`, `prompt.rs`), zero-flicker DEC 2026 live TTY dashboards. |
 
@@ -54,6 +54,7 @@ flowchart TD
     cli --> merge
     cli --> store
     cli --> plan
+    cli --> pms
     cli --> kernel
 
     exec --> fetch
@@ -101,9 +102,9 @@ and [docs/DESIGN-V05.md](DESIGN-V05.md)):
 | Reactive coeffects | `Capabilities::{provide, inject, optional}`, `CapId`, `Fiber`, `weave` | Typed `TypeId` capability context wired by fibers in `mortis/src/wiring.rs` in deterministic, input-order-independent provider-first order (rejecting missing required providers, duplicates, and cycles up front). Optional capabilities degrade cleanly when absent (`SignatureVerifier`, `EventSink`, `ExecEventSink`, `EmergeLog`, `ActionFetcher`, `WorldTargets`). |
 | Three-role seams | Boundary traits | `PlanSource` (`NativePlanSource` / Portage probe / JSON file), `Resolver` (`mortis-solver::Engine` / mock), `Transport` (`HttpTransport` / mock), `SignatureVerifier` (`PgpVerifier` / mock), `EventSink` & `ExecEventSink` (TTY / plain / NDJSON / silent), `BuildRunner` & `MergeProvider` (`NativeMergeProvider` / `PortageMergeProvider` / mocks), `LifecycleHook` (slim persistent `merge_helper.py` `run-phase` + pure-Rust `phase_env.rs` / `NoopLifecycleHook`), `HostProbe` (`/proc` + `statvfs` / mock). |
 
-## 3. Portage 3.0.83 On-Disk Compatibility Contracts
+## 3. Modern Portage On-Disk Compatibility Contracts
 
-All disk formats and lookup precedence rules mirror Portage 3.0.83:
+All disk formats and lookup precedence rules mirror modern Portage:
 
 - **Configuration & cascading profiles (`mortis-store/src/config/`)**:
   Loads `make.globals`, `repos.conf` (including `auto-sync`, `sync-type`,
@@ -190,7 +191,7 @@ All disk formats and lookup precedence rules mirror Portage 3.0.83:
 - **Resume state (`mortis-merge/src/mtimedb.rs`, re-exported via `mortis_exec::mtimedb`)**:
   Reads and atomically writes `<EROOT>/var/cache/edb/mtimedb` (dot-prefixed
   temp file + `sync_all` + `0644` + best-effort `portage` `fchown` + `rename`)
-  in Portage 3.0.83's exact tab-indented, sorted-key JSON format, preserving
+  in modern Portage's exact tab-indented, sorted-key JSON format, preserving
   non-resume top-level keys (`info`, `ldpath`, `starttime`, `updates`,
   `version`), validating `EROOT`-normalized `[pkg_type, root, cpv, action]`
   `mergelist` 4-tuples, `favorites`, `myopts`, and `binpkgs`, rotating
@@ -357,7 +358,7 @@ fetching, bounded parallel source builds, and strictly serialized merges:
     ELF32/ELF64 `PT_DYNAMIC` `NEEDED.ELF.2` & `ld.so.conf`/`DT_RUNPATH`
     `preserved_libs_registry` tracking (preserving SONAME-only symlinks,
     recording preserved entries under the upgraded package's VDB `CONTENTS` and
-    new `COUNTER`, and pruning unused libs), and Portage 3.0.83 VDB staging
+    new `COUNTER`, and pruning unused libs), and modern Portage VDB staging
     (preserving `build-info/SIZE`, writing individual files + `#format=1`
     `metadata` stamped with `#dir_mtime` after the final directory write).
     Ebuild bash hooks (`pkg_setup`/`pkg_preinst`/`pkg_postinst`/`pkg_prerm`/
@@ -465,7 +466,8 @@ harnesses (`scripts/portage-parity.py`, `scripts/release-smoke.py`):
   --all-targets --locked -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc
   --workspace --no-deps --locked`, `cargo test --workspace --locked`,
   `cargo build --release --locked`, `py_compile` across all Python helpers and
-  scripts, Python unit tests (`test_*.py`), `scripts/check-cooldown.py` (with a
+  scripts, Python unit tests (`test_*.py`), the stdlib architecture & anti-rot
+  gate (`scripts/check-arch.py`), `scripts/check-cooldown.py` (with a
   daily UTC cache bucket so `.cooldown-cache.json` refreshes cleanly across
   runs), and `rustsec/audit-check` advisory scanning against `Cargo.lock`.
 - **`.github/workflows/portage-parity.yml`** (daily `schedule` `0 3 * * *`

@@ -65,7 +65,7 @@ pub fn fast_dep_expr_ok(raw: &str, is_built: bool, valid_flag: &impl Fn(&str) ->
 /// [`crate::DepExpr::validate_eapi`] (for `eapi_num`) and `valid_flag` on
 /// every USE conditional flag are guaranteed to accept `raw`.
 pub fn fast_src_uri_ok(raw: &str, eapi_num: u32, valid_flag: &impl Fn(&str) -> bool) -> bool {
-    if eapi_num > 9 || !raw.is_ascii() {
+    if eapi_num > u32::from(crate::MAX_SUPPORTED_EAPI) || !raw.is_ascii() {
         return false;
     }
     let mut depth: usize = 0;

@@ -1,6 +1,6 @@
 //! Structured `--autounmask*` policy flags and effective-permission evaluation
-//! matching Portage 3.0.83 (`_emerge/create_depgraph_params.py:57-95` and
-//! `_emerge/depgraph.py:7495-7540,10805-10990,11179-11181`).
+//! (`SOLVE-06`, matching Portage `create_depgraph_params` and
+//! `depgraph._display_autounmask`).
 
 use serde::{Deserialize, Serialize};
 
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 /// (`--autounmask=n`, `--autounmask-keep-masks=y`,
 /// `--autounmask-keep-keywords=y`, `--autounmask-use=n`,
 /// `--autounmask-license=n`, `--autounmask-unrestricted-atoms=y`) are enforced
-/// identically to Portage 3.0.83.
+/// identically to modern Portage (`SOLVE-06`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutounmaskPolicy {
     /// `--autounmask[=y|n]`: `Some(false)` disables all autounmask proposals.
@@ -63,7 +63,7 @@ impl AutounmaskPolicy {
         let keep_masks = self.keep_masks == Some(true);
         let keep_keywords = self.keep_keywords == Some(true);
         let raw_allow_license = self.allow_license.unwrap_or(true);
-        // Portage `create_depgraph_params.py:64-68`: explicit
+        // Portage `create_depgraph_params` (`SOLVE-06`): explicit
         // `--binpkg-respect-use=y` disables `--autounmask-use`.
         let raw_allow_use = if binpkg_respect_use == Some(true) {
             false
@@ -96,7 +96,8 @@ pub struct EffectiveAutounmaskPolicy {
     /// Whether `~arch` / `arch` keyword proposals are allowed.
     pub allow_unstable_keywords: bool,
     /// Whether `**` missing/live keyword proposals are allowed (requires BOTH
-    /// `!keep_keywords` and `!keep_masks` per Portage `depgraph.py:7517-7520`).
+    /// `!keep_keywords` and `!keep_masks` per `SOLVE-06` / Portage autounmask
+    /// mask-and-keyword preservation semantics).
     pub allow_missing_keywords: bool,
     /// Whether `package.license` proposals are allowed.
     pub allow_license: bool,

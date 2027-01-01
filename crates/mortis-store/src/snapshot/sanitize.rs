@@ -11,17 +11,22 @@
 //!    cross-root `ROOT != /` fidelity) unless [`SnapshotSanitizeOptions::raw_paths`]
 //!    is explicitly enabled.
 
+#[path = "sanitize_indexes.rs"]
+mod indexes;
 #[path = "sanitize_paths.rs"]
 mod paths;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use crate::config::{PortageConfig, is_subsequence};
+use crate::config::{
+    BinrepoConfig, ConfiguredSet, PackageSets, PortageConfig, PreservedLib, ProfileNode,
+    RepoConfig, RepoProfileRules, RepoUpdates, StaticSetMeta, is_subsequence,
+};
 
+use self::indexes::{sanitize_binpkgs, sanitize_elf, sanitize_repos, sanitize_vdb};
 use self::paths::{
-    PathScrubber, is_non_empty_eprefix, sanitize_path_segment, sanitize_uri_or_local,
-    scrub_pkg_uri_field, unique_slug,
+    PathScrubber, is_non_empty_eprefix, sanitize_path_segment, sanitize_uri_or_local, unique_slug,
 };
 use super::ResolveSnapshot;
 
@@ -48,19 +53,35 @@ pub fn sanitize_snapshot(
     let dynamic_expand = collect_dynamic_use_expand_vars(&out);
     let scrubber = PathScrubber::from_snapshot(&out, opts.raw_paths);
 
-    sanitize_config(&mut out.config, &dynamic_expand, &scrubber, opts.raw_paths);
-    sanitize_repos(&mut out.repos, &scrubber, opts.raw_paths);
-    sanitize_vdb(&mut out.vdb, &scrubber, opts.raw_paths);
-    if let Some(broot_vdb) = out.broot_vdb.as_mut() {
+    let ResolveSnapshot {
+        // Wire schema version integer; passthrough.
+        schema_version: _,
+        config,
+        repos,
+        vdb,
+        broot_vdb,
+        binpkgs,
+        // SHA-256 hex digests keyed by `(Cpv, main_slot)`; passthrough.
+        user_patch_digests: _,
+        expanded_sets,
+        elf_linkage,
+        // Gentoo category names (`dev-libs`, etc.); passthrough.
+        configured_categories: _,
+    } = &mut out;
+
+    sanitize_config(config, &dynamic_expand, &scrubber, opts.raw_paths);
+    sanitize_repos(repos, &scrubber, opts.raw_paths);
+    sanitize_vdb(vdb, &scrubber, opts.raw_paths);
+    if let Some(broot_vdb) = broot_vdb.as_mut() {
         sanitize_vdb(broot_vdb, &scrubber, opts.raw_paths);
     }
-    sanitize_binpkgs(&mut out.binpkgs, &dynamic_expand, &scrubber, opts.raw_paths);
-    for atoms in out.expanded_sets.values_mut() {
+    sanitize_binpkgs(binpkgs, &dynamic_expand, &scrubber, opts.raw_paths);
+    for atoms in expanded_sets.values_mut() {
         for atom in atoms {
             *atom = scrubber.scrub_text(atom);
         }
     }
-    if let Some(elf) = out.elf_linkage.as_mut() {
+    if let Some(elf) = elf_linkage.as_mut() {
         sanitize_elf(elf, &scrubber);
     }
 
@@ -73,50 +94,77 @@ fn sanitize_config(
     scrubber: &PathScrubber,
     raw_paths: bool,
 ) {
+    let PortageConfig {
+        config_root,
+        root,
+        broot,
+        eprefix,
+        // Logical repository identifier; passthrough.
+        main_repo: _,
+        repos,
+        binrepos,
+        make_globals,
+        make_conf,
+        env_overrides,
+        vars,
+        profiles,
+        repo_rules,
+        // PMS atom/token rules (no URLs or host paths; env file contents filtered via `env_files`).
+        user_package_use: _,
+        user_package_mask: _,
+        user_package_unmask: _,
+        user_package_keywords: _,
+        user_package_license: _,
+        user_package_properties: _,
+        user_package_accept_restrict: _,
+        user_package_env: _,
+        env_files,
+        env_file_chains,
+        // Portage variable names, CPVs, and license group names; passthrough.
+        profile_only_vars: _,
+        package_provided: _,
+        license_groups: _,
+        thirdparty_mirrors,
+        custom_mirrors,
+        local_mirrors,
+        gentoo_mirrors,
+        distdir,
+        ro_distdirs,
+        pkgdir,
+        gpg_dir,
+        // Portage feature tokens; passthrough.
+        features: _,
+        emerge_default_opts,
+        sets,
+        updates,
+        repo_updates,
+        warnings,
+    } = cfg;
+
     // 1. Never serialize GnuPG dirs.
-    cfg.gpg_dir = None;
+    *gpg_dir = None;
 
     // 2. Sanitize repos (URLs, OpenPGP key path, sync_user, location).
     // Phase 1 never executes sync, so clear all sync extra opts fail-closed.
     let mut used_repo_slugs = BTreeSet::new();
-    for (idx, repo) in cfg.repos.iter_mut().enumerate() {
-        let slug = unique_slug(&repo.name, idx, &mut used_repo_slugs);
-        repo.sync_openpgp_key_path = None;
-        repo.sync_user = None;
-        if let Some(uri) = repo.sync_uri.as_mut() {
-            *uri = sanitize_uri_or_local(uri, &format!("repo-{slug}"), scrubber, raw_paths);
-        }
-        repo.sync_rsync_extra_opts.clear();
-        repo.sync_git_clone_extra_opts.clear();
-        repo.sync_git_pull_extra_opts.clear();
-        if !raw_paths {
-            repo.location = PathBuf::from(format!("/repos/{slug}"));
-        }
+    for (idx, repo) in repos.iter_mut().enumerate() {
+        sanitize_repo_config(repo, idx, &mut used_repo_slugs, scrubber, raw_paths);
     }
 
     // 3. Sanitize binrepos (URLs + optional local cache path).
     let mut used_binrepo_slugs = BTreeSet::new();
-    for (idx, br) in cfg.binrepos.iter_mut().enumerate() {
-        let slug = unique_slug(&br.name, idx, &mut used_binrepo_slugs);
-        br.sync_uri = sanitize_uri_or_local(
-            &br.sync_uri,
-            &format!("binrepo-{slug}"),
-            scrubber,
-            raw_paths,
-        );
-        if !raw_paths && br.location.is_some() {
-            br.location = Some(PathBuf::from(format!("/binhosts/{slug}")));
-        }
+    for (idx, br) in binrepos.iter_mut().enumerate() {
+        sanitize_binrepo_config(br, idx, &mut used_binrepo_slugs, scrubber, raw_paths);
     }
 
     // 4. Redact URLs and local `file://` / bare paths across all mirror lists.
-    for (idx, url) in cfg.gentoo_mirrors.iter_mut().enumerate() {
+    for (idx, url) in gentoo_mirrors.iter_mut().enumerate() {
         *url = sanitize_uri_or_local(url, &format!("gentoo-mirror-{idx}"), scrubber, raw_paths);
     }
-    for (idx, url) in cfg.local_mirrors.iter_mut().enumerate() {
+    for (idx, url) in local_mirrors.iter_mut().enumerate() {
         *url = sanitize_uri_or_local(url, &format!("local-mirror-{idx}"), scrubber, raw_paths);
     }
-    for (name, urls) in &mut cfg.custom_mirrors {
+    for (name, urls) in custom_mirrors {
         let safe_name = sanitize_path_segment(name);
         for (idx, url) in urls.iter_mut().enumerate() {
             *url = sanitize_uri_or_local(
@@ -127,7 +175,7 @@ fn sanitize_config(
             );
         }
     }
-    for (name, urls) in &mut cfg.thirdparty_mirrors {
+    for (name, urls) in thirdparty_mirrors {
         let safe_name = sanitize_path_segment(name);
         for (idx, url) in urls.iter_mut().enumerate() {
             *url = sanitize_uri_or_local(
@@ -140,95 +188,306 @@ fn sanitize_config(
     }
 
     // 5. Fail-closed allowlist filtering across all config variable maps.
-    filter_var_map(&mut cfg.make_globals, dynamic_expand, scrubber, raw_paths);
-    filter_var_map(&mut cfg.make_conf, dynamic_expand, scrubber, raw_paths);
-    filter_var_map(&mut cfg.env_overrides, dynamic_expand, scrubber, raw_paths);
-    filter_var_map(&mut cfg.vars, dynamic_expand, scrubber, raw_paths);
-    for env_map in cfg.env_files.values_mut() {
+    filter_var_map(make_globals, dynamic_expand, scrubber, raw_paths);
+    filter_var_map(make_conf, dynamic_expand, scrubber, raw_paths);
+    filter_var_map(env_overrides, dynamic_expand, scrubber, raw_paths);
+    filter_var_map(vars, dynamic_expand, scrubber, raw_paths);
+    for env_map in env_files.values_mut() {
         filter_var_map(env_map, dynamic_expand, scrubber, raw_paths);
     }
-    for chain_maps in cfg.env_file_chains.values_mut() {
+    for chain_maps in env_file_chains.values_mut() {
         for env_map in chain_maps {
             filter_var_map(env_map, dynamic_expand, scrubber, raw_paths);
         }
     }
-    let differing_chains: Vec<Vec<String>> = cfg
-        .env_file_chains
+    let differing_chains: Vec<Vec<String>> = env_file_chains
         .iter()
         .filter_map(|(files, maps)| {
             let standalone: Vec<BTreeMap<String, String>> = files
                 .iter()
-                .filter_map(|f| cfg.env_files.get(f).cloned())
+                .filter_map(|f| env_files.get(f).cloned())
                 .collect();
             (*maps != standalone).then(|| files.clone())
         })
         .collect();
-    cfg.env_file_chains.retain(|files, _| {
+    env_file_chains.retain(|files, _| {
         differing_chains
             .iter()
             .any(|k| k == files || is_subsequence(k, files))
     });
-    for (idx, profile) in cfg.profiles.iter_mut().enumerate() {
-        filter_var_map(
-            &mut profile.make_defaults,
-            dynamic_expand,
-            scrubber,
-            raw_paths,
-        );
-        if !raw_paths {
-            profile.path = PathBuf::from(format!("/profiles/{idx}"));
-        }
+    for (idx, profile) in profiles.iter_mut().enumerate() {
+        sanitize_profile_node(profile, idx, dynamic_expand, scrubber, raw_paths);
     }
-    for rule in &mut cfg.repo_rules {
-        filter_var_map(&mut rule.make_defaults, dynamic_expand, scrubber, raw_paths);
+    for rule in repo_rules {
+        sanitize_repo_profile_rules(rule, dynamic_expand, scrubber, raw_paths);
     }
-    for tok in &mut cfg.emerge_default_opts {
+    for tok in emerge_default_opts {
         *tok = scrubber.scrub_text(tok);
     }
 
     // 6. Normalize host-local root/storage/set paths when `!raw_paths`.
     if !raw_paths {
-        cfg.config_root = PathBuf::from("/");
-        cfg.root = PathBuf::from(scrubber.logical_root);
-        cfg.broot = cfg.broot.as_ref().map(|_| scrubber.logical_broot.clone());
-        if is_non_empty_eprefix(&cfg.eprefix) {
-            cfg.eprefix = scrubber.logical_eprefix.to_owned();
+        *config_root = PathBuf::from("/");
+        *root = PathBuf::from(scrubber.logical_root);
+        *broot = broot.as_ref().map(|_| scrubber.logical_broot.clone());
+        if is_non_empty_eprefix(eprefix) {
+            *eprefix = scrubber.logical_eprefix.to_owned();
         } else {
-            cfg.eprefix.clear();
+            eprefix.clear();
         }
-        cfg.distdir = PathBuf::from("/distfiles");
-        cfg.pkgdir = PathBuf::from("/binpkgs");
-        cfg.ro_distdirs = (0..cfg.ro_distdirs.len())
+        *distdir = PathBuf::from("/distfiles");
+        *pkgdir = PathBuf::from("/binpkgs");
+        *ro_distdirs = (0..ro_distdirs.len())
             .map(|i| PathBuf::from(format!("/ro-distfiles/{i}")))
             .collect();
-        for (name, meta) in &mut cfg.sets.custom_set_meta {
-            let safe = sanitize_path_segment(name);
-            meta.path = PathBuf::from(format!("/etc/portage/sets/{safe}"));
-        }
     }
 
     // 7. Scrub embedded URLs and leaked host path prefixes from sets & warnings.
+    sanitize_package_sets(sets, scrubber, raw_paths);
+    sanitize_repo_updates(updates);
+    for u in repo_updates.values_mut() {
+        sanitize_repo_updates(u);
+    }
+    for w in warnings {
+        *w = scrubber.scrub_text(w);
+    }
+}
+
+fn sanitize_repo_config(
+    repo: &mut RepoConfig,
+    idx: usize,
+    used_repo_slugs: &mut BTreeSet<String>,
+    scrubber: &PathScrubber,
+    raw_paths: bool,
+) {
+    let RepoConfig {
+        name,
+        location,
+        // Pure repo metadata/policy flags (no URLs, credentials, or host paths); passthrough.
+        priority: _,
+        masters: _,
+        eclass_overrides: _,
+        aliases: _,
+        cache_formats: _,
+        auto_sync: _,
+        profile_formats: _,
+        profile_eapi_when_unspecified: _,
+        eapis_banned: _,
+        sync_type: _,
+        sync_uri,
+        sync_depth: _,
+        clone_depth: _,
+        sync_git_verify_commit_signature: _,
+        sync_openpgp_key_path,
+        sync_rsync_verify_metamanifest: _,
+        sync_rsync_extra_opts,
+        sync_git_clone_extra_opts,
+        sync_git_pull_extra_opts,
+        sync_user,
+        volatile: _,
+        sync_hooks_only_on_change: _,
+        usepkg_exclude: _,
+        usepkg_include: _,
+    } = repo;
+
+    let slug = unique_slug(name, idx, used_repo_slugs);
+    *sync_openpgp_key_path = None;
+    *sync_user = None;
+    if let Some(uri) = sync_uri.as_mut() {
+        *uri = sanitize_uri_or_local(uri, &format!("repo-{slug}"), scrubber, raw_paths);
+    }
+    sync_rsync_extra_opts.clear();
+    sync_git_clone_extra_opts.clear();
+    sync_git_pull_extra_opts.clear();
+    if !raw_paths {
+        *location = PathBuf::from(format!("/repos/{slug}"));
+    }
+}
+
+fn sanitize_binrepo_config(
+    br: &mut BinrepoConfig,
+    idx: usize,
+    used_binrepo_slugs: &mut BTreeSet<String>,
+    scrubber: &PathScrubber,
+    raw_paths: bool,
+) {
+    let BinrepoConfig {
+        name,
+        sync_uri,
+        location,
+        // Priority, signature policy, freeze toggle, and atom filters; passthrough.
+        priority: _,
+        verify_signature: _,
+        frozen: _,
+        getbinpkg_exclude: _,
+        getbinpkg_include: _,
+    } = br;
+
+    let slug = unique_slug(name, idx, used_binrepo_slugs);
+    *sync_uri = sanitize_uri_or_local(sync_uri, &format!("binrepo-{slug}"), scrubber, raw_paths);
+    if !raw_paths && location.is_some() {
+        *location = Some(PathBuf::from(format!("/binhosts/{slug}")));
+    }
+}
+
+fn sanitize_profile_node(
+    profile: &mut ProfileNode,
+    idx: usize,
+    dynamic_expand: &BTreeSet<String>,
+    scrubber: &PathScrubber,
+    raw_paths: bool,
+) {
+    let ProfileNode {
+        path,
+        // PMS profile metadata & atom/USE rules (no URLs or host paths); passthrough.
+        eapi: _,
+        repo: _,
+        profile_formats: _,
+        allow_repo_deps: _,
+        allow_build_id: _,
+        is_user_profile: _,
+        user_config: _,
+        make_defaults,
+        packages: _,
+        package_provided: _,
+        package_mask: _,
+        package_unmask: _,
+        package_use: _,
+        use_stable: _,
+        package_use_stable: _,
+        package_use_mask: _,
+        package_use_force: _,
+        package_use_stable_mask: _,
+        package_use_stable_force: _,
+        package_keywords: _,
+        package_accept_keywords: _,
+        package_license: _,
+        use_mask: _,
+        use_force: _,
+        use_stable_mask: _,
+        use_stable_force: _,
+    } = profile;
+
+    filter_var_map(make_defaults, dynamic_expand, scrubber, raw_paths);
+    if !raw_paths {
+        *path = PathBuf::from(format!("/profiles/{idx}"));
+    }
+}
+
+fn sanitize_repo_profile_rules(
+    rule: &mut RepoProfileRules,
+    dynamic_expand: &BTreeSet<String>,
+    scrubber: &PathScrubber,
+    raw_paths: bool,
+) {
+    let RepoProfileRules {
+        // Repo profile metadata & atom/USE rules; passthrough.
+        repo: _,
+        eapi: _,
+        allow_repo_deps: _,
+        allow_build_id: _,
+        make_defaults,
+        package_mask: _,
+        package_unmask: _,
+        use_mask: _,
+        use_force: _,
+        use_stable_mask: _,
+        use_stable_force: _,
+        package_use: _,
+        use_stable: _,
+        package_use_stable: _,
+        package_use_mask: _,
+        package_use_force: _,
+        package_use_stable_mask: _,
+        package_use_stable_force: _,
+    } = rule;
+
+    filter_var_map(make_defaults, dynamic_expand, scrubber, raw_paths);
+}
+
+fn sanitize_package_sets(sets: &mut PackageSets, scrubber: &PathScrubber, raw_paths: bool) {
     // Raw `sets_conf` is unused in Phase 1; configured/multiset `fields` keep
     // strictly Phase-1 pure-evaluation keys (fail-closed against plugin secrets
     // and private host paths).
-    for entry in &mut cfg.sets.preserved_rebuild {
-        for p in &mut entry.paths {
-            *p = scrubber.scrub_text(p);
+    let PackageSets {
+        // Package atoms & set names; passthrough.
+        system: _,
+        profile: _,
+        selected: _,
+        selected_packages: _,
+        world_sets: _,
+        world_sets_atoms: _,
+        preserved_rebuild,
+        preserved_rebuild_error,
+        // Static set atoms; passthrough.
+        custom: _,
+        custom_set_meta,
+        sets_conf,
+        configured_sets,
+        multiset_configs,
+    } = sets;
+
+    if !raw_paths {
+        for (name, meta) in custom_set_meta {
+            sanitize_static_set_meta(name, meta, raw_paths);
         }
     }
-    if let Some(err) = cfg.sets.preserved_rebuild_error.as_mut() {
+    for entry in preserved_rebuild {
+        sanitize_preserved_lib(entry, scrubber);
+    }
+    if let Some(err) = preserved_rebuild_error.as_mut() {
         *err = scrubber.scrub_text(err);
     }
-    cfg.sets.sets_conf.clear();
-    for cs in cfg.sets.configured_sets.values_mut() {
-        sanitize_set_fields(&mut cs.fields, scrubber);
+    sets_conf.clear();
+    for cs in configured_sets.values_mut() {
+        sanitize_configured_set(cs, scrubber);
     }
-    for ms in cfg.sets.multiset_configs.values_mut() {
-        sanitize_set_fields(&mut ms.fields, scrubber);
+    for ms in multiset_configs.values_mut() {
+        sanitize_configured_set(ms, scrubber);
     }
-    for w in &mut cfg.warnings {
-        *w = scrubber.scrub_text(w);
+}
+
+fn sanitize_preserved_lib(entry: &mut PreservedLib, scrubber: &PathScrubber) {
+    let PreservedLib {
+        // `cat/pkg:slot`, CPV, and VDB counter; passthrough.
+        key: _,
+        cpv: _,
+        counter: _,
+        paths,
+    } = entry;
+    for p in paths {
+        *p = scrubber.scrub_text(p);
     }
+}
+
+fn sanitize_static_set_meta(name: &str, meta: &mut StaticSetMeta, raw_paths: bool) {
+    let StaticSetMeta {
+        path,
+        // Set flags & originating section name; passthrough.
+        greedy: _,
+        world_candidate: _,
+        creator: _,
+    } = meta;
+    if !raw_paths {
+        let safe = sanitize_path_segment(name);
+        *path = PathBuf::from(format!("/etc/portage/sets/{safe}"));
+    }
+}
+
+fn sanitize_configured_set(set: &mut ConfiguredSet, scrubber: &PathScrubber) {
+    let ConfiguredSet {
+        // Portage set class identifier; passthrough.
+        class: _,
+        fields,
+    } = set;
+    sanitize_set_fields(fields, scrubber);
+}
+
+fn sanitize_repo_updates(updates: &mut RepoUpdates) {
+    let RepoUpdates {
+        // Parsed PMS `move`/`slotmove` directives (`Cpn`/`DepAtom`/`Slot`); passthrough.
+        entries: _,
+    } = updates;
 }
 
 fn sanitize_set_fields(fields: &mut BTreeMap<String, String>, scrubber: &PathScrubber) {
@@ -257,111 +516,6 @@ fn is_allowlisted_set_field(key: &str) -> bool {
             | "multiset"
             | "name"
     )
-}
-
-fn sanitize_repos(repos: &mut crate::cache::RepoIndex, scrubber: &PathScrubber, raw_paths: bool) {
-    for pkg in &mut repos.packages {
-        scrub_pkg_uri_field(&mut pkg.src_uri, scrubber, raw_paths);
-        scrub_pkg_uri_field(&mut pkg.homepage, scrubber, raw_paths);
-    }
-    if !raw_paths {
-        for items in repos.uncached_by_cpn.values_mut() {
-            for item in items {
-                let logical_loc = scrubber.repo_location(&item.repo).unwrap_or_else(|| {
-                    PathBuf::from(format!("/repos/{}", sanitize_path_segment(&item.repo)))
-                });
-                item.ebuild_path = logical_loc
-                    .join(&item.cpv.category)
-                    .join(&item.cpv.package)
-                    .join(format!("{}.ebuild", item.cpv.pf()));
-                item.repo_location = logical_loc;
-            }
-        }
-    }
-    for w in &mut repos.warnings {
-        *w = scrubber.scrub_text(w);
-    }
-}
-
-fn sanitize_vdb(vdb: &mut crate::vdb::VdbIndex, scrubber: &PathScrubber, raw_paths: bool) {
-    for pkg in &mut vdb.packages {
-        scrub_pkg_uri_field(&mut pkg.homepage, scrubber, raw_paths);
-    }
-    for w in &mut vdb.warnings {
-        *w = scrubber.scrub_text(w);
-    }
-}
-
-fn sanitize_binpkgs(
-    binpkgs: &mut crate::packages::BinpkgIndex,
-    dynamic_expand: &BTreeSet<String>,
-    scrubber: &PathScrubber,
-    raw_paths: bool,
-) {
-    for (idx, pkg) in binpkgs.packages.iter_mut().enumerate() {
-        if let Some(uri) = pkg.base_uri.as_mut() {
-            let slug = pkg
-                .binhost
-                .as_deref()
-                .map(|h| format!("binrepo-{}", sanitize_path_segment(h)))
-                .unwrap_or_else(|| format!("binpkg-{idx}"));
-            *uri = sanitize_uri_or_local(uri, &slug, scrubber, raw_paths);
-        }
-        if !raw_paths && pkg.path.is_absolute() {
-            let scrubbed = scrubber.scrub_text(&pkg.path.to_string_lossy());
-            let candidate = PathBuf::from(&scrubbed);
-            if candidate == pkg.path {
-                // Unknown absolute host path: fall back to logical `/binpkgs/<file>`.
-                let fname = pkg
-                    .path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("pkg.gpkg.tar");
-                pkg.path = PathBuf::from(format!("/binpkgs/{fname}"));
-            } else {
-                pkg.path = candidate;
-            }
-        }
-    }
-    filter_var_map(
-        &mut binpkgs.propagated_header,
-        dynamic_expand,
-        scrubber,
-        raw_paths,
-    );
-    for w in &mut binpkgs.warnings {
-        *w = scrubber.scrub_text(w);
-    }
-}
-
-fn sanitize_elf(elf: &mut super::elf::ElfLinkageSnapshot, scrubber: &PathScrubber) {
-    for pkg in &mut elf.packages {
-        for entry in &mut pkg.needed_entries {
-            entry.filename = scrubber.scrub_text(&entry.filename);
-            for rp in &mut entry.runpaths {
-                *rp = scrubber.scrub_text(rp);
-            }
-        }
-    }
-    for d in &mut elf.default_lib_dirs {
-        *d = scrubber.scrub_text(d);
-    }
-    let old_map = std::mem::take(&mut elf.canonical_dirs);
-    for (k, v) in old_map {
-        let sk = scrubber.scrub_text(&k);
-        let sv = scrubber.scrub_text(&v);
-        if sk != sv {
-            elf.canonical_dirs.insert(sk, sv);
-        }
-    }
-    for target in &mut elf.preserved_libs {
-        target.dir = scrubber.scrub_text(&target.dir);
-    }
-    let old_objs = std::mem::take(&mut elf.preserved_obj_paths);
-    elf.preserved_obj_paths = old_objs
-        .into_iter()
-        .map(|p| scrubber.scrub_text(&p))
-        .collect();
 }
 
 fn collect_dynamic_use_expand_vars(snap: &ResolveSnapshot) -> BTreeSet<String> {

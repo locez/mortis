@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use lexopt::prelude::*;
 use mortis_plan::{ExecOptions, ResolveRequest};
 
-use crate::flag_spec::apply::{CliApplyState, CliBinpkgState, apply_cli_binding};
+use crate::flag_spec::apply::{BinpkgState, CliApplyState, apply_cli_binding};
 use crate::flag_spec::{self, FETCH, RESOLVE, UPGRADE, WEAVE};
 
 use super::*;
@@ -78,7 +78,7 @@ pub(crate) fn parse_solver_tokens(
     let mut merge_backend = MergeBackend::default();
     let mut explicit = ExplicitFlags::default();
     let mut autounmask = AutounmaskOptions::default();
-    let mut binpkg = CliBinpkgState::default();
+    let mut binpkg = BinpkgState::default();
     let mut no_hooks = false;
     let mut sync = false;
     let mut tree = false;
@@ -212,6 +212,9 @@ pub(crate) fn parse_solver_tokens(
         }
     }
 
+    if binpkg.any_set() {
+        explicit.binpkg_cli = Some(binpkg);
+    }
     binpkg.finalize(&mut req);
 
     if skipfirst && !resume {

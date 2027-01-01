@@ -127,153 +127,119 @@ pub(crate) enum ResumePolicy {
     Persist(MyoptFormat),
 }
 
-/// Snapshot of explicit CLI binpkg negations shared by `default_opts` and
-/// `resume_opts` so `--usepkg=n` blocks inherited/restored `-g`/`-K`/`-G` and
-/// `--getbinpkg=n` blocks inherited/restored `-G`.
-#[derive(Clone, Copy)]
-pub(crate) struct BinpkgLocks {
-    pub(crate) no_usepkg: bool,
-    pub(crate) no_getbinpkg: bool,
-    pub(crate) no_usepkgonly: bool,
-    pub(crate) no_getbinpkgonly: bool,
+/// Unified 4-flag binary-package accumulator shared across CLI parsing
+/// (`args_solver`), `EMERGE_DEFAULT_OPTS` (`default_opts`), and
+/// `mtimedb["resume"]["myopts"]` restoration (`resume_opts`) (PAR-12 & H5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct BinpkgState {
+    usepkg: Option<bool>,
+    getbinpkg: Option<bool>,
+    usepkgonly: Option<bool>,
+    getbinpkgonly: Option<bool>,
 }
 
-impl BinpkgLocks {
-    pub(crate) fn from_state(req: &ResolveRequest, explicit: &ExplicitFlags) -> Self {
-        Self {
-            no_usepkg: explicit.usepkg && !req.binpkg.usepkg,
-            no_getbinpkg: explicit.getbinpkg && !req.binpkg.getbinpkg,
-            no_usepkgonly: explicit.usepkgonly && !req.binpkg.usepkgonly,
-            no_getbinpkgonly: explicit.getbinpkgonly
-                && !req.binpkg.getbinpkg
-                && !req.binpkg.usepkgonly,
-        }
-    }
-}
-
-/// Applies an inherited (`EMERGE_DEFAULT_OPTS`) or restored (`mtimedb myopts`)
-/// binpkg flag respecting explicit CLI locks.
-pub(crate) fn apply_inherited_binpkg(
-    flag: BinpkgFlag,
-    on: bool,
-    req: &mut ResolveRequest,
-    explicit: &ExplicitFlags,
-    locks: BinpkgLocks,
-) {
-    match flag {
-        BinpkgFlag::Usepkg => {
-            if !explicit.usepkg {
-                req.binpkg.usepkg = on;
-                if !on {
-                    if !explicit.getbinpkg {
-                        req.binpkg.getbinpkg = false;
-                    }
-                    if !explicit.usepkgonly {
-                        req.binpkg.usepkgonly = false;
-                    }
-                }
-            }
-        }
-        BinpkgFlag::Getbinpkg => {
-            if !on {
-                if !explicit.getbinpkg && !explicit.getbinpkgonly {
-                    req.binpkg.getbinpkg = false;
-                    req.binpkg.no_getbinpkg = true;
-                }
-                return;
-            }
-            if locks.no_usepkg || locks.no_getbinpkgonly {
-                return;
-            }
-            if !explicit.getbinpkg && !explicit.getbinpkgonly {
-                req.binpkg.getbinpkg = true;
-                req.binpkg.no_getbinpkg = false;
-            }
-            if !explicit.usepkg && !explicit.getbinpkgonly {
-                req.binpkg.usepkg = true;
-            }
-        }
-        BinpkgFlag::Usepkgonly => {
-            if locks.no_usepkg || locks.no_usepkgonly || locks.no_getbinpkgonly {
-                return;
-            }
-            if !explicit.usepkgonly && !explicit.getbinpkgonly {
-                req.binpkg.usepkgonly = on;
-            }
-            if on && !explicit.usepkg && !explicit.getbinpkgonly {
-                req.binpkg.usepkg = true;
-            }
-        }
-        BinpkgFlag::Getbinpkgonly => {
-            if locks.no_usepkg
-                || locks.no_getbinpkg
-                || locks.no_usepkgonly
-                || locks.no_getbinpkgonly
-            {
-                return;
-            }
-            if !explicit.usepkgonly && !explicit.getbinpkgonly {
-                req.binpkg.usepkgonly = on;
-            }
-            if !explicit.getbinpkg && !explicit.getbinpkgonly {
-                req.binpkg.getbinpkg = on;
-                if on {
-                    req.binpkg.no_getbinpkg = false;
-                }
-            }
-            if on && !explicit.usepkg && !explicit.getbinpkgonly {
-                req.binpkg.usepkg = true;
-            }
-        }
-    }
-}
-
-/// Intermediate CLI binpkg flags finalized after parsing all tokens (PAR-12 & H5).
-#[derive(Default)]
-pub(crate) struct CliBinpkgState {
-    usepkg: bool,
-    getbinpkg: bool,
-    getbinpkg_negated: bool,
-    usepkgonly: bool,
-    getbinpkgonly: bool,
-}
-
-impl CliBinpkgState {
-    pub(crate) fn apply(&mut self, flag: BinpkgFlag, on: bool, explicit: &mut ExplicitFlags) {
+impl BinpkgState {
+    /// Applies one ordered binpkg flag token (CLI or `EMERGE_DEFAULT_OPTS`).
+    pub(crate) fn apply(&mut self, flag: BinpkgFlag, on: bool) {
         match flag {
             BinpkgFlag::Usepkg => {
-                self.usepkg = on;
+                self.usepkg = Some(on);
                 if !on {
-                    self.getbinpkg = false;
-                    self.usepkgonly = false;
-                    self.getbinpkgonly = false;
+                    if self.getbinpkg == Some(true) {
+                        self.getbinpkg = None;
+                    }
+                    if self.usepkgonly == Some(true) {
+                        self.usepkgonly = None;
+                    }
+                    if self.getbinpkgonly == Some(true) {
+                        self.getbinpkgonly = None;
+                    }
                 }
-                explicit.usepkg = true;
             }
             BinpkgFlag::Getbinpkg => {
-                self.getbinpkg = on;
-                self.getbinpkg_negated = !on;
-                if !on {
-                    self.getbinpkgonly = false;
+                self.getbinpkg = Some(on);
+                if !on && self.getbinpkgonly == Some(true) {
+                    self.getbinpkgonly = None;
                 }
-                explicit.getbinpkg = true;
             }
-            BinpkgFlag::Usepkgonly => {
-                self.usepkgonly = on;
-                explicit.usepkgonly = true;
+            BinpkgFlag::Usepkgonly => self.usepkgonly = Some(on),
+            BinpkgFlag::Getbinpkgonly => self.getbinpkgonly = Some(on),
+        }
+    }
+
+    /// Applies one CLI binpkg flag token and marks its explicit-override bit.
+    pub(crate) fn apply_cli(&mut self, flag: BinpkgFlag, on: bool, explicit: &mut ExplicitFlags) {
+        self.apply(flag, on);
+        match flag {
+            BinpkgFlag::Usepkg => explicit.usepkg = true,
+            BinpkgFlag::Getbinpkg => explicit.getbinpkg = true,
+            BinpkgFlag::Usepkgonly => explicit.usepkgonly = true,
+            BinpkgFlag::Getbinpkgonly => explicit.getbinpkgonly = true,
+        }
+    }
+
+    /// Records one unordered `mtimedb["resume"]["myopts"]` flag entry without
+    /// order-dependent cross-flag clearing.
+    pub(crate) fn set_raw(&mut self, flag: BinpkgFlag, on: bool) {
+        match flag {
+            BinpkgFlag::Usepkg => self.usepkg = Some(on),
+            BinpkgFlag::Getbinpkg => self.getbinpkg = Some(on),
+            BinpkgFlag::Usepkgonly => self.usepkgonly = Some(on),
+            BinpkgFlag::Getbinpkgonly => self.getbinpkgonly = Some(on),
+        }
+    }
+
+    pub(crate) const fn any_set(self) -> bool {
+        self.usepkg.is_some()
+            || self.getbinpkg.is_some()
+            || self.usepkgonly.is_some()
+            || self.getbinpkgonly.is_some()
+    }
+
+    /// Overlays a higher-precedence layer (`higher`) onto `self`, applying
+    /// negations before positive overrides so e.g. `--usepkg=n -g` clears
+    /// lower `-K`/`-G` and enables `-g`, while `--getbinpkgonly=n` preserves
+    /// independent lower `-g`/`-K`.
+    pub(crate) fn overlay(&mut self, higher: Self) {
+        let entries = [
+            (BinpkgFlag::Usepkg, higher.usepkg),
+            (BinpkgFlag::Getbinpkg, higher.getbinpkg),
+            (BinpkgFlag::Usepkgonly, higher.usepkgonly),
+            (BinpkgFlag::Getbinpkgonly, higher.getbinpkgonly),
+        ];
+        for (flag, val) in entries {
+            if val == Some(false) {
+                self.apply(flag, false);
             }
-            BinpkgFlag::Getbinpkgonly => {
-                self.getbinpkgonly = on;
-                explicit.getbinpkgonly = true;
+        }
+        for (flag, val) in entries {
+            if val == Some(true) {
+                self.apply(flag, true);
             }
         }
     }
 
+    /// Derives a fallback CLI [`BinpkgState`] from `(req, explicit)` when
+    /// `explicit.binpkg_cli` was not populated by `args_solver`.
+    pub(crate) fn from_explicit_fallback(req: &ResolveRequest, explicit: &ExplicitFlags) -> Self {
+        Self {
+            usepkg: explicit.usepkg.then_some(req.binpkg.usepkg),
+            getbinpkg: explicit.getbinpkg.then_some(req.binpkg.getbinpkg),
+            usepkgonly: explicit.usepkgonly.then_some(req.binpkg.usepkgonly),
+            getbinpkgonly: explicit
+                .getbinpkgonly
+                .then_some(req.binpkg.getbinpkg && req.binpkg.usepkgonly),
+        }
+    }
+
+    /// Derives final `req.binpkg` fields from the accumulated 4-flag state.
     pub(crate) fn finalize(self, req: &mut ResolveRequest) {
-        req.binpkg.getbinpkg = self.getbinpkg || self.getbinpkgonly;
-        req.binpkg.usepkgonly = self.usepkgonly || self.getbinpkgonly;
-        req.binpkg.usepkg = self.usepkg || req.binpkg.getbinpkg || req.binpkg.usepkgonly;
-        req.binpkg.no_getbinpkg = self.getbinpkg_negated && !req.binpkg.getbinpkg;
+        let g_only = self.getbinpkgonly == Some(true);
+        req.binpkg.getbinpkg = self.getbinpkg == Some(true) || g_only;
+        req.binpkg.usepkgonly = self.usepkgonly == Some(true) || g_only;
+        req.binpkg.usepkg =
+            self.usepkg == Some(true) || req.binpkg.getbinpkg || req.binpkg.usepkgonly;
+        req.binpkg.no_getbinpkg = self.getbinpkg == Some(false) && !req.binpkg.getbinpkg;
     }
 }
 
@@ -284,7 +250,7 @@ pub(crate) struct CliApplyState<'a> {
     pub(crate) exec: &'a mut ExecOptions,
     pub(crate) autounmask: &'a mut AutounmaskOptions,
     pub(crate) explicit: &'a mut ExplicitFlags,
-    pub(crate) binpkg: &'a mut CliBinpkgState,
+    pub(crate) binpkg: &'a mut BinpkgState,
     pub(crate) pretend: &'a mut bool,
     pub(crate) ask: &'a mut bool,
     pub(crate) tree: &'a mut bool,
@@ -334,7 +300,7 @@ pub(crate) fn apply_cli_binding(
         }
         OptBinding::Binpkg(bf) => {
             let on = parse_cli_bool(spec, is_short, parser)?;
-            st.binpkg.apply(bf, on, st.explicit);
+            st.binpkg.apply_cli(bf, on, st.explicit);
         }
         OptBinding::Deep => {
             (st.req.upgrade.deep, st.req.upgrade.deep_limit) = opt_deep(parser, !is_short)?;
@@ -500,14 +466,15 @@ pub(crate) fn encode_myopt(
 }
 
 /// Restores one non-ephemeral `mtimedb["myopts"]` entry onto `req`/`exec` where
-/// `!explicit.*`.
+/// `!explicit.*`, collecting binpkg entries into `saved_binpkg` for unified
+/// 4-flag derivation after all keys are read.
 pub(crate) fn restore_myopt(
     binding: OptBinding,
     val: &Value,
     req: &mut ResolveRequest,
     exec: &mut ExecOptions,
     explicit: &ExplicitFlags,
-    locks: BinpkgLocks,
+    saved_binpkg: &mut BinpkgState,
 ) {
     match binding {
         OptBinding::ReqBool(l) => {
@@ -531,7 +498,7 @@ pub(crate) fn restore_myopt(
         }
         OptBinding::Binpkg(bf) => {
             if let Some(on) = parse_json_bool(val) {
-                apply_inherited_binpkg(bf, on, req, explicit, locks);
+                saved_binpkg.set_raw(bf, on);
             }
         }
         OptBinding::Deep => {
@@ -653,15 +620,18 @@ mod tests {
             spec.long
         );
         let empty = ExplicitFlags::default();
-        let locks = BinpkgLocks::from_state(&dst_req, &empty);
+        let mut saved_binpkg = BinpkgState::default();
         restore_myopt(
             binding,
             &expected,
             &mut dst_req,
             &mut dst_exec,
             &empty,
-            locks,
+            &mut saved_binpkg,
         );
+        if saved_binpkg.any_set() {
+            saved_binpkg.finalize(&mut dst_req);
+        }
         assert_eq!(dst_req, *req, "--{} restore req mismatch", spec.long);
         assert_eq!(
             dst_exec.keep_going, exec.keep_going,
@@ -672,8 +642,15 @@ mod tests {
 
     fn restore_expect_noop(binding: OptBinding, val: &Value, exp: &ExplicitFlags) {
         let (mut req, mut exec) = (ResolveRequest::default(), ExecOptions::default());
-        let locks = BinpkgLocks::from_state(&req, exp);
-        restore_myopt(binding, val, &mut req, &mut exec, exp, locks);
+        let mut saved_binpkg = BinpkgState::default();
+        restore_myopt(binding, val, &mut req, &mut exec, exp, &mut saved_binpkg);
+        if saved_binpkg.any_set() {
+            let cli = exp
+                .binpkg_cli
+                .unwrap_or_else(|| BinpkgState::from_explicit_fallback(&req, exp));
+            saved_binpkg.overlay(cli);
+            saved_binpkg.finalize(&mut req);
+        }
         assert_eq!(req, ResolveRequest::default());
         assert!(!exec.keep_going);
     }
@@ -714,17 +691,24 @@ mod tests {
                     assert!(matches!(binding, OptBinding::Select));
 
                     let (mut req, mut exec) = (ResolveRequest::default(), ExecOptions::default());
-                    let locks = BinpkgLocks::from_state(&req, &def_exp);
+                    let mut saved_binpkg = BinpkgState::default();
                     restore_myopt(
                         binding,
                         &yn_val(false),
                         &mut req,
                         &mut exec,
                         &def_exp,
-                        locks,
+                        &mut saved_binpkg,
                     );
                     assert!(req.selection.oneshot);
-                    restore_myopt(binding, &yn_val(true), &mut req, &mut exec, &def_exp, locks);
+                    restore_myopt(
+                        binding,
+                        &yn_val(true),
+                        &mut req,
+                        &mut exec,
+                        &def_exp,
+                        &mut saved_binpkg,
+                    );
                     assert!(!req.selection.oneshot);
                     let exp = ExplicitFlags {
                         oneshot: true,
@@ -915,14 +899,14 @@ mod tests {
             ExecOptions::default(),
             ExplicitFlags::default(),
         );
-        let locks = BinpkgLocks::from_state(&req, &exp);
+        let mut saved_binpkg = BinpkgState::default();
         restore_myopt(
             OptBinding::Ask,
             &Value::Bool(true),
             &mut req,
             &mut exec,
             &exp,
-            locks,
+            &mut saved_binpkg,
         );
     }
 }

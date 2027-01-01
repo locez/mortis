@@ -547,12 +547,11 @@ fn vdb5_and_vdb10_pkgdir_index_consolidated_metadata_sha1_gz_cleanup_and_fail_cl
                 ("repository", "myrepo"),
             ],
         );
-        let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/merge_helper.py");
+        let helper_src = common::combined_merge_script("src/merge_helper.py");
         let py_script = r#"
 import os, sys, portage
 ns = {}
-with open(sys.argv[1], encoding='utf-8') as f:
-    exec(compile(f.read(), sys.argv[1], 'exec'), ns)
+exec(compile(sys.argv[1], 'merge_helper.py', 'exec'), ns)
 md = ns['_read_metadata_dir'](portage, sys.argv[2], 'dev-lang/python-3.13.1')
 assert md['SLOT'] == '3.13/3.13', md
 assert md['EAPI'] == '8', md
@@ -567,7 +566,7 @@ assert md2['repository'] == '', md2
 "#;
         let py = clean_python_cmd()
             .args(["-c", py_script])
-            .arg(&helper_path)
+            .arg(&helper_src)
             .arg(&cons_dir)
             .output()
             .unwrap();

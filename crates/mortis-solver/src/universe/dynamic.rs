@@ -9,13 +9,15 @@
 
 use std::collections::{BTreeSet, HashSet};
 
-use mortis_pms::{Cpn, Cpv, DepAtom, DepExpr, Keyword, SlotDep, parse_dep_expr};
+use mortis_pms::{
+    Cpn, Cpv, DepAtom, DepExpr, Keyword, SlotDep, is_supported_eapi, parse_dep_expr,
+    parse_supported_eapi,
+};
 use mortis_store::cache::{EbuildHydrator, RepoIndex, RepoPkg, load_repo_pkgs_for_vdb};
 use mortis_store::config::PortageConfig;
 use mortis_store::vdb::{VdbIndex, VdbPkg};
 
 use crate::model::{GroundedExpr, format_grounded_expr, ground_dep_expr};
-use crate::policy::visibility::eapi_is_supported;
 use crate::updates::{IndexedUpdates, ScopedUpdates, rewrite_dep_expr};
 
 /// Substituted live ebuild metadata (`EAPI`, `KEYWORDS`, `DEPEND`, `RDEPEND`,
@@ -107,7 +109,7 @@ pub(crate) fn substitute_live_pkg_deps(
     live: &RepoPkg,
     updates: &IndexedUpdates,
 ) -> Option<SubstitutedDeps> {
-    if !eapi_is_supported(&vdb_pkg.eapi) || !eapi_is_supported(&live.eapi) {
+    if !is_supported_eapi(&vdb_pkg.eapi) || !is_supported_eapi(&live.eapi) {
         return None;
     }
 
@@ -453,5 +455,5 @@ fn format_dep_expr(expr: &DepExpr<DepAtom>, top_level: bool) -> String {
 }
 
 fn eapi_supports_slot_operator(eapi: &str) -> bool {
-    matches!(eapi.trim(), "5" | "6" | "7" | "8" | "9")
+    parse_supported_eapi(eapi).is_some_and(|n| n >= 5)
 }

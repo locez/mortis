@@ -315,19 +315,9 @@ impl DepAtom {
 }
 
 pub(crate) fn parse_eapi_version(eapi: &str) -> Result<u32, ParseError> {
-    match eapi.trim_ascii() {
-        "0" => Ok(0),
-        "1" => Ok(1),
-        "2" => Ok(2),
-        "3" => Ok(3),
-        "4" => Ok(4),
-        "5" => Ok(5),
-        "6" => Ok(6),
-        "7" => Ok(7),
-        "8" => Ok(8),
-        "9" => Ok(9),
-        _ => Err(ParseError::new(eapi, "unsupported EAPI")),
-    }
+    crate::parse_supported_eapi(eapi)
+        .map(u32::from)
+        .ok_or_else(|| ParseError::new(eapi, "unsupported EAPI"))
 }
 
 pub(crate) fn matches_ver_op(op: VerOp, target: &Version, candidate: &Version) -> bool {

@@ -605,7 +605,7 @@ fn fs6_vdb4_vdb13_prefix_protect_preserved_summary_eprefix_check_and_build_id() 
             paths: vec!["/opt/pfx/usr/lib64/libpfx.so.1".into()],
         },
     );
-    reg.store(&reg_path).unwrap();
+    PreservedLibRegistry::store_standalone(&reg, &reg_path).unwrap();
     let sum = read_preserved_libs_summary_in_root(&fx.cfg.root, &fx.cfg.eroot).unwrap();
     assert_eq!(
         sum,
@@ -630,7 +630,7 @@ fn fs6_vdb4_vdb13_prefix_protect_preserved_summary_eprefix_check_and_build_id() 
             paths: vec![hp_lib.to_string_lossy().into_owned()],
         },
     );
-    hp_reg.store(&hp_reg_path).unwrap();
+    PreservedLibRegistry::store_standalone(&hp_reg, &hp_reg_path).unwrap();
     let hp_sum = read_preserved_libs_summary(&host_pfx).unwrap();
     assert_eq!(hp_sum.len(), 1);
     assert_eq!(hp_sum[0].1, vec![hp_lib.to_string_lossy().into_owned()]);

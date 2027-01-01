@@ -1,5 +1,7 @@
 //! `ExplicitFlags` bitset and shell-quote-aware `EMERGE_DEFAULT_OPTS` tokenizer.
 
+use crate::flag_spec::apply::BinpkgState;
+
 /// Tracks which flags were explicitly set on the command line so
 /// `EMERGE_DEFAULT_OPTS` never overrides user-supplied CLI arguments.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -32,6 +34,10 @@ pub(crate) struct ExplicitFlags {
     pub(crate) usepkgonly: bool,
     /// `-G` / `--getbinpkgonly`
     pub(crate) getbinpkgonly: bool,
+    /// Raw 4-flag CLI binpkg state captured by `args_solver`.
+    pub(crate) binpkg_cli: Option<BinpkgState>,
+    /// Raw 4-flag `EMERGE_DEFAULT_OPTS` binpkg state carried for `--resume` layering.
+    pub(crate) binpkg_env: Option<BinpkgState>,
     /// `-1` / `--oneshot`
     pub(crate) oneshot: bool,
     /// `-n` / `--noreplace`

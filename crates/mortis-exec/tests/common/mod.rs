@@ -983,6 +983,13 @@ impl RealPortageEnv {
     }
 }
 
+pub fn combined_merge_script(rel: &str) -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let common = fs::read_to_string(dir.join("src/merge_common.py")).unwrap();
+    let worker = fs::read_to_string(dir.join(rel)).unwrap();
+    format!("{common}\n{worker}")
+}
+
 impl Drop for RealPortageEnv {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.dir);

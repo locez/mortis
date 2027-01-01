@@ -175,15 +175,40 @@ impl ConfMem {
     /// Atomically writes `confmem` back to `path` in Portage `writedict` format.
     ///
     /// Standalone unlocked entrypoint: acquires a fresh direct OFD lock on
-    /// `path` inside its own [`DurableTx`]. MUST NOT be called while already
-    /// holding a direct lock on `path` (including via `DirectLock`'s `Deref`
-    /// target): Linux `F_OFD_SETLKW` conflicts across open file descriptions in
-    /// the same process and will deadlock. Locked callers MUST persist via
+    /// `path` inside its own [`DurableTx`]. Intentionally an associated
+    /// function (no `&self` receiver) so a `DirectLock<'_, ConfMem, _, _>`
+    /// cannot resolve `.store(...)` or `.store_standalone(...)` via `Deref`
+    /// and self-deadlock Linux `F_OFD_SETLKW`. Locked callers MUST persist via
     /// `DirectLock::commit_and_unlock` + `store_unlocked`.
-    pub fn store(&self, path: &Path) -> Result<(), MergeError> {
+    ///
+    /// ```compile_fail,E0599
+    /// use std::path::Path;
+    /// use mortis_kernel::DurableTx;
+    /// use mortis_merge::protect::ConfMem;
+    ///
+    /// let _: Result<(), ()> = DurableTx::new(()).with_locked(|scope, ()| {
+    ///     let (_scope, locked) = scope.lock_direct::<1, _, _, ()>(|| Ok((ConfMem::default(), ())))?;
+    ///     let _ = locked.store(Path::new("/tmp/config"));
+    ///     let _ = locked.unchanged_unlock();
+    ///     Ok(())
+    /// });
+    /// ```
+    /// ```compile_fail,E0599
+    /// use std::path::Path;
+    /// use mortis_kernel::DurableTx;
+    /// use mortis_merge::protect::ConfMem;
+    ///
+    /// let _: Result<(), ()> = DurableTx::new(()).with_locked(|scope, ()| {
+    ///     let (_scope, locked) = scope.lock_direct::<1, _, _, ()>(|| Ok((ConfMem::default(), ())))?;
+    ///     let _ = locked.store_standalone(Path::new("/tmp/config"));
+    ///     let _ = locked.unchanged_unlock();
+    ///     Ok(())
+    /// });
+    /// ```
+    pub fn store_standalone(cm: &Self, path: &Path) -> Result<(), MergeError> {
         DurableTx::new(()).with_locked(|scope, ()| {
             let (_scope, locked) = scope.lock_direct::<CONFMEM, _, _, MergeError>(|| {
-                Ok((self, acquire_confmem_guard(path)?))
+                Ok((cm, acquire_confmem_guard(path)?))
             })?;
             locked.commit_and_unlock(|cm, tok| cm.store_unlocked(path, tok))
         })

@@ -161,22 +161,23 @@ fn e3_05_e3_08_run_phase_blocks_ambient_replace_vars_and_sysroot_root_slash() {
     // ROOT=/ and ambient SYSROOT=/mnt/cross-bad MUST sanitize SYSROOT=/ instead
     // of crashing with InvalidLocation!
     for rel in ["src/merge_helper.py", "src/portage_merge_fallback.py"] {
-        let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let helper_src = common::combined_merge_script(rel);
         let out = clean_python_cmd()
             .env("ROOT", "/")
             .env("PORTAGE_CONFIGROOT", &env.cfg_root)
             .env("SYSROOT", "/mnt/cross-bad")
             .args([
                 "-c",
-                "import os, runpy, sys\n\
-                 ns = runpy.run_path(sys.argv[1], run_name='merge_helper')\n\
+                "import os, sys\n\
+                 ns = {'__name__': 'merge_helper'}\n\
+                 exec(compile(sys.argv[1], '<merge>', 'exec'), ns)\n\
                  ns['_sanitize_sysroot']()\n\
                  import portage\n\
                  assert portage.settings['ROOT'] == '/', portage.settings['ROOT']\n\
                  assert portage.settings['SYSROOT'] == '/', portage.settings['SYSROOT']\n\
                  print('E308_OK')\n",
             ])
-            .arg(&helper_path)
+            .arg(&helper_src)
             .output()
             .unwrap();
         assert!(
@@ -194,8 +195,8 @@ fn e3_09_and_e3_13_persistent_daemon_hygiene_custom_build_dir_and_subslot_replac
         return;
     }
     let env = RealPortageEnv::new("w3-e309-e313", "").with_main_repo();
-    let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/merge_helper.py");
-    let fallback_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/portage_merge_fallback.py");
+    let helper_src = common::combined_merge_script("src/merge_helper.py");
+    let fallback_src = common::combined_merge_script("src/portage_merge_fallback.py");
 
     // 1. E3-09(a)(b)(c)(d) + E3-13(subslot) verified directly across BOTH
     //    `merge_helper.py` (native bridge) and `portage_merge_fallback.py` (cold fallback):
@@ -218,10 +219,11 @@ fn e3_09_and_e3_13_persistent_daemon_hygiene_custom_build_dir_and_subslot_replac
     fs::write(vdb_old.join("SLOT"), "0/3.12\n").unwrap();
 
     let py = r#"
-import os, runpy, sys
-helper_path, fallback_path, cfg1, root1, cfg2, root2, ov_eb, ov_root = sys.argv[1:9]
-ns = runpy.run_path(helper_path, run_name="merge_helper")
-fb = runpy.run_path(fallback_path, run_name="portage_merge_fallback")
+import os, sys
+helper_src, fallback_src, cfg1, root1, cfg2, root2, ov_eb, ov_root = sys.argv[1:9]
+ns, fb = {"__name__": "merge_helper"}, {"__name__": "portage_merge_fallback"}
+exec(compile(helper_src, "merge_helper.py", "exec"), ns)
+exec(compile(fallback_src, "portage_merge_fallback.py", "exec"), fb)
 ns["_apply_roots"]({"config_root": cfg1, "root": root1, "eprefix": ""})
 portage = ns["_import_portage"]()
 
@@ -274,8 +276,8 @@ print("E309_ALL_OK")
 "#;
     let out = clean_python_cmd()
         .args(["-c", py])
-        .arg(&helper_path)
-        .arg(&fallback_path)
+        .arg(&helper_src)
+        .arg(&fallback_src)
         .arg(&env.cfg_root)
         .arg(&env.root)
         .arg(&env2.cfg_root)

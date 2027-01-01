@@ -86,7 +86,7 @@ fn e01_merge_helper_redirects_stdin_to_devnull_and_isolates_rpc_pipe() {
     let py = r#"
 import json, os, subprocess, sys
 ns = {}
-exec(open(sys.argv[1], encoding="utf-8").read(), ns)
+exec(compile(sys.argv[1], "<merge>", "exec"), ns)
 in_stream, out_stream = ns["_setup_io"]()
 fd0_is_devnull = os.path.samefile("/proc/self/fd/0", os.devnull)
 # A child reading stdin must receive immediate EOF rather than stealing RPC bytes!
@@ -99,10 +99,10 @@ ns["_emit"](out_stream, {
 })
 "#;
     for rel in ["src/merge_helper.py", "src/portage_merge_fallback.py"] {
-        let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let helper_src = common::combined_merge_script(rel);
         let mut child = clean_python_cmd()
             .args(["-I", "-X", "utf8", "-c", py])
-            .arg(&helper_path)
+            .arg(&helper_src)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -553,7 +553,7 @@ fn e08_bounded_framing_and_python_surrogate_sanitization() {
     let py = r#"
 import io, sys
 ns = {}
-exec(open(sys.argv[1], encoding="utf-8").read(), ns)
+exec(compile(sys.argv[1], "<merge>", "exec"), ns)
 buf = io.StringIO()
 ns["_emit"](buf, {
     "ok": True,
@@ -563,10 +563,10 @@ ns["_emit"](buf, {
 sys.stdout.write(buf.getvalue())
 "#;
     for rel in ["src/merge_helper.py", "src/portage_merge_fallback.py"] {
-        let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(rel);
+        let helper_src = common::combined_merge_script(rel);
         let out = clean_python_cmd()
             .args(["-I", "-X", "utf8", "-c", py])
-            .arg(&helper_path)
+            .arg(&helper_src)
             .output()
             .unwrap();
         assert!(
@@ -890,16 +890,16 @@ fn e12_rmtree_force_cleans_readonly_tree_and_portage_finalize_uses_rust_primitiv
     fs::set_permissions(&ro_file, Permissions::from_mode(0o444)).unwrap();
     fs::set_permissions(&ro_sub, Permissions::from_mode(0o555)).unwrap();
 
-    let helper_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/portage_merge_fallback.py");
+    let helper_src = common::combined_merge_script("src/portage_merge_fallback.py");
     let out = clean_python_cmd()
         .args([
             "-I",
             "-X",
             "utf8",
             "-c",
-            "import sys; ns = {}; exec(open(sys.argv[1], encoding='utf-8').read(), ns); ns['_rmtree_force'](sys.argv[2])",
+            "import sys; ns = {}; exec(compile(sys.argv[1], '<fallback>', 'exec'), ns); ns['_rmtree_force'](sys.argv[2])",
         ])
-        .arg(&helper_path)
+        .arg(&helper_src)
         .arg(&ro_tree)
         .output()
         .unwrap();

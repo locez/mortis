@@ -12,8 +12,7 @@ use mortis_store::config::PortageConfig;
 
 use crate::args::{DeselectArgs, Output, PruneArgs, ResolveArgs, Verbosity, WeaveArgs};
 use crate::flag_spec::apply::{
-    AtomListFlag, BinpkgLocks, OptBinding, apply_inherited_binpkg, parse_autounmask_continue_str,
-    parse_bool_str,
+    AtomListFlag, BinpkgState, OptBinding, parse_autounmask_continue_str, parse_bool_str,
 };
 use crate::flag_spec::{self, FLAGS, FlagSpec, ValueKind};
 use crate::hook_exec::{AutounmaskContinue, AutounmaskOptions};
@@ -58,13 +57,13 @@ fn run_defaults(
     mut dst: ApplyTargets<'_>,
     output: Output,
     explicit: &ExplicitFlags,
-) -> bool {
+) -> (bool, Option<BinpkgState>) {
     if explicit.ignore_default_opts {
-        return false;
+        return (false, None);
     }
     let tokens = config_tokens(config);
     apply_tokens(&tokens, &mut dst, output, explicit);
-    dst.applied_jobs
+    (dst.applied_jobs, dst.applied_binpkg_env)
 }
 
 /// Applies display-only defaults (`--verbose`, `--quiet`, `--color`) from
@@ -146,7 +145,8 @@ pub(crate) fn replay_weave_defaults(
     dst.tree = Some(&mut out.tree);
     dst.verbosity = Some(&mut out.verbosity);
     dst.color = Some(&mut out.color);
-    let applied_jobs = run_defaults(config, dst, out.output, &out.explicit);
+    let (applied_jobs, applied_binpkg_env) = run_defaults(config, dst, out.output, &out.explicit);
+    out.explicit.binpkg_env = applied_binpkg_env;
     if !out.explicit.ignore_default_opts {
         out.exec.oneshot = out.request.selection.oneshot;
         if out.pretend
@@ -271,7 +271,7 @@ struct ApplyTargets<'a> {
     verbosity: Option<&'a mut Verbosity>,
     color: Option<&'a mut ColorChoice>,
     applied_jobs: bool,
-    autounmask_disabled: bool,
+    applied_binpkg_env: Option<BinpkgState>,
 }
 
 impl<'a> ApplyTargets<'a> {
@@ -286,7 +286,7 @@ impl<'a> ApplyTargets<'a> {
             verbosity: None,
             color: None,
             applied_jobs: false,
-            autounmask_disabled: false,
+            applied_binpkg_env: None,
         }
     }
 }
@@ -345,7 +345,7 @@ fn apply_tokens(
     output: Output,
     explicit: &ExplicitFlags,
 ) {
-    let locks = BinpkgLocks::from_state(dst.req, explicit);
+    let mut env_binpkg = BinpkgState::default();
     let mut inherited: [Vec<String>; AtomListFlag::COUNT] = Default::default();
     let mut i = 0;
     while i < tokens.len() {
@@ -362,15 +362,32 @@ fn apply_tokens(
                 &mut i,
                 dst,
                 &mut inherited,
+                &mut env_binpkg,
                 output,
                 explicit,
-                locks,
             );
         } else if let Some(cluster) = tok.strip_prefix('-')
             && !cluster.is_empty()
         {
-            apply_short_cluster(cluster, tokens, &mut i, dst, output, explicit, locks);
+            apply_short_cluster(
+                cluster,
+                tokens,
+                &mut i,
+                dst,
+                &mut env_binpkg,
+                output,
+                explicit,
+            );
         }
+    }
+    if env_binpkg.any_set() {
+        let cli_binpkg = explicit
+            .binpkg_cli
+            .unwrap_or_else(|| BinpkgState::from_explicit_fallback(dst.req, explicit));
+        let mut combined = env_binpkg;
+        combined.overlay(cli_binpkg);
+        combined.finalize(dst.req);
+        dst.applied_binpkg_env = Some(env_binpkg);
     }
     for spec in FLAGS {
         if let Some(OptBinding::AtomList(slot_flag, lens)) = spec.binding {
@@ -382,7 +399,7 @@ fn apply_tokens(
             }
         }
     }
-    if dst.autounmask_disabled
+    if dst.req.autounmask.enabled == Some(false)
         && !explicit.autounmask_write
         && let Some(au) = dst.autounmask.as_deref_mut()
     {
@@ -398,9 +415,9 @@ fn apply_long(
     idx: &mut usize,
     dst: &mut ApplyTargets<'_>,
     inherited: &mut [Vec<String>; AtomListFlag::COUNT],
+    env_binpkg: &mut BinpkgState,
     output: Output,
     explicit: &ExplicitFlags,
-    locks: BinpkgLocks,
 ) {
     match name {
         "reinstall" => {
@@ -455,9 +472,7 @@ fn apply_long(
                 && !(l.exp)(explicit)
             {
                 *(l.get_mut)(dst.req) = Some(on);
-                if spec.long == "autounmask" {
-                    dst.autounmask_disabled = !on;
-                } else if spec.long == "autounmask-license"
+                if spec.long == "autounmask-license"
                     && let Some(au) = dst.autounmask.as_deref_mut()
                 {
                     au.license = on;
@@ -472,7 +487,7 @@ fn apply_long(
         }
         OptBinding::Binpkg(bf) => {
             if let Some(on) = next_opt_bool(inline, tokens, idx) {
-                apply_inherited_binpkg(bf, on, dst.req, explicit, locks);
+                env_binpkg.apply(bf, on);
             }
         }
         OptBinding::Deep => {
@@ -650,9 +665,9 @@ fn apply_short_cluster(
     tokens: &[String],
     idx: &mut usize,
     dst: &mut ApplyTargets<'_>,
+    env_binpkg: &mut BinpkgState,
     output: Output,
     explicit: &ExplicitFlags,
-    locks: BinpkgLocks,
 ) {
     let mut chars = cluster.char_indices().peekable();
     while let Some((pos, ch)) = chars.next() {
@@ -662,7 +677,7 @@ fn apply_short_cluster(
         let rest = &cluster[pos + 1..];
         match binding {
             OptBinding::ReqBool(l) if !(l.exp)(explicit) => *(l.get_mut)(dst.req) = true,
-            OptBinding::Binpkg(bf) => apply_inherited_binpkg(bf, true, dst.req, explicit, locks),
+            OptBinding::Binpkg(bf) => env_binpkg.apply(bf, true),
             OptBinding::Ask
             | OptBinding::Tree
             | OptBinding::Verbose

@@ -910,7 +910,7 @@ fn read_preserved_libs_summary_groups_sorts_dedups_and_prunes_missing() {
             paths: vec!["/usr/lib64/libb.so.2".into(), "/usr/lib64/liba.so.1".into()],
         },
     );
-    reg.store(&reg_path).unwrap();
+    PreservedLibRegistry::store_standalone(&reg, &reg_path).unwrap();
 
     let summary = read_preserved_libs_summary(&eroot).unwrap();
     assert_eq!(

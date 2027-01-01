@@ -968,3 +968,198 @@ fn round2_autounmask_safety_guards_and_accept_opts_in_emerge_default_opts() {
         "accept-* value leaked into short flags: {acc:?}"
     );
 }
+
+#[test]
+fn emerge_default_opts_usepkg_n_preserves_explicit_cli_g_k_and_big_g() {
+    let parse_weave = |argv: &[&str]| match crate::args::parse(argv.iter().map(Into::into)).unwrap()
+    {
+        crate::args::Command::Weave(w) => w,
+        other => panic!("expected Weave, got {other:?}"),
+    };
+    let parse_resolve =
+        |argv: &[&str]| match crate::args::parse(argv.iter().map(Into::into)).unwrap() {
+            crate::args::Command::Resolve(r) => r,
+            other => panic!("expected Resolve, got {other:?}"),
+        };
+    let cfg = cfg_with("--usepkg=n");
+
+    // Explicit CLI -G, -g, and -K must survive EMERGE_DEFAULT_OPTS="--usepkg=n"
+    // and maintain `getbinpkg || usepkgonly => usepkg`.
+    for (flag, exp_use, exp_get, exp_only) in [
+        ("-G", true, true, true),
+        ("-g", true, true, false),
+        ("-K", true, false, true),
+    ] {
+        let w = replay_weave_defaults(
+            &parse_weave(&["weave", flag, "app-misc/hello"]),
+            &cfg,
+            false,
+        );
+        assert_eq!(
+            (
+                w.request.binpkg.usepkg,
+                w.request.binpkg.getbinpkg,
+                w.request.binpkg.usepkgonly
+            ),
+            (exp_use, exp_get, exp_only),
+            "weave {flag} under EMERGE_DEFAULT_OPTS='--usepkg=n'"
+        );
+        let r = replay_resolve_defaults(&parse_resolve(&["resolve", flag, "app-misc/hello"]), &cfg);
+        assert_eq!(
+            (
+                r.request.binpkg.usepkg,
+                r.request.binpkg.getbinpkg,
+                r.request.binpkg.usepkgonly
+            ),
+            (exp_use, exp_get, exp_only),
+            "resolve {flag} under EMERGE_DEFAULT_OPTS='--usepkg=n'"
+        );
+    }
+
+    // Explicit CLI `-G --usepkg=n` disables binpkgs (even with EMERGE_DEFAULT_OPTS="-G");
+    // explicit CLI `--usepkg=n -G` re-enables `-G` (even with EMERGE_DEFAULT_OPTS="--usepkg=n").
+    let cli_cancel = replay_weave_defaults(
+        &parse_weave(&["weave", "-G", "--usepkg=n", "app-misc/hello"]),
+        &cfg_with("-G"),
+        false,
+    );
+    assert!(
+        !cli_cancel.request.binpkg.usepkg
+            && !cli_cancel.request.binpkg.getbinpkg
+            && !cli_cancel.request.binpkg.usepkgonly
+    );
+    let cli_reenable = replay_weave_defaults(
+        &parse_weave(&["weave", "--usepkg=n", "-G", "app-misc/hello"]),
+        &cfg,
+        false,
+    );
+    assert!(
+        cli_reenable.request.binpkg.usepkg
+            && cli_reenable.request.binpkg.getbinpkg
+            && cli_reenable.request.binpkg.usepkgonly
+    );
+
+    // Without CLI binpkg flags, `EMERGE_DEFAULT_OPTS="-G --usepkg=n"` still clears all three.
+    let env_cancel = replay_weave_defaults(&base_weave(), &cfg_with("-G --usepkg=n"), false);
+    assert!(
+        !env_cancel.request.binpkg.usepkg
+            && !env_cancel.request.binpkg.getbinpkg
+            && !env_cancel.request.binpkg.usepkgonly
+    );
+}
+
+#[test]
+fn cli_autounmask_n_suppresses_inherited_autounmask_write() {
+    let parse_weave = |argv: &[&str]| match crate::args::parse(argv.iter().map(Into::into)).unwrap()
+    {
+        crate::args::Command::Weave(w) => w,
+        other => panic!("expected Weave, got {other:?}"),
+    };
+    let w_n = replay_weave_defaults(
+        &parse_weave(&["weave", "--autounmask=n", "app-misc/hello"]),
+        &cfg_with("--autounmask-write=y"),
+        false,
+    );
+    assert_eq!(w_n.request.autounmask.enabled, Some(false));
+    assert!(!w_n.autounmask.write);
+
+    // Explicit CLI `--autounmask-write=y` still takes precedence over `--autounmask=n` check.
+    let w_both = replay_weave_defaults(
+        &parse_weave(&[
+            "weave",
+            "--autounmask=n",
+            "--autounmask-write=y",
+            "app-misc/hello",
+        ]),
+        &cfg_with("--autounmask-write=y"),
+        false,
+    );
+    assert!(w_both.autounmask.write);
+
+    // Explicit CLI `--autounmask=y` overrides `EMERGE_DEFAULT_OPTS="--autounmask=n"`,
+    // preserving inherited `--autounmask-write=y`.
+    let w_y = replay_weave_defaults(
+        &parse_weave(&["weave", "--autounmask=y", "app-misc/hello"]),
+        &cfg_with("--autounmask=n --autounmask-write=y"),
+        false,
+    );
+    assert_eq!(w_y.request.autounmask.enabled, Some(true));
+    assert!(w_y.autounmask.write);
+}
+
+#[test]
+fn unified_binpkg_state_handles_all_portage_negation_and_override_combinations() {
+    let parse_weave = |argv: &[&str]| match crate::args::parse(argv.iter().map(Into::into)).unwrap()
+    {
+        crate::args::Command::Weave(w) => w,
+        other => panic!("expected Weave, got {other:?}"),
+    };
+    let eval = |default_opts: &str, cli: &[&str]| {
+        let mut argv = vec!["weave"];
+        argv.extend_from_slice(cli);
+        argv.push("app-misc/hello");
+        let w = replay_weave_defaults(&parse_weave(&argv), &cfg_with(default_opts), false);
+        (
+            w.request.binpkg.usepkg,
+            w.request.binpkg.getbinpkg,
+            w.request.binpkg.usepkgonly,
+            w.request.binpkg.no_getbinpkg,
+        )
+    };
+
+    // Counterexamples from red-team audit (#141):
+    // 1. EMERGE_DEFAULT_OPTS="-g --getbinpkgonly=n" / "-K --getbinpkgonly=n" keep -g / -K + usepkg.
+    assert_eq!(
+        eval("-g --getbinpkgonly=n", &[]),
+        (true, true, false, false)
+    );
+    assert_eq!(
+        eval("-K --getbinpkgonly=n", &[]),
+        (true, false, true, false)
+    );
+
+    // 2. EMERGE_DEFAULT_OPTS="-g" + CLI --getbinpkg=n leaves usepkg=false (no silent -k leak!).
+    assert_eq!(eval("-g", &["--getbinpkg=n"]), (false, false, false, true));
+
+    // 3. EMERGE_DEFAULT_OPTS="-g" / "-K" + CLI --getbinpkgonly=n keeps -g / -K + usepkg.
+    assert_eq!(
+        eval("-g", &["--getbinpkgonly=n"]),
+        (true, true, false, false)
+    );
+    assert_eq!(
+        eval("-K", &["--getbinpkgonly=n"]),
+        (true, false, true, false)
+    );
+
+    // 4. EMERGE_DEFAULT_OPTS self-canceling pairs leave usepkg=false (no orphan usepkg=true).
+    assert_eq!(eval("-g --getbinpkg=n", &[]), (false, false, false, true));
+    assert_eq!(eval("-K --usepkgonly=n", &[]), (false, false, false, false));
+    assert_eq!(
+        eval("-G --getbinpkgonly=n", &[]),
+        (false, false, false, false)
+    );
+
+    // 5. EMERGE_DEFAULT_OPTS="--usepkg=n" + CLI -k / --usepkg=y / -g / -K / -G.
+    assert_eq!(eval("--usepkg=n", &["-k"]), (true, false, false, false));
+    assert_eq!(
+        eval("--usepkg=n", &["--usepkg=y"]),
+        (true, false, false, false)
+    );
+    assert_eq!(eval("--usepkg=n", &["-g"]), (true, true, false, false));
+    assert_eq!(eval("--usepkg=n", &["-K"]), (true, false, true, false));
+    assert_eq!(eval("--usepkg=n", &["-G"]), (true, true, true, false));
+
+    // 6. CLI `-G --usepkg=n` cancels binpkgs; `--usepkg=n -G` re-enables -G.
+    assert_eq!(
+        eval("", &["-G", "--usepkg=n"]),
+        (false, false, false, false)
+    );
+    assert_eq!(
+        eval("-G", &["-G", "--usepkg=n"]),
+        (false, false, false, false)
+    );
+    assert_eq!(
+        eval("--usepkg=n", &["--usepkg=n", "-G"]),
+        (true, true, true, false)
+    );
+}

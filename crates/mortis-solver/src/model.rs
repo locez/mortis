@@ -611,7 +611,7 @@ impl fmt::Display for ExclusionTag {
     }
 }
 
-/// Exact Portage `_reinstall_for_flags` check (`_emerge/depgraph.py:3149-3175`).
+/// Exact Portage `_reinstall_for_flags` check (`TRG-03`, `VIS-08`).
 ///
 /// Returns the sorted set of flags triggering a reinstall/mismatch, or empty
 /// if flags match.
@@ -651,7 +651,7 @@ pub(crate) fn eval_token_expr(raw: &str, enabled: &BTreeSet<String>) -> BTreeSet
     mortis_store::use_eval::eval_token_expr(raw, enabled).unwrap_or_default()
 }
 
-/// Exact Portage `_changed_deps` comparison (`_emerge/depgraph.py:3218-3252`),
+/// Exact Portage `_changed_deps` comparison (`TRG-04`, `VIS-08`),
 /// evaluating both built and live ebuild `*DEPEND` strings under the built
 /// package's enabled `USE` flags with each side's own `EAPI`
 /// (`empty_groups_always_true` for EAPI < 7), stripping bound `:=` slot/subslot

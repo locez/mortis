@@ -852,8 +852,8 @@ fn durable_tx_releases_all_locks_before_every_lifecycle_hook_on_merge_upgrade_an
     let cfg = make_config(&tmp.0);
     let cm_path = cfg.eroot.join("var/lib/portage/config");
     let reg_path = cfg.eroot.join("var/lib/portage/preserved_libs_registry");
-    ConfMem::default().store(&cm_path).unwrap();
-    PreservedLibRegistry::default().store(&reg_path).unwrap();
+    ConfMem::store_standalone(&ConfMem::default(), &cm_path).unwrap();
+    PreservedLibRegistry::store_standalone(&PreservedLibRegistry::default(), &reg_path).unwrap();
 
     let (cm_probe, reg_probe, vdb_probe) = (cm_path.clone(), reg_path.clone(), cfg.vdb_dir.clone());
     let (cm_env, reg_env, vdb_env) = (cm_path.clone(), reg_path.clone(), cfg.vdb_dir.clone());
@@ -902,7 +902,7 @@ fn durable_tx_releases_all_locks_before_every_lifecycle_hook_on_merge_upgrade_an
             paths: vec!["/usr/lib64/libseed.so.1".into()],
         },
     );
-    reg.store(&reg_path).unwrap();
+    PreservedLibRegistry::store_standalone(&reg, &reg_path).unwrap();
 
     let gpkg = build_gpkg_with_pax(
         &tmp.0.join("pkgs/app-misc/txpkg-1.0-1.gpkg.tar"),

@@ -3,11 +3,11 @@
 //!
 //! Architecture:
 //! - Stage A (`provider`): lazy CDCL `resolvo` provider enforcing core
-//!   PMS invariants (fixed USE + upfront `REQUIRED_USE`/visibility,
-//!   `NameId=(Cpn, Slot)` + multi-variant `SolvableId`, asymmetric nested
-//!   `|| ( )` with Portage precedence & VSIDS tightening, soft/hard blockers
-//!   with self-block exemption & optional non-root VDB, full emerge traversal
-//!   flags & target sets).
+//!   PMS invariants (fixed USE, upfront visibility `VIS-01..08`, deferred
+//!   post-selection `REQUIRED_USE` `VIS-10`/`SOLVE-06`, `NameId=(Cpn, Slot)` +
+//!   multi-variant `SolvableId`, asymmetric nested `|| ( )` with Portage
+//!   precedence & choice tightening, soft/hard blockers with self-block
+//!   exemption & optional non-root VDB, full emerge traversal flags & sets).
 //! - Stage B (`dag`): 5-class dependency DAG (`BDEPEND`/`DEPEND`/`IDEPEND`/
 //!   `RDEPEND`/`PDEPEND` + soft/hard blockers) with VDB-satisfaction relaxation
 //!   and Tarjan SCC tiered cycle breaking.

@@ -1,10 +1,12 @@
 //! Slot (`cat/pkg:<TAB>`), version (`=cat/pkg-<TAB>`), and standalone
-//! `--deselect` (`@world`) completion helpers + PMS 3.3 version comparator.
+//! `--deselect` (`@world`) completion helpers.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use mortis_pms::Version;
 
 use super::Candidate;
 use super::atoms::{
@@ -12,115 +14,20 @@ use super::atoms::{
     valid_slash_parts,
 };
 
-/// Compares two PMS 3.2 version strings per PMS 3.3 (oldest < newest).
-pub(crate) fn cmp_pms_version(a: &str, b: &str) -> Ordering {
-    let (ca, ra) = split_rev(a);
-    let (cb, rb) = split_rev(b);
-    let (na, la, sa) = split_version_parts(ca);
-    let (nb, lb, sb) = split_version_parts(cb);
-
-    for (idx, (xa, xb)) in na.iter().zip(&nb).enumerate() {
-        let ord = if idx == 0 {
-            cmp_uint(xa, xb)
-        } else if xa.starts_with('0') || xb.starts_with('0') {
-            xa.trim_end_matches('0').cmp(xb.trim_end_matches('0'))
-        } else {
-            cmp_uint(xa, xb)
-        };
-        if ord != Ordering::Equal {
-            return ord;
-        }
+fn cmp_version_or_lex(a: &str, b: &str) -> Ordering {
+    match (a.parse::<Version>(), b.parse::<Version>()) {
+        (Ok(va), Ok(vb)) => va.cmp(&vb),
+        (Ok(_), Err(_)) => Ordering::Greater,
+        (Err(_), Ok(_)) => Ordering::Less,
+        (Err(_), Err(_)) => a.cmp(b),
     }
-    na.len()
-        .cmp(&nb.len())
-        .then_with(|| la.cmp(&lb))
-        .then_with(|| cmp_suffixes(&sa, &sb))
-        .then_with(|| ra.cmp(&rb))
-}
-
-fn split_rev(v: &str) -> (&str, u64) {
-    match v.rsplit_once("-r") {
-        Some((head, rev)) if !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_digit()) => {
-            (head, rev.parse::<u64>().unwrap_or(0))
-        }
-        _ => (v, 0),
-    }
-}
-
-fn split_version_parts(core: &str) -> (Vec<&str>, Option<u8>, Vec<(i8, u64)>) {
-    let b = core.as_bytes();
-    let mut nums = Vec::new();
-    let mut i = 0;
-    loop {
-        let start = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        nums.push(&core[start..i]);
-        if i < b.len() && b[i] == b'.' {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    let letter = if i < b.len() && b[i].is_ascii_lowercase() {
-        let ch = b[i];
-        i += 1;
-        Some(ch)
-    } else {
-        None
-    };
-    let mut suffixes = Vec::new();
-    while i < b.len() && b[i] == b'_' {
-        let rest = &core[i + 1..];
-        let (rank, klen) = if rest.starts_with("alpha") {
-            (-4, 5)
-        } else if rest.starts_with("beta") {
-            (-3, 4)
-        } else if rest.starts_with("pre") {
-            (-2, 3)
-        } else if rest.starts_with("rc") {
-            (-1, 2)
-        } else if rest.starts_with('p') {
-            (1, 1)
-        } else {
-            break;
-        };
-        i += 1 + klen;
-        let num_start = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        let n = core[num_start..i].parse::<u64>().unwrap_or(0);
-        suffixes.push((rank, n));
-    }
-    (nums, letter, suffixes)
-}
-
-fn cmp_uint(a: &str, b: &str) -> Ordering {
-    let a = a.trim_start_matches('0');
-    let b = b.trim_start_matches('0');
-    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
-}
-
-fn cmp_suffixes(a: &[(i8, u64)], b: &[(i8, u64)]) -> Ordering {
-    let max_len = a.len().max(b.len());
-    for i in 0..max_len {
-        let sa = a.get(i).copied().unwrap_or((0, 0));
-        let sb = b.get(i).copied().unwrap_or((0, 0));
-        let ord = sa.0.cmp(&sb.0).then_with(|| sa.1.cmp(&sb.1));
-        if ord != Ordering::Equal {
-            return ord;
-        }
-    }
-    Ordering::Equal
 }
 
 fn cmp_slot_desc(a: &str, b: &str) -> Ordering {
     let (ab, asub) = a.split_once('/').unwrap_or((a, ""));
     let (bb, bsub) = b.split_once('/').unwrap_or((b, ""));
-    cmp_pms_version(bb, ab)
-        .then_with(|| cmp_pms_version(bsub, asub))
+    cmp_version_or_lex(bb, ab)
+        .then_with(|| cmp_version_or_lex(bsub, asub))
         .then_with(|| b.cmp(a))
 }
 
@@ -170,7 +77,7 @@ pub(super) fn complete_vdb_slot(root: &Path, op: &str, cp: &str, slot_pfx: &str)
         .into_iter()
         .take(MAX_ATOMS)
         .map(|(slot, mut vers)| {
-            vers.sort_by(|a, b| cmp_pms_version(b, a));
+            vers.sort_by(|a, b| cmp_version_or_lex(b, a));
             Candidate::new(
                 format!("{op}{cp}:{slot}"),
                 format!("installed: {}", vers.join(", ")),
@@ -323,7 +230,7 @@ pub(super) fn complete_vdb_version(
             hits.push((pf.clone(), ver.to_owned()));
         }
     }
-    hits.sort_by(|a, b| cmp_pms_version(&b.1, &a.1).then_with(|| a.0.cmp(&b.0)));
+    hits.sort_by(|a, b| cmp_version_or_lex(&b.1, &a.1).then_with(|| a.0.cmp(&b.0)));
     hits.into_iter()
         .take(MAX_ATOMS)
         .map(|(pf, _)| Candidate::new(format!("{op}{cat}/{pf}"), "installed"))
@@ -378,7 +285,7 @@ pub(super) fn complete_repo_version(
         .into_iter()
         .map(|(pf, (ver, repo))| (pf, ver, repo))
         .collect();
-    hits.sort_by(|a, b| cmp_pms_version(&b.1, &a.1).then_with(|| a.0.cmp(&b.0)));
+    hits.sort_by(|a, b| cmp_version_or_lex(&b.1, &a.1).then_with(|| a.0.cmp(&b.0)));
     hits.into_iter()
         .take(MAX_ATOMS)
         .map(|(pf, _, repo)| {
@@ -596,5 +503,45 @@ fn collect_desc_flag_names(profile_dir: &Path, out: &mut BTreeSet<String>) {
                 parse_file(&path, Some(&pfx.to_ascii_lowercase()), out);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cmp_version_or_lex_is_strict_total_preorder_and_sorts_mixed_slots_without_panic() {
+        // `"1x"` is a valid PMS lettered version (`0 < 1x < 2 < 10`); `"1_gtk3"`, `"1xx"`,
+        // and `"foo"` are non-versions and partition strictly below valid versions.
+        let mut items = ["2", "10", "1_gtk3", "1x", "1xx", "0", "foo"];
+        // Verify reflexivity, antisymmetry, and transitivity across every triple.
+        for &a in &items {
+            assert_eq!(cmp_version_or_lex(a, a), Ordering::Equal, "reflexive: {a}");
+            for &b in &items {
+                let ab = cmp_version_or_lex(a, b);
+                let ba = cmp_version_or_lex(b, a);
+                assert_eq!(ab, ba.reverse(), "antisymmetry: {a} vs {b}");
+                for &c in &items {
+                    let bc = cmp_version_or_lex(b, c);
+                    let ac = cmp_version_or_lex(a, c);
+                    if ab != Ordering::Greater && bc != Ordering::Greater {
+                        assert_ne!(ac, Ordering::Greater, "transitivity: {a} <= {b} <= {c}");
+                        if ab == Ordering::Less || bc == Ordering::Less {
+                            assert_eq!(ac, Ordering::Less, "strict transitivity: {a}, {b}, {c}");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Ascending `cmp_version_or_lex`: non-versions lex-sorted first, then PMS versions.
+        items.sort_by(|a, b| cmp_version_or_lex(a, b));
+        assert_eq!(items, ["1_gtk3", "1xx", "foo", "0", "1x", "2", "10"]);
+
+        // Descending `cmp_slot_desc`: highest PMS versions first, then non-versions reverse-lex.
+        let mut desc = ["2", "10", "1_gtk3", "1x", "1xx", "0", "foo"];
+        desc.sort_by(|a, b| cmp_slot_desc(a, b));
+        assert_eq!(desc, ["10", "2", "1x", "0", "foo", "1xx", "1_gtk3"]);
     }
 }

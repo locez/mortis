@@ -1,4 +1,4 @@
-//! Bidirectional Portage 3.0.83 `mtimedb["resume"]["myopts"]` serialization
+//! Bidirectional modern Portage `mtimedb["resume"]["myopts"]` serialization
 //! and restoration for `mortis --resume`, driven by `flag_defs::FLAGS`.
 //!
 //! Ephemeral UI/mode flags (`--ask`, `--color`, `--skipfirst`, `--tree`,
@@ -11,18 +11,20 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use mortis_exec::mtimedb::{ResumeEntry, ResumePkgType};
 use mortis_plan::{ExecOptions, ResolveRequest};
+use mortis_pms::{Cpv, DepAtom, DepExpr, UseDep, parse_dep_expr};
 use mortis_solver::SolverData;
 use mortis_store::use_eval::{PkgMeta, UseEvaluator};
 use serde_json::Value;
 
 use crate::args::WeaveArgs;
-use crate::completions::{split_atom_op, split_pf};
 use crate::default_opts::ExplicitFlags;
-use crate::flag_spec::apply::{BinpkgLocks, encode_myopt, parse_json_bool, restore_myopt};
-use crate::flag_spec::{self, is_ephemeral_myopt, is_managed_myopt, persisted_myopt_specs};
+use crate::flag_spec::apply::{BinpkgState, encode_myopt, parse_json_bool, restore_myopt};
+use crate::flag_spec::{
+    self, is_ephemeral_myopt, is_managed_myopt, is_persisted_myopt, persisted_myopt_specs,
+};
 
-/// Serializes active [`ResolveRequest`] and [`ExecOptions`] flags into Portage
-/// 3.0.83-compatible `mtimedb["resume"]["myopts"]` entries, omitting ephemeral
+/// Serializes active [`ResolveRequest`] and [`ExecOptions`] flags into modern
+/// Portage-compatible `mtimedb["resume"]["myopts"]` entries, omitting ephemeral
 /// UI flags and preserving explicit `false` negations so `EMERGE_DEFAULT_OPTS`
 /// cannot override them on `--resume`.
 pub(super) fn myopts_from_weave_args(
@@ -47,13 +49,13 @@ pub(super) fn myopts_from_weave_args(
 /// ephemeral UI flags.
 pub(super) fn restore_myopts(args: &mut WeaveArgs, myopts: &BTreeMap<String, Value>) {
     let explicit = &args.explicit;
-    let locks = BinpkgLocks::from_state(&args.request, explicit);
+    let mut saved_binpkg = BinpkgState::default();
 
     for (key, val) in myopts {
         if is_ephemeral_myopt(key) {
             continue;
         }
-        // Portage 3.0.83 stores `-U` / `--changed-use` as `--reinstall: "changed-use"`.
+        // Modern Portage stores `-U` / `--changed-use` as `--reinstall: "changed-use"`.
         if key == "--reinstall" {
             if !explicit.changed_use && val.as_str() == Some("changed-use") {
                 args.request.upgrade.changed_use = true;
@@ -67,9 +69,18 @@ pub(super) fn restore_myopts(args: &mut WeaveArgs, myopts: &BTreeMap<String, Val
                 &mut args.request,
                 &mut args.exec,
                 explicit,
-                locks,
+                &mut saved_binpkg,
             );
         }
+    }
+    if saved_binpkg.any_set() {
+        let cli_binpkg = explicit
+            .binpkg_cli
+            .unwrap_or_else(|| BinpkgState::from_explicit_fallback(&args.request, explicit));
+        let mut combined = explicit.binpkg_env.unwrap_or_default();
+        combined.overlay(saved_binpkg);
+        combined.overlay(cli_binpkg);
+        combined.finalize(&mut args.request);
     }
     args.exec.oneshot = args.request.selection.oneshot;
 }
@@ -79,7 +90,11 @@ pub(super) fn is_managed_myopt_key(key: &str) -> bool {
 }
 
 pub(super) fn is_explicit_false_bool_opt(key: &str, val: &Value) -> bool {
-    !is_ephemeral_myopt(key) && parse_json_bool(val) == Some(false)
+    is_persisted_myopt(key) && parse_json_bool(val) == Some(false)
+}
+
+pub(super) fn is_explicit_true_bool_opt(val: &Value) -> bool {
+    parse_json_bool(val) == Some(true)
 }
 
 /// Fallback `--skipfirst` dependent cascade when the skipped first package
@@ -180,13 +195,6 @@ fn active_dep_sources<'a>(
     }
 }
 
-#[derive(Debug)]
-enum DepNode<'a> {
-    Atom(&'a str),
-    AllOf(Vec<DepNode<'a>>),
-    AnyOf(Vec<DepNode<'a>>),
-}
-
 fn dep_string_broken_by_skipped(
     raw: &str,
     enabled_use: &BTreeSet<String>,
@@ -195,11 +203,11 @@ fn dep_string_broken_by_skipped(
     data: &SolverData,
     evaluator: &UseEvaluator,
 ) -> bool {
-    let tokens: Vec<&str> = raw.split_ascii_whitespace().collect();
-    let mut pos = 0;
-    let nodes = parse_dep_nodes(&tokens, &mut pos, enabled_use, true);
-    dep_node_broken(
-        &DepNode::AllOf(nodes),
+    let Ok(expr) = parse_dep_expr(raw) else {
+        return false;
+    };
+    dep_expr_broken(
+        &expr,
         enabled_use,
         skipped_cpvs,
         remaining_cpvs,
@@ -208,54 +216,25 @@ fn dep_string_broken_by_skipped(
     )
 }
 
-fn parse_dep_nodes<'a>(
-    tokens: &[&'a str],
-    pos: &mut usize,
-    enabled_use: &BTreeSet<String>,
-    active: bool,
-) -> Vec<DepNode<'a>> {
-    let mut out = Vec::new();
-    while *pos < tokens.len() {
-        let tok = tokens[*pos];
-        *pos += 1;
-        match tok {
-            ")" => break,
-            "(" => {
-                let children = parse_dep_nodes(tokens, pos, enabled_use, active);
-                if active && !children.is_empty() {
-                    out.push(DepNode::AllOf(children));
-                }
-            }
-            "||" if tokens.get(*pos) == Some(&"(") => {
-                *pos += 1;
-                let children = parse_dep_nodes(tokens, pos, enabled_use, active);
-                if active && !children.is_empty() {
-                    out.push(DepNode::AnyOf(children));
-                }
-            }
-            cond if cond.ends_with('?') && tokens.get(*pos) == Some(&"(") => {
-                *pos += 1;
-                let cond_ok = if let Some(neg) = cond.strip_prefix('!') {
-                    !enabled_use.contains(&neg[..neg.len() - 1])
-                } else {
-                    enabled_use.contains(&cond[..cond.len() - 1])
-                };
-                let children = parse_dep_nodes(tokens, pos, enabled_use, active && cond_ok);
-                if active && cond_ok && !children.is_empty() {
-                    out.push(DepNode::AllOf(children));
-                }
-            }
-            atom if active && !atom.starts_with('!') && atom.contains('/') => {
-                out.push(DepNode::Atom(atom));
-            }
-            _ => {}
+fn dep_expr_is_active(node: &DepExpr<DepAtom>, parent_use: &BTreeSet<String>) -> bool {
+    match node {
+        DepExpr::Item(atom) => !atom.blocker.is_blocker(),
+        DepExpr::AllOf(items) | DepExpr::AnyOf(items) => {
+            items.iter().any(|c| dep_expr_is_active(c, parent_use))
+        }
+        DepExpr::UseCond {
+            flag,
+            negated,
+            body,
+        } => {
+            parent_use.contains(flag) != *negated
+                && body.iter().any(|c| dep_expr_is_active(c, parent_use))
         }
     }
-    out
 }
 
-fn dep_node_broken(
-    node: &DepNode<'_>,
+fn dep_expr_broken(
+    node: &DepExpr<DepAtom>,
     parent_use: &BTreeSet<String>,
     skipped_cpvs: &HashSet<String>,
     remaining_cpvs: &HashSet<&str>,
@@ -263,67 +242,105 @@ fn dep_node_broken(
     evaluator: &UseEvaluator,
 ) -> bool {
     match node {
-        DepNode::Atom(atom) => {
-            !vdb_satisfies_dep_atom(atom, parent_use, data)
+        DepExpr::Item(atom) => {
+            !atom.blocker.is_blocker()
+                && !vdb_satisfies_dep_atom(atom, parent_use, data)
                 && skipped_cpvs
                     .iter()
                     .any(|cpv| candidate_cpv_matches_atom(atom, cpv, parent_use, data, evaluator))
         }
-        DepNode::AllOf(items) => items
+        DepExpr::AllOf(items) => items
             .iter()
-            .any(|c| dep_node_broken(c, parent_use, skipped_cpvs, remaining_cpvs, data, evaluator)),
-        DepNode::AnyOf(branches) => {
-            if branches.is_empty() {
-                return false;
-            }
-            let hits_skipped = branches.iter().any(|b| {
-                dep_node_broken(b, parent_use, skipped_cpvs, remaining_cpvs, data, evaluator)
-            });
-            if !hits_skipped {
-                return false;
-            }
-            !branches
+            .any(|c| dep_expr_broken(c, parent_use, skipped_cpvs, remaining_cpvs, data, evaluator)),
+        DepExpr::UseCond {
+            flag,
+            negated,
+            body,
+        } => {
+            parent_use.contains(flag) != *negated
+                && body.iter().any(|c| {
+                    dep_expr_broken(c, parent_use, skipped_cpvs, remaining_cpvs, data, evaluator)
+                })
+        }
+        DepExpr::AnyOf(branches) => {
+            let active: Vec<&DepExpr<DepAtom>> = branches
                 .iter()
-                .any(|b| dep_node_satisfied(b, parent_use, remaining_cpvs, data, evaluator))
+                .filter(|b| dep_expr_is_active(b, parent_use))
+                .collect();
+            if active.is_empty() {
+                return false;
+            }
+            let hits_skipped = active.iter().any(|b| {
+                dep_expr_broken(b, parent_use, skipped_cpvs, remaining_cpvs, data, evaluator)
+            });
+            hits_skipped
+                && !active
+                    .iter()
+                    .any(|b| dep_expr_satisfied(b, parent_use, remaining_cpvs, data, evaluator))
         }
     }
 }
 
-fn dep_node_satisfied(
-    node: &DepNode<'_>,
+fn dep_expr_satisfied(
+    node: &DepExpr<DepAtom>,
     parent_use: &BTreeSet<String>,
     remaining_cpvs: &HashSet<&str>,
     data: &SolverData,
     evaluator: &UseEvaluator,
 ) -> bool {
     match node {
-        DepNode::Atom(atom) => {
-            vdb_satisfies_dep_atom(atom, parent_use, data)
-                || remaining_cpvs
-                    .iter()
-                    .any(|cpv| candidate_cpv_matches_atom(atom, cpv, parent_use, data, evaluator))
+        DepExpr::Item(atom) => {
+            !atom.blocker.is_blocker()
+                && (vdb_satisfies_dep_atom(atom, parent_use, data)
+                    || remaining_cpvs.iter().any(|cpv| {
+                        candidate_cpv_matches_atom(atom, cpv, parent_use, data, evaluator)
+                    }))
         }
-        DepNode::AllOf(items) => items
+        DepExpr::AllOf(items) => items
             .iter()
-            .all(|c| dep_node_satisfied(c, parent_use, remaining_cpvs, data, evaluator)),
-        DepNode::AnyOf(branches) => branches
+            .filter(|c| dep_expr_is_active(c, parent_use))
+            .all(|c| dep_expr_satisfied(c, parent_use, remaining_cpvs, data, evaluator)),
+        DepExpr::UseCond {
+            flag,
+            negated,
+            body,
+        } => {
+            parent_use.contains(flag) != *negated
+                && body
+                    .iter()
+                    .filter(|c| dep_expr_is_active(c, parent_use))
+                    .all(|c| dep_expr_satisfied(c, parent_use, remaining_cpvs, data, evaluator))
+        }
+        DepExpr::AnyOf(branches) => branches
             .iter()
-            .any(|b| dep_node_satisfied(b, parent_use, remaining_cpvs, data, evaluator)),
+            .filter(|b| dep_expr_is_active(b, parent_use))
+            .any(|b| dep_expr_satisfied(b, parent_use, remaining_cpvs, data, evaluator)),
     }
 }
 
-fn vdb_satisfies_dep_atom(atom: &str, parent_use: &BTreeSet<String>, data: &SolverData) -> bool {
-    let use_bracket = extract_use_bracket(atom);
+fn vdb_satisfies_dep_atom(
+    atom: &DepAtom,
+    parent_use: &BTreeSet<String>,
+    data: &SolverData,
+) -> bool {
+    if atom.blocker.is_blocker() {
+        return false;
+    }
     data.vdb.packages.iter().any(|pkg| {
-        let cpv_s = pkg.cpv.to_string();
-        if !dep_atom_matches_cpv_and_slot(atom, &cpv_s, &pkg.slot.slot) {
+        let repo = (!pkg.repo.is_empty()).then_some(pkg.repo.as_str());
+        if !atom.matches_pkg(&pkg.cpv, Some(&pkg.slot), repo) {
             return false;
         }
-        let Some(bracket) = use_bracket else {
+        if atom.use_deps.is_empty() {
             return true;
-        };
+        }
         let iuse_set = vdb_iuse_set(pkg);
-        use_deps_satisfied(bracket, parent_use, &pkg.use_enabled, iuse_set.as_ref())
+        use_deps_satisfied(
+            &atom.use_deps,
+            parent_use,
+            &pkg.use_enabled,
+            iuse_set.as_ref(),
+        )
     })
 }
 
@@ -340,28 +357,31 @@ fn vdb_iuse_set(pkg: &mortis_store::vdb::VdbPkg) -> Option<HashSet<String>> {
 }
 
 fn candidate_cpv_matches_atom(
-    atom: &str,
+    atom: &DepAtom,
     cpv: &str,
     parent_use: &BTreeSet<String>,
     data: &SolverData,
     evaluator: &UseEvaluator,
 ) -> bool {
-    let use_bracket = extract_use_bracket(atom);
+    if atom.blocker.is_blocker() {
+        return false;
+    }
     if let Some(rp) = data
         .repos
         .packages
         .iter()
         .find(|p| p.cpv.to_string() == cpv)
     {
-        if !dep_atom_matches_cpv_and_slot(atom, cpv, &rp.slot.slot) {
+        let repo = (!rp.repo.is_empty()).then_some(rp.repo.as_str());
+        if !atom.matches_pkg(&rp.cpv, Some(&rp.slot), repo) {
             return false;
         }
-        let Some(bracket) = use_bracket else {
+        if atom.use_deps.is_empty() {
             return true;
-        };
+        }
         let eval = evaluator.eval_use(&PkgMeta::from(rp));
         let iuse: HashSet<String> = eval.iuse_effective.into_iter().collect();
-        return use_deps_satisfied(bracket, parent_use, &eval.enabled, Some(&iuse));
+        return use_deps_satisfied(&atom.use_deps, parent_use, &eval.enabled, Some(&iuse));
     }
     if let Some(bp) = data
         .binpkgs
@@ -369,164 +389,38 @@ fn candidate_cpv_matches_atom(
         .iter()
         .find(|p| p.cpv.to_string() == cpv)
     {
-        if !dep_atom_matches_cpv_and_slot(atom, cpv, &bp.slot.slot) {
+        let repo = (!bp.repo.is_empty()).then_some(bp.repo.as_str());
+        if !atom.matches_pkg(&bp.cpv, Some(&bp.slot), repo) {
             return false;
         }
-        let Some(bracket) = use_bracket else {
+        if atom.use_deps.is_empty() {
             return true;
-        };
+        }
         let iuse = (!bp.iuse.is_empty()).then(|| {
             let mut s: HashSet<String> = bp.iuse.iter().map(|e| e.flag.clone()).collect();
             s.extend(bp.use_enabled.iter().cloned());
             s
         });
-        return use_deps_satisfied(bracket, parent_use, &bp.use_enabled, iuse.as_ref());
+        return use_deps_satisfied(&atom.use_deps, parent_use, &bp.use_enabled, iuse.as_ref());
     }
-    dep_atom_matches_cpv_and_slot(atom, cpv, "")
+    cpv.parse::<Cpv>()
+        .is_ok_and(|parsed| atom.matches_cpv(&parsed))
 }
 
-fn extract_use_bracket(atom: &str) -> Option<&str> {
-    let (_, after) = atom.split_once('[')?;
-    let (inner, _) = after.split_once(']')?;
-    (!inner.is_empty()).then_some(inner)
-}
-
-/// Evaluates PMS §8.2.6.4 `[use]` dependency constraints (`flag`, `-flag`,
-/// `flag?`, `!flag?`, `flag=`, `!flag=`, with optional `(+)`/`(-)` defaults).
 fn use_deps_satisfied(
-    bracket: &str,
+    use_deps: &[UseDep],
     parent_use: &BTreeSet<String>,
     cand_use: &BTreeSet<String>,
     cand_iuse: Option<&HashSet<String>>,
 ) -> bool {
-    for raw in bracket.split(',') {
-        let tok = raw.trim();
-        if tok.is_empty() {
-            continue;
-        }
-        let (mode, body) = if let Some(rest) = tok.strip_suffix('?') {
-            if let Some(r) = rest.strip_prefix('!') {
-                ('n', r) // !flag?: if !parent -> cand disabled
-            } else {
-                ('q', rest) // flag?: if parent -> cand enabled
-            }
-        } else if let Some(rest) = tok.strip_suffix('=') {
-            if let Some(r) = rest.strip_prefix('!') {
-                ('x', r) // !flag=: cand == !parent
-            } else {
-                ('e', rest) // flag=: cand == parent
-            }
-        } else if let Some(rest) = tok.strip_prefix('-') {
-            ('-', rest) // -flag: cand disabled
-        } else {
-            ('+', tok) // flag: cand enabled
-        };
-
-        let (flag, default) = if let Some(f) = body.strip_suffix("(+)") {
-            (f, Some(true))
-        } else if let Some(f) = body.strip_suffix("(-)") {
-            (f, Some(false))
-        } else {
-            (body, None)
-        };
-        if flag.is_empty() {
-            continue;
-        }
-
-        let cand_on = match cand_iuse {
-            Some(iuse) if !iuse.contains(flag) => match default {
-                Some(d) => d,
-                None => return false,
-            },
-            _ => cand_use.contains(flag),
-        };
-        let parent_on = parent_use.contains(flag);
-        let ok = match mode {
-            '+' => cand_on,
-            '-' => !cand_on,
-            'q' => !parent_on || cand_on,
-            'n' => parent_on || !cand_on,
-            'e' => cand_on == parent_on,
-            'x' => cand_on != parent_on,
-            _ => true,
-        };
-        if !ok {
-            return false;
-        }
-    }
-    true
-}
-
-fn dep_atom_matches_cpv_and_slot(atom: &str, cpv: &str, cand_slot: &str) -> bool {
-    let (op, rest) = split_atom_op(atom.trim());
-    if matches!(op, "!" | "!!") {
-        return false;
-    }
-    let no_use = rest.split('[').next().unwrap_or(rest);
-    let no_repo = no_use.split("::").next().unwrap_or(no_use);
-    let (head, req_slot) = match no_repo.split_once(':') {
-        Some((h, s)) => (h, Some(s)),
-        None => (no_repo, None),
-    };
-    if let Some(slot_spec) = req_slot
-        && !cand_slot.is_empty()
-    {
-        let base_req = slot_spec
-            .trim_end_matches(['=', '*'])
-            .split('/')
-            .next()
-            .unwrap_or("");
-        if !base_req.is_empty() && base_req != cand_slot {
-            return false;
-        }
-    }
-
-    let Some((cand_cat, cand_pf)) = cpv.split_once('/') else {
-        return false;
-    };
-    let Some((cand_pn, cand_ver)) = split_pf(cand_pf) else {
-        return false;
-    };
-    let Some((atom_cat, atom_tail)) = head.split_once('/') else {
-        return false;
-    };
-    if atom_cat != cand_cat {
-        return false;
-    }
-    if op.is_empty() {
-        return atom_tail == cand_pn;
-    }
-    let glob = op == "=" && atom_tail.ends_with('*');
-    let stripped = if glob {
-        atom_tail.trim_end_matches('*')
-    } else {
-        atom_tail
-    };
-    let Some((atom_pn, atom_ver)) = split_pf(stripped) else {
-        return false;
-    };
-    if atom_pn != cand_pn {
-        return false;
-    }
-    if glob {
-        return cand_ver.starts_with(atom_ver);
-    }
-    match op {
-        "=" => cand_ver == atom_ver,
-        "~" => strip_revision(cand_ver) == strip_revision(atom_ver),
-        ">=" => crate::completions::cmp_pms_version(cand_ver, atom_ver).is_ge(),
-        "<=" => crate::completions::cmp_pms_version(cand_ver, atom_ver).is_le(),
-        ">" => crate::completions::cmp_pms_version(cand_ver, atom_ver).is_gt(),
-        "<" => crate::completions::cmp_pms_version(cand_ver, atom_ver).is_lt(),
-        _ => false,
-    }
-}
-
-fn strip_revision(ver: &str) -> &str {
-    match ver.rsplit_once("-r") {
-        Some((base, rev)) if !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_digit()) => base,
-        _ => ver,
-    }
+    use_deps.iter().all(|ud| {
+        let in_iuse = cand_iuse.is_none_or(|iuse| iuse.contains(&ud.flag));
+        ud.matches_target(
+            parent_use.contains(&ud.flag),
+            in_iuse,
+            cand_use.contains(&ud.flag),
+        )
+    })
 }
 
 #[cfg(test)]

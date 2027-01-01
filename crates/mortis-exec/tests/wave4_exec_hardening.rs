@@ -13,7 +13,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
@@ -73,13 +73,12 @@ fn seed_staged_ebuild(
 fn sec2_merge_helper_blocks_symlink_writes_hardlinks_fifos_bz2_bomb_and_symlink_chmod() {
     // Part A: `portage_merge_fallback.py`'s `_write_file_nofollow` and `_rmtree_force`
     // reject symlinks, dangling symlinks, hardlinks, FIFOs, and symlinked chmod targets.
-    let fallback_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/portage_merge_fallback.py");
+    let fallback_src = common::combined_merge_script("src/portage_merge_fallback.py");
     let script = r#"
 import errno, os, stat, sys, tempfile, shutil
 
 ns = {}
-with open(sys.argv[1], "r", encoding="utf-8") as fh:
-    exec(compile(fh.read(), sys.argv[1], "exec"), ns)
+exec(compile(sys.argv[1], "portage_merge_fallback.py", "exec"), ns)
 
 _rmtree_force = ns["_rmtree_force"]
 _write_file_nofollow = ns["_write_file_nofollow"]
@@ -191,7 +190,7 @@ finally:
 
     let out = clean_python_cmd()
         .args(["-c", script])
-        .arg(&fallback_path)
+        .arg(&fallback_src)
         .output()
         .expect("spawn python3 for SEC-2 portage_merge_fallback test");
     assert!(

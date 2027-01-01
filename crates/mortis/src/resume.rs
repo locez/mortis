@@ -578,6 +578,10 @@ fn merge_resumed_myopts(
     for (k, v) in original {
         if !opts::is_managed_myopt_key(&k) {
             merged.entry(k).or_insert(v);
+        } else if k == "--select" && opts::is_explicit_true_bool_opt(&v) {
+            merged
+                .entry("--oneshot".to_owned())
+                .or_insert(Value::String("n".to_owned()));
         } else if opts::is_explicit_false_bool_opt(&k, &v) {
             merged.entry(k).or_insert(Value::String("n".to_owned()));
         }

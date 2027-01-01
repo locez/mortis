@@ -486,17 +486,6 @@ fn eval_vdb_visibility(
     }
 }
 
-/// Returns `true` when `eapi` is a globally supported PMS EAPI (`0`..=`9`).
-///
-/// `VIS-01`: `layout.conf` `eapis-banned` is QA-only in Portage
-/// (`RepoConfig.eapi_is_banned`) and never masks candidates in SAT/depclean.
-pub(crate) fn eapi_is_supported(eapi: &str) -> bool {
-    matches!(
-        eapi.trim(),
-        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
-    )
-}
-
 /// Returns `true` when `chost` is empty or accepted by `accept_chosts`
 /// (`VIS-06`, Portage `config._accept_chost`).
 pub(crate) fn chost_is_accepted(accept_chosts: &[String], chost: &str) -> bool {
@@ -508,8 +497,11 @@ pub(crate) fn chost_is_accepted(accept_chosts: &[String], chost: &str) -> bool {
             .any(|pat| chost_matches_pattern(chost, pat))
 }
 
+/// `VIS-01`: Rejects unsupported EAPIs (`layout.conf` `eapis-banned` is
+/// QA-only in Portage `RepoConfig.eapi_is_banned` and never masks candidates
+/// in SAT/depclean).
 fn check_eapi_exclusion(eapi: &str) -> Option<ExclusionTag> {
-    if !eapi_is_supported(eapi) {
+    if !mortis_pms::is_supported_eapi(eapi) {
         return Some(ExclusionTag::InvalidMetadata {
             detail: format!("EAPI {eapi} is not supported"),
         });

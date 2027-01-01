@@ -652,3 +652,363 @@ fn phase_env_enforces_root_confinement_two_level_symlinks_traversability_and_pan
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn phase_env_allows_trusted_portage_subdir_symlink_and_blocks_deeper_or_untrusted_symlinks() {
+    let root = mk_tmp("portage-sym");
+    let ptmp = root.join("var-tmp");
+    let tmpfs_portage = root.join("mnt-tmpfs-portage");
+    fs::create_dir_all(&ptmp).unwrap();
+    fs::create_dir_all(tmpfs_portage.join("app-misc/demo-1.0/build-info")).unwrap();
+    fs::write(
+        tmpfs_portage.join("app-misc/demo-1.0/build-info/environment.bz2"),
+        bz2_bytes(b"export FROM_TMPFS_PORTAGE=1\n"),
+    )
+    .unwrap();
+
+    // 1. `<tmpdir>/portage -> <real_target>` symlink owned by current user succeeds
+    //    for `stage_phase_build_dir` and extracts `temp/environment` + `temp/environment.raw`.
+    symlink(&tmpfs_portage, ptmp.join("portage")).unwrap();
+    let bdir = ptmp.join("portage/app-misc/demo-1.0");
+    let staged = stage_phase_build_dir(Some(&bdir), None, &root, Some(&ptmp), false).unwrap();
+    assert!(!staged.owns_temp_dir());
+    assert_eq!(staged.path(), bdir.as_path());
+    assert_eq!(
+        fs::read(tmpfs_portage.join("app-misc/demo-1.0/temp/environment")).unwrap(),
+        b"export FROM_TMPFS_PORTAGE=1\n"
+    );
+    assert!(
+        tmpfs_portage
+            .join("app-misc/demo-1.0/temp/environment.raw")
+            .is_file()
+    );
+
+    // 2. Non-`portage` symlink directly under `<tmpdir>` STILL fails closed with ELOOP.
+    let evil = root.join("evil-target");
+    fs::create_dir_all(&evil).unwrap();
+    symlink(&evil, ptmp.join("other")).unwrap();
+    let err = stage_phase_build_dir(
+        Some(&ptmp.join("other/app-misc/pkg-1.0")),
+        None,
+        &root,
+        Some(&ptmp),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+
+    // 3. Symlinks deeper inside (`<tmpdir>/portage/<cat>` and `<tmpdir>/portage/<cat>/<pf>`)
+    //    STILL fail closed with ELOOP and never touch the symlink target.
+    symlink(&evil, tmpfs_portage.join("evil-cat")).unwrap();
+    let err = stage_phase_build_dir(
+        Some(&ptmp.join("portage/evil-cat/demo-1.0")),
+        None,
+        &root,
+        Some(&ptmp),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+    assert!(!evil.join("demo-1.0").exists());
+
+    fs::create_dir_all(tmpfs_portage.join("app-misc")).unwrap();
+    symlink(&evil, tmpfs_portage.join("app-misc/evil-pkg-1.0")).unwrap();
+    let err = stage_phase_build_dir(
+        Some(&ptmp.join("portage/app-misc/evil-pkg-1.0")),
+        None,
+        &root,
+        Some(&ptmp),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+    assert!(!evil.join("temp").exists());
+
+    // 4. Symlink `<tmpdir>/portage` pointing to a regular file or dangling target fails closed.
+    let file_target = root.join("not-a-dir");
+    fs::write(&file_target, b"plain").unwrap();
+    let ptmp_file = root.join("ptmp-file");
+    fs::create_dir_all(&ptmp_file).unwrap();
+    symlink(&file_target, ptmp_file.join("portage")).unwrap();
+    let err = stage_phase_build_dir(
+        Some(&ptmp_file.join("portage/app-misc/demo-1.0")),
+        None,
+        &root,
+        Some(&ptmp_file),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENOTDIR), "{err}");
+
+    let ptmp_dangling = root.join("ptmp-dangling");
+    fs::create_dir_all(&ptmp_dangling).unwrap();
+    symlink(root.join("does-not-exist"), ptmp_dangling.join("portage")).unwrap();
+    let err = stage_phase_build_dir(
+        Some(&ptmp_dangling.join("portage/app-misc/demo-1.0")),
+        None,
+        &root,
+        Some(&ptmp_dangling),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound, "{err}");
+    assert!(!root.join("does-not-exist").exists());
+
+    // 5. Direct fd-level untrusted-owner check: simulating root (`euid == 0`) MUST reject
+    //    a non-root symlink with ELOOP EVEN WHEN `portage_uid == Some(current_euid())`!
+    let euid = current_euid();
+    if euid != 0 {
+        let ptmp_fd = open_dir_nofollow(&ptmp).unwrap();
+        let other_portage_uid = euid.wrapping_add(1).max(1);
+        let err_portage_sym =
+            maybe_follow_trusted_portage_symlink(ptmp_fd.as_raw_fd(), 0, Some(euid)).unwrap_err();
+        assert_eq!(
+            err_portage_sym.raw_os_error(),
+            Some(libc::ELOOP),
+            "root must reject portage-owned symlink: {err_portage_sym}"
+        );
+        let err =
+            maybe_follow_trusted_portage_symlink(ptmp_fd.as_raw_fd(), 0, Some(other_portage_uid))
+                .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+        let err_none =
+            maybe_follow_trusted_portage_symlink(ptmp_fd.as_raw_fd(), 0, None).unwrap_err();
+        assert_eq!(err_none.raw_os_error(), Some(libc::ELOOP), "{err_none}");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn phase_env_portage_symlink_owner_policy_enforces_root_and_nonroot_rules() {
+    // Symlink owner policy:
+    // - Root mode (`euid == 0`): ONLY uid 0 is trusted (NEVER `portage_uid`!).
+    assert!(is_trusted_portage_symlink_owner(0, 0));
+    assert!(!is_trusted_portage_symlink_owner(250, 0));
+    assert!(!is_trusted_portage_symlink_owner(1000, 0));
+
+    // - Non-root mode (`euid != 0`): ONLY uid 0 or `euid` is trusted.
+    assert!(is_trusted_portage_symlink_owner(1000, 1000));
+    assert!(is_trusted_portage_symlink_owner(0, 1000));
+    assert!(!is_trusted_portage_symlink_owner(250, 1000));
+    assert!(!is_trusted_portage_symlink_owner(1001, 1000));
+
+    // Target directory owner policy:
+    // - Root mode (`euid == 0`): uid 0 or `portage_uid` is trusted; other users rejected.
+    assert!(is_trusted_portage_target_dir_owner(0, 0, Some(250)));
+    assert!(is_trusted_portage_target_dir_owner(250, 0, Some(250)));
+    assert!(!is_trusted_portage_target_dir_owner(1000, 0, Some(250)));
+    assert!(is_trusted_portage_target_dir_owner(0, 0, None));
+    assert!(!is_trusted_portage_target_dir_owner(250, 0, None));
+
+    // - Non-root mode (`euid != 0`): uid 0, `portage_uid`, or `euid` is trusted.
+    assert!(is_trusted_portage_target_dir_owner(1000, 1000, Some(250)));
+    assert!(is_trusted_portage_target_dir_owner(0, 1000, Some(250)));
+    assert!(is_trusted_portage_target_dir_owner(250, 1000, Some(250)));
+    assert!(!is_trusted_portage_target_dir_owner(1001, 1000, Some(250)));
+    assert!(is_trusted_portage_target_dir_owner(1000, 1000, None));
+    assert!(is_trusted_portage_target_dir_owner(0, 1000, None));
+    assert!(!is_trusted_portage_target_dir_owner(1001, 1000, None));
+}
+
+#[test]
+fn phase_env_portage_symlink_hop_by_hop_chains_relative_targets_loops_and_target_owner() {
+    let root = mk_tmp("portage-hops");
+    let euid = current_euid();
+
+    // 1. Multi-hop trusted symlink chain (abs hop1 -> rel hop2 with `..` & `.` -> real target).
+    let real_target = root.join("real-target/portage-dir");
+    fs::create_dir_all(real_target.join("app-misc/hop-1.0/build-info")).unwrap();
+    fs::write(
+        real_target.join("app-misc/hop-1.0/build-info/environment.bz2"),
+        bz2_bytes(b"export HOP_OK=1\n"),
+    )
+    .unwrap();
+    let mid_dir = root.join("mid");
+    fs::create_dir_all(&mid_dir).unwrap();
+    let hop2 = mid_dir.join("hop2");
+    symlink("../real-target/./portage-dir", &hop2).unwrap();
+
+    let ptmp = root.join("ptmp");
+    fs::create_dir_all(&ptmp).unwrap();
+    symlink(&hop2, ptmp.join("portage")).unwrap();
+
+    let bdir = ptmp.join("portage/app-misc/hop-1.0");
+    stage_phase_build_dir(Some(&bdir), None, &root, Some(&ptmp), false).unwrap();
+    assert_eq!(
+        fs::read(real_target.join("app-misc/hop-1.0/temp/environment")).unwrap(),
+        b"export HOP_OK=1\n"
+    );
+
+    // 2. Relative first-hop symlink (`portage -> ../real-target/portage-dir`) succeeds.
+    let ptmp_rel = root.join("ptmp-rel");
+    fs::create_dir_all(&ptmp_rel).unwrap();
+    symlink("../real-target/portage-dir", ptmp_rel.join("portage")).unwrap();
+    let ptmp_rel_fd = open_dir_nofollow(&ptmp_rel).unwrap();
+    let resolved_fd = maybe_follow_trusted_portage_symlink(ptmp_rel_fd.as_raw_fd(), euid, None)
+        .unwrap()
+        .expect("relative symlink should resolve");
+    let st_real = fstat_fd(open_dir_nofollow(&real_target).unwrap().as_raw_fd()).unwrap();
+    let st_got = fstat_fd(resolved_fd.as_raw_fd()).unwrap();
+    assert_eq!(
+        (st_got.st_dev, st_got.st_ino),
+        (st_real.st_dev, st_real.st_ino)
+    );
+
+    // 3. Untrusted 2nd hop fails closed with ELOOP when verified under `euid == 0`.
+    if euid != 0 {
+        let mid_fd = open_dir_nofollow(&mid_dir).unwrap();
+        let err_hop2 = read_trusted_symlink(mid_fd.as_raw_fd(), c"hop2", 0).unwrap_err();
+        assert_eq!(err_hop2.raw_os_error(), Some(libc::ELOOP), "{err_hop2}");
+
+        // 4. Target dir owner check: root accepts `portage_uid` as target dir owner,
+        //    but rejects an unrelated user's target directory with PermissionDenied.
+        let real_fd = open_dir_nofollow(&real_target).unwrap();
+        verify_portage_target_dir(real_fd.as_raw_fd(), 0, Some(euid)).unwrap();
+        let other_uid = euid.wrapping_add(1).max(1);
+        let err_owner =
+            verify_portage_target_dir(real_fd.as_raw_fd(), 0, Some(other_uid)).unwrap_err();
+        assert_eq!(err_owner.kind(), ErrorKind::PermissionDenied, "{err_owner}");
+        let err_none = verify_portage_target_dir(real_fd.as_raw_fd(), 0, None).unwrap_err();
+        assert_eq!(err_none.kind(), ErrorKind::PermissionDenied, "{err_none}");
+    }
+
+    // 5. Symlink loop (`a -> b`, `b -> a`) and >16-hop chain fail closed with ELOOP.
+    let loop_dir = root.join("loop-ptmp");
+    fs::create_dir_all(&loop_dir).unwrap();
+    symlink("loop-b", loop_dir.join("portage")).unwrap();
+    symlink("portage", loop_dir.join("loop-b")).unwrap();
+    let loop_fd = open_dir_nofollow(&loop_dir).unwrap();
+    let err_loop =
+        maybe_follow_trusted_portage_symlink(loop_fd.as_raw_fd(), euid, None).unwrap_err();
+    assert_eq!(err_loop.raw_os_error(), Some(libc::ELOOP), "{err_loop}");
+
+    let deep_dir = root.join("deep-ptmp");
+    fs::create_dir_all(&deep_dir).unwrap();
+    symlink(&real_target, deep_dir.join("h17")).unwrap();
+    for i in (1..=16).rev() {
+        symlink(format!("h{}", i + 1), deep_dir.join(format!("h{i}"))).unwrap();
+    }
+    symlink("h1", deep_dir.join("portage")).unwrap();
+    let deep_fd = open_dir_nofollow(&deep_dir).unwrap();
+    let err_deep =
+        maybe_follow_trusted_portage_symlink(deep_fd.as_raw_fd(), euid, None).unwrap_err();
+    assert_eq!(err_deep.raw_os_error(), Some(libc::ELOOP), "{err_deep}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn phase_env_package_env_symlinked_portage_tmpdir_override_resolves_and_stages() {
+    use crate::portage_merge::resolve_phase_portage_tmpdir;
+
+    let root = mk_tmp("pkg-env-tmpdir");
+    let global_tmpdir = root.join("global-tmp");
+    let real_fast = root.join("mnt-nvme/fast");
+    let real_fast_portage = root.join("mnt-tmpfs/fast-portage");
+    fs::create_dir_all(&global_tmpdir).unwrap();
+    fs::create_dir_all(real_fast.join("tmp")).unwrap();
+    fs::create_dir_all(real_fast_portage.join("app-misc/fastpkg-1.0/build-info")).unwrap();
+    fs::write(
+        real_fast_portage.join("app-misc/fastpkg-1.0/build-info/environment.bz2"),
+        bz2_bytes(b"export FAST_ENV=1\n"),
+    )
+    .unwrap();
+
+    // Symlinked ancestor `/fast -> <real>/fast` AND symlinked `/fast/tmp/portage -> <tmpfs>`.
+    let fast_link = root.join("fast");
+    symlink(&real_fast, &fast_link).unwrap();
+    let pkg_tmpdir = fast_link.join("tmp");
+    symlink(&real_fast_portage, real_fast.join("tmp/portage")).unwrap();
+
+    // 1. Payload `portage_tmpdir` override takes precedence over global `default_tmpdir`.
+    let req = serde_json::json!({
+        "phase": "postinst",
+        "cpv": "app-misc/fastpkg-1.0",
+        "portage_tmpdir": pkg_tmpdir,
+    });
+    let resolved = resolve_phase_portage_tmpdir(&req, Some(&global_tmpdir));
+    assert_eq!(resolved.as_deref(), Some(pkg_tmpdir.as_path()));
+
+    // Missing, null, blank, relative, or `..`-containing payload `portage_tmpdir`
+    // falls back safely to global `default_tmpdir`.
+    for fallback_req in [
+        serde_json::json!({"phase": "postinst"}),
+        serde_json::json!({"phase": "postinst", "portage_tmpdir": null}),
+        serde_json::json!({"phase": "postinst", "portage_tmpdir": "   "}),
+        serde_json::json!({"phase": "postinst", "portage_tmpdir": "rel/tmp"}),
+        serde_json::json!({"phase": "postinst", "portage_tmpdir": "./rel/tmp"}),
+        serde_json::json!({"phase": "postinst", "portage_tmpdir": "/var/tmp/../etc"}),
+        serde_json::json!({"phase": "postinst", "portage_tmpdir": "/var/tmp/.."}),
+    ] {
+        assert_eq!(
+            resolve_phase_portage_tmpdir(&fallback_req, Some(&global_tmpdir)).as_deref(),
+            Some(global_tmpdir.as_path()),
+            "unsafe override should fall back: {fallback_req}"
+        );
+    }
+    assert_eq!(
+        resolve_phase_portage_tmpdir(
+            &serde_json::json!({"phase": "postinst", "portage_tmpdir": "rel/tmp"}),
+            Some(Path::new("/var/tmp/../etc")),
+        ),
+        None
+    );
+
+    // 2. Without the per-package override (only global_tmpdir + effective_root = `/`),
+    //    staging under symlinked `/fast/tmp/portage/app-misc/fastpkg-1.0` fails with ELOOP
+    //    when effective_root is `/` (or outside `root`).
+    let build_dir = pkg_tmpdir.join("portage/app-misc/fastpkg-1.0");
+    let err_without_override = stage_phase_build_dir(
+        Some(&build_dir),
+        None,
+        &global_tmpdir,
+        Some(&global_tmpdir),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_without_override.raw_os_error(),
+        Some(libc::ELOOP),
+        "{err_without_override}"
+    );
+
+    // 3. With `resolve_phase_portage_tmpdir` supplying `pkg_tmpdir`, staging succeeds
+    //    across BOTH `<fast>/tmp/portage/<cat>/<pf>` AND `<fast>/tmp/mortis-gpkg-1/<cat>/<pf>`!
+    stage_phase_build_dir(
+        Some(&build_dir),
+        None,
+        &global_tmpdir,
+        resolved.as_deref(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(real_fast_portage.join("app-misc/fastpkg-1.0/temp/environment")).unwrap(),
+        b"export FAST_ENV=1\n"
+    );
+
+    let gpkg_stage = pkg_tmpdir.join("mortis-gpkg-1/app-misc/fastpkg-1.0");
+    fs::create_dir_all(real_fast.join("tmp/mortis-gpkg-1/app-misc/fastpkg-1.0/build-info"))
+        .unwrap();
+    fs::write(
+        real_fast.join("tmp/mortis-gpkg-1/app-misc/fastpkg-1.0/build-info/environment.bz2"),
+        bz2_bytes(b"export GPKG_FAST=1\n"),
+    )
+    .unwrap();
+    stage_phase_build_dir(
+        Some(&gpkg_stage),
+        None,
+        &global_tmpdir,
+        resolved.as_deref(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        fs::read(real_fast.join("tmp/mortis-gpkg-1/app-misc/fastpkg-1.0/temp/environment"))
+            .unwrap(),
+        b"export GPKG_FAST=1\n"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

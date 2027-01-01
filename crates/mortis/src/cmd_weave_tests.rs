@@ -802,3 +802,47 @@ print(json.dumps({"ok": True}))
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn matching_installed_world_atom_uses_pms_version_equality_and_glob_boundaries() {
+    let mut data = sample_solver_data();
+    data.vdb = VdbIndex::from_packages(vec![
+        vdb_pkg("app-misc/foo-1.0-r0", "0", "gentoo"),
+        vdb_pkg("app-misc/bar-1.0", "0", "gentoo"),
+        vdb_pkg("app-misc/ten-10.0", "0", "gentoo"),
+        vdb_pkg("app-misc/pre-1.0_pre1", "0", "gentoo"),
+        vdb_pkg("app-misc/patch-1.0_p1", "0", "gentoo"),
+    ]);
+
+    // PMS `=` equality treats `1.0` and `1.0-r0` as identical in both directions.
+    assert_eq!(
+        matching_installed_world_atom(&data, "=app-misc/foo-1.0").as_deref(),
+        Some("app-misc/foo")
+    );
+    assert_eq!(
+        matching_installed_world_atom(&data, "=app-misc/bar-1.0-r0").as_deref(),
+        Some("app-misc/bar")
+    );
+    assert_eq!(
+        matching_installed_world_atom(&data, "=app-misc/foo-1.0-r1"),
+        None
+    );
+
+    // PMS `=*` glob respects digit/suffix boundaries (`1*` != `10.0`, `1.0_p*` != `1.0_pre1`).
+    assert_eq!(
+        matching_installed_world_atom(&data, "=app-misc/foo-1*").as_deref(),
+        Some("app-misc/foo")
+    );
+    assert_eq!(
+        matching_installed_world_atom(&data, "=app-misc/ten-1*"),
+        None
+    );
+    assert_eq!(
+        matching_installed_world_atom(&data, "=app-misc/patch-1.0_p*").as_deref(),
+        Some("app-misc/patch")
+    );
+    assert_eq!(
+        matching_installed_world_atom(&data, "=app-misc/pre-1.0_p*"),
+        None
+    );
+}

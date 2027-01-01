@@ -231,6 +231,29 @@ impl RepoIndex {
         }
     }
 
+    /// Exhaustively destructures every field of [`RepoIndex`] for snapshot
+    /// sanitization so adding any new field causes a compile error here until
+    /// it is explicitly sanitized or audited as transient in-memory state.
+    pub(crate) fn sanitize_with(
+        &mut self,
+        f: impl FnOnce(&mut Vec<RepoPkg>, &mut HashMap<Cpn, Vec<UncachedEbuild>>, &mut Vec<String>),
+    ) {
+        let Self {
+            packages,
+            // Derived lookup map (`Cpn -> indices`), no secrets or host paths:
+            by_cpn: _,
+            uncached_by_cpn,
+            warnings,
+            // Transient in-memory cache/freshness state (omitted from SnapshotWireDto):
+            validated_cpns: _,
+            has_md5_entries: _,
+            fast_tree_repos: _,
+            repo_freshness_meta: _,
+            allowed_categories: _,
+        } = self;
+        f(packages, uncached_by_cpn, warnings);
+    }
+
     /// Returns the stacked category allowlist cached during [`load_repos`]
     /// (and its summary/query variants), if category manifests existed on disk.
     pub fn configured_categories(&self) -> Option<&BTreeSet<String>> {

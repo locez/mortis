@@ -9,10 +9,11 @@
 //! `vdb_dir` reads, panic-safe partial-file cleanup, and RAII temporary
 //! staging removal on drop (even on RPC error, timeout, or async cancellation).
 
-use std::ffi::CStr;
+use std::ffi::{CStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,10 +21,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use bzip2::read::MultiBzDecoder;
 use mortis_store::sys::root_path::{normalize_lexical, resolve_in_root_path};
 use mortis_store::sys::safe_fs::{
-    OpenDirErr, classify_openat_err, current_euid, ensure_subdir_at_nofollow, fchmod_fd, fchown_fd,
-    fstat_fd, fstatat_nofollow, is_effective_root, is_root_slash, mkdirat_mode, open_dir_nofollow,
-    openat_dir_nofollow, openat_nofollow, openat_regular_nofollow, path_to_cstring, random_u64,
-    remove_path_nofollow, unlinkat_entry,
+    OpenDirErr, classify_openat_err, current_euid, dup_cloexec, ensure_subdir_at_nofollow,
+    fchmod_fd, fchown_fd, fstat_fd, fstatat_nofollow, is_effective_root, is_root_slash,
+    mkdirat_mode, open_dir_nofollow, openat_dir_nofollow, openat_nofollow, openat_regular_nofollow,
+    path_to_cstring, random_u64, remove_path_nofollow, unlinkat_entry,
 };
 
 use crate::jobserver::{is_traversable_by, lookup_portage_ids};
@@ -268,6 +269,185 @@ fn open_dir_allow_root_symlink(path: &Path) -> io::Result<OwnedFd> {
     Ok(file.into())
 }
 
+/// Maximum symlink hops and queued components while resolving `<PORTAGE_TMPDIR>/portage`.
+const MAX_PORTAGE_SYMLINK_HOPS: usize = 16;
+const MAX_PORTAGE_SYMLINK_STEPS: usize = 256;
+
+/// Reads symlink `name` relative to `dir_fd` via `readlinkat(2)` with bounded
+/// buffer growth, retrying on `EINTR`.
+#[allow(unsafe_code)]
+fn readlinkat_path(dir_fd: RawFd, name: &CStr) -> io::Result<PathBuf> {
+    let mut buf = vec![0u8; 4096];
+    loop {
+        // SAFETY: `dir_fd` is open, `name` is NUL-terminated, and `buf` is writable.
+        let n =
+            unsafe { libc::readlinkat(dir_fd, name.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        let len = n as usize;
+        if len < buf.len() {
+            buf.truncate(len);
+            return Ok(PathBuf::from(OsString::from_vec(buf)));
+        }
+        if buf.len() >= 64 * 1024 {
+            return Err(io::Error::from_raw_os_error(libc::ENAMETOOLONG));
+        }
+        buf.resize(buf.len() * 2, 0);
+    }
+}
+
+/// Trusts a symlink hop owner ONLY if `0` when running as root (`euid == 0`,
+/// blocking compromised `portage` userpriv swaps), or `0 | euid` when non-root.
+pub(crate) fn is_trusted_portage_symlink_owner(symlink_uid: u32, euid: u32) -> bool {
+    symlink_uid == 0 || (euid != 0 && symlink_uid == euid)
+}
+
+/// Trusts the resolved `<PORTAGE_TMPDIR>/portage` target directory owner when
+/// `0` or `portage_uid` (plus `euid` when non-root).
+pub(crate) fn is_trusted_portage_target_dir_owner(
+    target_uid: u32,
+    euid: u32,
+    portage_uid: Option<u32>,
+) -> bool {
+    target_uid == 0 || Some(target_uid) == portage_uid || (euid != 0 && target_uid == euid)
+}
+
+/// Reads symlink `name` inside `dir_fd` after verifying `S_IFLNK` and trusted
+/// owner both before and after `readlinkat` (matching `(st_dev, st_ino)`).
+fn read_trusted_symlink(dir_fd: RawFd, name: &CStr, euid: u32) -> io::Result<PathBuf> {
+    let st_before = fstatat_nofollow(dir_fd, name)?;
+    if (st_before.st_mode & libc::S_IFMT) != libc::S_IFLNK
+        || !is_trusted_portage_symlink_owner(st_before.st_uid, euid)
+    {
+        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+    }
+    let target = readlinkat_path(dir_fd, name)?;
+    let st_after = fstatat_nofollow(dir_fd, name)?;
+    if (st_after.st_mode & libc::S_IFMT) != libc::S_IFLNK
+        || st_after.st_dev != st_before.st_dev
+        || st_after.st_ino != st_before.st_ino
+        || !is_trusted_portage_symlink_owner(st_after.st_uid, euid)
+    {
+        return Err(io::Error::from_raw_os_error(libc::ELOOP));
+    }
+    if target.as_os_str().is_empty() {
+        return Err(io::Error::from_raw_os_error(libc::ENOENT));
+    }
+    Ok(target)
+}
+
+enum WalkStep {
+    Parent,
+    Normal(OsString),
+}
+
+fn push_symlink_target(
+    target: &Path,
+    cur_fd: &mut OwnedFd,
+    stack: &mut Vec<WalkStep>,
+) -> io::Result<()> {
+    if target.is_absolute() {
+        *cur_fd = open_dir_nofollow(Path::new("/"))?;
+    }
+    for comp in target.components().rev() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => stack.push(WalkStep::Parent),
+            Component::Normal(seg) => stack.push(WalkStep::Normal(seg.to_os_string())),
+            Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "unexpected path prefix in symlink target",
+                ));
+            }
+        }
+        if stack.len() > MAX_PORTAGE_SYMLINK_STEPS {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+    }
+    Ok(())
+}
+
+/// Verifies via `fstat(2)` that an opened `<PORTAGE_TMPDIR>/portage` target
+/// descriptor is a directory owned by a trusted account.
+fn verify_portage_target_dir(fd: RawFd, euid: u32, portage_uid: Option<u32>) -> io::Result<()> {
+    let target_st = fstat_fd(fd)?;
+    if (target_st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    if !is_trusted_portage_target_dir_owner(target_st.st_uid, euid, portage_uid) {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!(
+                "untrusted portage symlink target directory owner uid {}",
+                target_st.st_uid
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolves a `<PORTAGE_TMPDIR>/portage` symlink hop-by-hop (bounded to
+/// [`MAX_PORTAGE_SYMLINK_HOPS`]) via `readlinkat` + `O_NOFOLLOW`, verifying
+/// symlink owner at every hop and target directory owner on the final fd.
+fn maybe_follow_trusted_portage_symlink(
+    base_fd: RawFd,
+    euid: u32,
+    portage_uid: Option<u32>,
+) -> io::Result<Option<OwnedFd>> {
+    let st_init = match fstatat_nofollow(base_fd, c"portage") {
+        Ok(st) => st,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if (st_init.st_mode & libc::S_IFMT) != libc::S_IFLNK {
+        return Ok(None);
+    }
+
+    let first_target = read_trusted_symlink(base_fd, c"portage", euid)?;
+    let mut cur_fd = dup_cloexec(base_fd)?;
+    let mut stack: Vec<WalkStep> = Vec::new();
+    let mut hops: usize = 1;
+    push_symlink_target(&first_target, &mut cur_fd, &mut stack)?;
+
+    while let Some(step) = stack.pop() {
+        match step {
+            WalkStep::Parent => cur_fd = openat_dir_nofollow(cur_fd.as_raw_fd(), c"..")?,
+            WalkStep::Normal(seg) => {
+                let c_seg = path_to_cstring(Path::new(&seg))?;
+                match openat_dir_nofollow(cur_fd.as_raw_fd(), &c_seg) {
+                    Ok(next_fd) => cur_fd = next_fd,
+                    Err(e) => match classify_openat_err(cur_fd.as_raw_fd(), &c_seg, e) {
+                        OpenDirErr::Symlink => {
+                            hops += 1;
+                            if hops > MAX_PORTAGE_SYMLINK_HOPS {
+                                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                            }
+                            let target = read_trusted_symlink(cur_fd.as_raw_fd(), &c_seg, euid)?;
+                            push_symlink_target(&target, &mut cur_fd, &mut stack)?;
+                        }
+                        OpenDirErr::NotDir => {
+                            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                        }
+                        OpenDirErr::NotFound => {
+                            return Err(io::Error::from_raw_os_error(libc::ENOENT));
+                        }
+                        OpenDirErr::Io(err) => return Err(err),
+                    },
+                }
+            }
+        }
+    }
+
+    verify_portage_target_dir(cur_fd.as_raw_fd(), euid, portage_uid)?;
+    Ok(Some(cur_fd))
+}
+
 /// Validates a host candidate base directory for temporary phase staging,
 /// canonicalizing host symlinks (e.g. `/var/tmp -> /data/tmp`) and ensuring
 /// `portage` traversability when running as root (`E1-07`).
@@ -440,37 +620,58 @@ fn create_temp_phase_build_dir(portage_tmpdir: Option<&Path>) -> io::Result<Temp
 /// (considering `portage_tmpdir`, non-`/` `effective_root`,
 /// `std::env::temp_dir()`, and `/var/tmp` sorted deepest-first with ties broken
 /// in that priority order, falling back to `/` or `.`), allowing legitimate
-/// host symlinks at or above that trusted base (such as `/var/tmp -> /data/tmp`),
-/// and returns `(base_fd, relative_tail)` so every segment below the base is
-/// walked strictly with `O_NOFOLLOW | O_DIRECTORY`.
+/// host symlinks at or above that trusted base (such as `/var/tmp -> /data/tmp`)
+/// plus a trusted-owner `<PORTAGE_TMPDIR>/portage` symlink (such as
+/// `/var/tmp/portage -> /mnt/tmpfs/portage`), and returns `(base_fd,
+/// relative_tail)` so every segment below the base is walked strictly with
+/// `O_NOFOLLOW | O_DIRECTORY`.
 fn open_trusted_build_dir_base(
     build_dir_norm: &Path,
     effective_root: &Path,
     portage_tmpdir: Option<&Path>,
 ) -> io::Result<(OwnedFd, PathBuf)> {
     let env_tmp = std::env::temp_dir();
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(4);
+    let mut candidates: Vec<(PathBuf, bool)> = Vec::with_capacity(4);
+    let mut push_cand = |path: PathBuf, allow_portage_sym: bool| {
+        if let Some(existing) = candidates.iter_mut().find(|(p, _)| *p == path) {
+            existing.1 |= allow_portage_sym;
+        } else {
+            candidates.push((path, allow_portage_sym));
+        }
+    };
     if let Some(ptmp) = portage_tmpdir.filter(|p| !p.as_os_str().is_empty()) {
-        candidates.push(normalize_lexical(ptmp));
+        push_cand(normalize_lexical(ptmp), true);
     }
     if !effective_root.as_os_str().is_empty() && !is_root_slash(effective_root) {
-        candidates.push(normalize_lexical(effective_root));
+        push_cand(normalize_lexical(effective_root), false);
     }
     if !env_tmp.as_os_str().is_empty() {
-        candidates.push(normalize_lexical(&env_tmp));
+        push_cand(normalize_lexical(&env_tmp), false);
     }
-    candidates.push(PathBuf::from("/var/tmp"));
+    push_cand(PathBuf::from("/var/tmp"), true);
     // Stable sort deepest-first so a deeper trusted base nested inside a
     // shallower one (e.g. symlinked `effective_root` under `/var/tmp`) wins,
     // while equal-depth ties preserve the priority order above.
-    candidates.sort_by_key(|a| std::cmp::Reverse(a.components().count()));
+    candidates.sort_by_key(|(a, _)| std::cmp::Reverse(a.components().count()));
 
-    for cand in candidates {
+    for (cand, allow_portage_sym) in candidates {
         if build_dir_norm != cand
             && let Ok(rel) = build_dir_norm.strip_prefix(&cand)
         {
             match open_dir_allow_root_symlink(&cand) {
-                Ok(fd) => return Ok((fd, rel.to_path_buf())),
+                Ok(fd) => {
+                    if allow_portage_sym
+                        && let Ok(tail) = rel.strip_prefix("portage")
+                        && let Some(portage_fd) = maybe_follow_trusted_portage_symlink(
+                            fd.as_raw_fd(),
+                            current_euid(),
+                            mortis_store::user_db::lookup_uid(Path::new("/"), "portage"),
+                        )?
+                    {
+                        return Ok((portage_fd, tail.to_path_buf()));
+                    }
+                    return Ok((fd, rel.to_path_buf()));
+                }
                 Err(e) if e.kind() == ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             }

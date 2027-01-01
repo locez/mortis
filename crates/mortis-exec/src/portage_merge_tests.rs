@@ -45,12 +45,35 @@ exec(compile(helper_src, "merge_helper.py", "exec"), helper_ns)
 exec(compile(fallback_src, "portage_merge_fallback.py", "exec"), fallback_ns)
 
 assert set(helper_ns["_HANDLERS"].keys()) == {"run-phase", "elog-process", "env-update"}
-assert set(fallback_ns["_handlers"]().keys()) == {
+assert set(fallback_ns["_HANDLERS"].keys()) == {
     "merge-ebuild",
     "merge-binpkg",
     "unmerge",
     "finalize-wave",
 }
+
+# Both combined helpers must share `_emit()` calling `_flush_logs()` before emitting JSON.
+for label, ns in (("merge_helper.py", helper_ns), ("portage_merge_fallback.py", fallback_ns)):
+    flushes = []
+    class _SpyStream:
+        def __init__(self, tag):
+            self.tag = tag
+        def flush(self):
+            flushes.append(self.tag)
+    orig_out, orig_err = sys.stdout, sys.stderr
+    try:
+        sys.stdout, sys.stderr = _SpyStream("stdout"), _SpyStream("stderr")
+        buf = io.StringIO()
+        ns["_emit"](buf, {"ok": True, "notices": []})
+    finally:
+        sys.stdout, sys.stderr = orig_out, orig_err
+    assert flushes == ["stdout", "stderr"], f"{label} _emit must flush stdout+stderr: {flushes}"
+    assert json.loads(buf.getvalue()) == {"ok": True, "notices": []}
+
+# Fallback reset hook clears cached bintree population state on root/overlay switches.
+fallback_ns["_bintree_populated"] = True
+fallback_ns["_on_portage_reset"]()
+assert fallback_ns["_bintree_populated"] is False
 
 # Guarded event-loop shutdown must NOT trigger reverse `portage` imports when
 # `portage.util._eventloop.global_event_loop` is absent from `sys.modules`.
@@ -184,6 +207,28 @@ print("PROTOCOL_OK")
             "slim merge_helper.py must not contain fallback-only symbol: {fallback_only}"
         );
     }
+
+    // Shared RPC/fd-isolation/locale/elog preamble must live strictly in `merge_common.py`.
+    let raw_helper = include_str!("merge_helper.py");
+    let raw_fallback = include_str!("portage_merge_fallback.py");
+    for shared_def in [
+        "def _emit(",
+        "def _flush_logs(",
+        "def _setup_io(",
+        "def _run_daemon(",
+        "def _drain_elogs(",
+        "def _setup_posixish_locale(",
+        "def _sanitize_json_value(",
+    ] {
+        assert!(
+            !raw_helper.contains(shared_def),
+            "merge_helper.py must inherit {shared_def} from merge_common.py"
+        );
+        assert!(
+            !raw_fallback.contains(shared_def),
+            "portage_merge_fallback.py must inherit {shared_def} from merge_common.py"
+        );
+    }
 }
 
 #[test]
@@ -258,6 +303,25 @@ fn run_phase_rejects_invalid_phase_before_staging_and_config_wires_portage_tmpdi
         portage_tmpdir: Some(ptmp),
         ..PortageMergeConfig::default()
     });
+    // 2b. Per-package symlinked `portage_tmpdir` payload override succeeds and is stripped from wire JSON.
+    let real_fast = dir.join("real-fast");
+    fs::create_dir_all(real_fast.join("tmp/portage/app-misc/pkg-1.0")).unwrap();
+    let fast_link = dir.join("fast");
+    std::os::unix::fs::symlink(&real_fast, &fast_link).unwrap();
+    let pkg_tmpdir = fast_link.join("tmp");
+    let pkg_bdir = pkg_tmpdir.join("portage/app-misc/pkg-1.0");
+    rt.block_on(wire_prov.run_phase(
+        serde_json::json!({
+            "phase": "postinst",
+            "cpv": "app-misc/pkg-1.0",
+            "build_dir": pkg_bdir,
+            "portage_tmpdir": pkg_tmpdir,
+        }),
+        "app-misc/pkg-1.0",
+    ))
+    .unwrap();
+    assert!(real_fast.join("tmp/portage/app-misc/pkg-1.0/temp").is_dir());
+
     let merged = [MergedSummary {
         cpv: "app-misc/demo-1.0".into(),
         slot: "0".into(),
@@ -269,16 +333,25 @@ fn run_phase_rejects_invalid_phase_before_staging_and_config_wires_portage_tmpdi
         .unwrap();
     rt.block_on(wire_prov.finalize_wave(&merged, &deselect))
         .unwrap();
-    let reqs: Vec<serde_json::Value> = fs::read_to_string(&log_file)
+    let all_reqs: Vec<serde_json::Value> = fs::read_to_string(&log_file)
         .unwrap()
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
-        .filter(|v: &serde_json::Value| {
-            matches!(v["cmd"].as_str(), Some("env-update" | "finalize-wave"))
-        })
+        .collect();
+    let phase_req = all_reqs
+        .iter()
+        .find(|v| v["cmd"].as_str() == Some("run-phase"))
+        .expect("run-phase wire request");
+    assert!(
+        phase_req.get("portage_tmpdir").is_none(),
+        "run-phase wire payload must strip Rust-only portage_tmpdir: {phase_req}"
+    );
+    let reqs: Vec<&serde_json::Value> = all_reqs
+        .iter()
+        .filter(|v| matches!(v["cmd"].as_str(), Some("env-update" | "finalize-wave")))
         .collect();
     assert_eq!(reqs.len(), 2, "reqs={reqs:?}");
-    for req in &reqs {
+    for req in reqs {
         assert!(
             req.get("merged").is_none() && req.get("deselect").is_none(),
             "finalize payload must not send unconsumed merged/deselect fields: {req}"

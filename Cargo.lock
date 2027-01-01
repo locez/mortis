@@ -1220,6 +1220,7 @@ dependencies = [
  "mortis-kernel",
  "mortis-merge",
  "mortis-plan",
+ "mortis-pms",
  "mortis-solver",
  "mortis-store",
  "serde_json",

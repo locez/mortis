@@ -5,7 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use mortis_pms::{Blocker, PackagePattern, PatternOptions, SlotDep, valid_use_flag};
+use mortis_pms::{
+    Blocker, PackagePattern, PatternOptions, SlotDep, parse_supported_eapi, valid_use_flag,
+};
 
 use crate::StoreError;
 
@@ -68,13 +70,6 @@ pub(super) fn load_profiles(
         nodes.push(read_profile_node(&canon, None, true, expand_map, warnings)?);
     }
     Ok(nodes)
-}
-
-fn is_supported_profile_eapi(eapi: &str) -> bool {
-    matches!(
-        eapi,
-        "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
-    )
 }
 
 fn repo_has_portage1_dirs(repo: &RepoConfig) -> bool {
@@ -261,15 +256,14 @@ fn read_profile_node(
             (String::new(), None)
         } else {
             let raw = lines[0].trim().to_owned();
-            if !is_supported_profile_eapi(&raw) {
+            if let Some(num) = parse_supported_eapi(&raw) {
+                (raw, Some(num))
+            } else {
                 warnings.push(format!(
                     "{}: unsupported profile EAPI {raw:?}; ignoring",
                     eapi_file.display()
                 ));
                 (String::new(), None)
-            } else {
-                let num = raw.parse::<u32>().ok();
-                (raw, num)
             }
         }
     } else if has_eapi_file {
@@ -279,30 +273,28 @@ fn read_profile_node(
             .unwrap_or("")
             .trim()
             .to_owned();
-        if !is_supported_profile_eapi(&raw) {
+        let Some(num) = parse_supported_eapi(&raw) else {
             return Err(StoreError::Parse {
                 what: eapi_file.display().to_string(),
                 line: Some(1),
                 reason: format!("unsupported profile EAPI {raw:?}"),
             });
-        }
-        let num = raw.parse::<u32>().ok();
-        (raw, num)
+        };
+        (raw, Some(num))
     } else if is_user_profile {
         (String::new(), None)
     } else {
         let raw = owning_repo
             .and_then(|r| r.profile_eapi_when_unspecified.clone())
             .unwrap_or_else(|| "0".to_owned());
-        if !is_supported_profile_eapi(&raw) {
+        let Some(num) = parse_supported_eapi(&raw) else {
             return Err(StoreError::Parse {
                 what: dir.display().to_string(),
                 line: None,
                 reason: format!("unsupported profile EAPI {raw:?}"),
             });
-        }
-        let num = raw.parse::<u32>().ok();
-        (raw, num)
+        };
+        (raw, Some(num))
     };
 
     // Per Portage `LocationsManager.py:182`, `/etc/portage/profile` always has
@@ -472,14 +464,14 @@ pub(super) fn load_repo_profile_rules(
             .clone()
             .unwrap_or_else(|| "0".to_owned())
     };
-    if !is_supported_profile_eapi(&repo_eapi) {
+    let Some(num) = parse_supported_eapi(&repo_eapi) else {
         return Err(StoreError::Parse {
             what: eapi_file.display().to_string(),
             line: has_eapi_file.then_some(1),
             reason: format!("unsupported repository profile EAPI {repo_eapi:?}"),
         });
-    }
-    let eapi_num = repo_eapi.parse::<u32>().ok();
+    };
+    let eapi_num = Some(num);
     let allow_stable_mask = eapi_num.is_some_and(|n| n >= 5);
     let allow_use_stable = eapi_num.is_some_and(|n| n >= 9);
     let portage1_dirs = eapi_num.is_some_and(|n| n >= 7) || repo_has_portage1_dirs(repo);

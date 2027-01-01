@@ -302,8 +302,18 @@ pub(crate) fn is_ephemeral_myopt(key: &str) -> bool {
         .any(|f| f.resume == ResumePolicy::Ephemeral && f.long == long)
 }
 
-/// True if `key` (`"--flag"`) is managed by `resume_opts` (either persisted or
-/// ephemeral, plus Portage's legacy `--reinstall` alias).
+/// True if `key` (`"--flag"`) is persisted directly in `mtimedb["resume"]["myopts"]`.
+pub(crate) fn is_persisted_myopt(key: &str) -> bool {
+    let Some(long) = key.strip_prefix("--") else {
+        return false;
+    };
+    FLAGS
+        .iter()
+        .any(|f| matches!(f.resume, ResumePolicy::Persist(_)) && f.long == long)
+}
+
+/// True if `key` (`"--flag"`) is managed by `resume_opts` (persisted,
+/// restore-only, or ephemeral, plus Portage's legacy `--reinstall` alias).
 pub(crate) fn is_managed_myopt(key: &str) -> bool {
     if key == "--reinstall" {
         return true;
@@ -312,7 +322,10 @@ pub(crate) fn is_managed_myopt(key: &str) -> bool {
         return false;
     };
     FLAGS.iter().any(|f| {
-        matches!(f.resume, ResumePolicy::Ephemeral | ResumePolicy::Persist(_)) && f.long == long
+        matches!(
+            f.resume,
+            ResumePolicy::Ephemeral | ResumePolicy::Persist(_) | ResumePolicy::RestoreOnly
+        ) && f.long == long
     })
 }
 

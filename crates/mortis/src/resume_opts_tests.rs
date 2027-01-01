@@ -515,3 +515,222 @@ fn unified_flag_table_persisted_myopts_all_have_bindings_and_round_trip() {
         "expected full persisted myopts table, got {count}"
     );
 }
+
+#[test]
+fn restore_myopts_usepkg_n_preserves_explicit_cli_g_k_and_big_g() {
+    let saved_no_usepkg = BTreeMap::from([("--usepkg".to_owned(), json!("n"))]);
+    for (flag, exp_use, exp_get, exp_only) in [
+        ("-G", true, true, true),
+        ("-g", true, true, false),
+        ("-K", true, false, true),
+    ] {
+        let mut args = parse_weave(&["weave", "--resume", flag]);
+        restore_myopts(&mut args, &saved_no_usepkg);
+        assert_eq!(
+            (
+                args.request.binpkg.usepkg,
+                args.request.binpkg.getbinpkg,
+                args.request.binpkg.usepkgonly
+            ),
+            (exp_use, exp_get, exp_only),
+            "--resume {flag} with saved --usepkg=n"
+        );
+        let reencoded = myopts_from_weave_args(&args.request, &args.exec, &args.explicit);
+        assert_eq!(
+            reencoded.get("--usepkg"),
+            Some(&Value::Bool(true)),
+            "--resume {flag} must persist --usepkg=true"
+        );
+    }
+
+    // Without explicit CLI binpkg flags, saved `"--usepkg": "n"` still overrides `EMERGE_DEFAULT_OPTS="-G"`.
+    let mut cfg = PortageConfig::default();
+    cfg.vars
+        .insert("EMERGE_DEFAULT_OPTS".to_owned(), "-G".to_owned());
+    let mut plain = default_opts::replay_weave_defaults(&parse_weave(&["--resume"]), &cfg, false);
+    restore_myopts(&mut plain, &saved_no_usepkg);
+    assert!(
+        !plain.request.binpkg.usepkg
+            && !plain.request.binpkg.getbinpkg
+            && !plain.request.binpkg.usepkgonly
+    );
+
+    // Red-team #141 round-trip counterexample: `mortis weave -g --getbinpkgonly=n pkg`
+    // persists `{"--getbinpkg": true, "--getbinpkgonly": "n", "--usepkg": true}` and
+    // `--resume` MUST preserve `getbinpkg = true, usepkg = true` (BTreeMap order safe!).
+    let orig_g = parse_weave(&["weave", "-g", "--getbinpkgonly=n", "app-misc/pkg"]);
+    let saved_g = myopts_from_weave_args(&orig_g.request, &orig_g.exec, &orig_g.explicit);
+    assert_eq!(saved_g.get("--getbinpkg"), Some(&json!(true)));
+    assert_eq!(saved_g.get("--getbinpkgonly"), Some(&json!("n")));
+    assert_eq!(saved_g.get("--usepkg"), Some(&json!(true)));
+    let mut resumed_g = parse_weave(&["--resume"]);
+    restore_myopts(&mut resumed_g, &saved_g);
+    assert_eq!(
+        (
+            resumed_g.request.binpkg.usepkg,
+            resumed_g.request.binpkg.getbinpkg,
+            resumed_g.request.binpkg.usepkgonly,
+            resumed_g.request.binpkg.no_getbinpkg,
+        ),
+        (true, true, false, false),
+        "resume round-trip dropped -g from `-g --getbinpkgonly=n`"
+    );
+
+    // Same for `-K --getbinpkgonly=n` round-trip.
+    let orig_k = parse_weave(&["weave", "-K", "--getbinpkgonly=n", "app-misc/pkg"]);
+    let saved_k = myopts_from_weave_args(&orig_k.request, &orig_k.exec, &orig_k.explicit);
+    let mut resumed_k = parse_weave(&["--resume"]);
+    restore_myopts(&mut resumed_k, &saved_k);
+    assert_eq!(
+        (
+            resumed_k.request.binpkg.usepkg,
+            resumed_k.request.binpkg.getbinpkg,
+            resumed_k.request.binpkg.usepkgonly,
+        ),
+        (true, false, true)
+    );
+
+    // Saved `--getbinpkg=n` overrides `EMERGE_DEFAULT_OPTS="-g"` cleanly (no orphan `usepkg=true`).
+    let mut cfg_g = PortageConfig::default();
+    cfg_g
+        .vars
+        .insert("EMERGE_DEFAULT_OPTS".to_owned(), "-g".to_owned());
+    let mut resumed_ng =
+        default_opts::replay_weave_defaults(&parse_weave(&["--resume"]), &cfg_g, false);
+    restore_myopts(
+        &mut resumed_ng,
+        &BTreeMap::from([("--getbinpkg".to_owned(), json!("n"))]),
+    );
+    assert_eq!(
+        (
+            resumed_ng.request.binpkg.usepkg,
+            resumed_ng.request.binpkg.getbinpkg,
+            resumed_ng.request.binpkg.usepkgonly,
+            resumed_ng.request.binpkg.no_getbinpkg,
+        ),
+        (false, false, false, true)
+    );
+
+    // Saved `--getbinpkgonly=n` overrides `EMERGE_DEFAULT_OPTS="-G"` cleanly without orphan flags.
+    let mut resumed_ngo =
+        default_opts::replay_weave_defaults(&parse_weave(&["--resume"]), &cfg, false);
+    restore_myopts(
+        &mut resumed_ngo,
+        &BTreeMap::from([("--getbinpkgonly".to_owned(), json!("n"))]),
+    );
+    assert_eq!(
+        (
+            resumed_ngo.request.binpkg.usepkg,
+            resumed_ngo.request.binpkg.getbinpkg,
+            resumed_ngo.request.binpkg.usepkgonly,
+        ),
+        (false, false, false)
+    );
+
+    // Explicit `--resume -k` / `--usepkg=y` overrides saved `"--usepkg": "n"`.
+    for flag in ["-k", "--usepkg=y"] {
+        let mut args = parse_weave(&["weave", "--resume", flag]);
+        restore_myopts(&mut args, &saved_no_usepkg);
+        assert!(
+            args.request.binpkg.usepkg
+                && !args.request.binpkg.getbinpkg
+                && !args.request.binpkg.usepkgonly,
+            "--resume {flag} with saved --usepkg=n"
+        );
+    }
+}
+
+#[test]
+fn fallback_dep_walker_handles_slots_repos_version_ops_inactive_anyof_and_invalid_syntax() {
+    let mut vdb_slot0 = mk_vdb("dev-libs/foo", "dev-libs/foo-2.0", &[], &[]);
+    vdb_slot0.slot = "0/1".parse().unwrap();
+    vdb_slot0.repo = "gentoo".to_owned();
+    let data = SolverData {
+        config: Default::default(),
+        repos: Default::default(),
+        vdb: mortis_store::vdb::VdbIndex::from_packages(vec![
+            vdb_slot0,
+            mk_vdb("dev-libs/alt", "dev-libs/alt-1.0", &[], &[]),
+        ]),
+        binpkgs: Default::default(),
+    };
+    let eval = UseEvaluator::new(&data.config);
+    let skipped = HashSet::from([
+        "dev-libs/foo-2.0-r1".to_owned(),
+        "dev-libs/a-2.1.0".to_owned(),
+    ]);
+    let rem = HashSet::new();
+    let empty_use = BTreeSet::new();
+
+    // Matching subslot & repo satisfied by VDB -> not broken.
+    assert!(!dep_string_broken_by_skipped(
+        "dev-libs/foo:0/1=::gentoo",
+        &empty_use,
+        &skipped,
+        &rem,
+        &data,
+        &eval,
+    ));
+    // Mismatched subslot (`:0/2=`) or repo (`::overlay`) not satisfied by VDB -> broken by skipped foo.
+    assert!(dep_string_broken_by_skipped(
+        "dev-libs/foo:0/2=",
+        &empty_use,
+        &skipped,
+        &rem,
+        &data,
+        &eval,
+    ));
+    assert!(dep_string_broken_by_skipped(
+        "dev-libs/foo::overlay",
+        &empty_use,
+        &skipped,
+        &rem,
+        &data,
+        &eval,
+    ));
+    // Version operators (`=*`, `~`, `>`, `<=`) and blockers (`!`).
+    assert!(dep_string_broken_by_skipped(
+        "=dev-libs/a-2.1*",
+        &empty_use,
+        &skipped,
+        &rem,
+        &data,
+        &eval,
+    ));
+    assert!(dep_string_broken_by_skipped(
+        "~dev-libs/a-2.1.0",
+        &empty_use,
+        &skipped,
+        &rem,
+        &data,
+        &eval,
+    ));
+    assert!(!dep_string_broken_by_skipped(
+        "!dev-libs/a",
+        &empty_use,
+        &skipped,
+        &rem,
+        &data,
+        &eval,
+    ));
+    // Inactive UseCond inside `|| (...)` must NOT falsely satisfy the disjunction.
+    assert!(dep_string_broken_by_skipped(
+        "|| ( dev-libs/a inactive? ( dev-libs/alt ) )",
+        &empty_use,
+        &skipped,
+        &rem,
+        &data,
+        &eval,
+    ));
+    // Unparseable dep syntax degrades gracefully to `false` without panicking.
+    for malformed in [
+        "foo? ( dev-libs/a",
+        "invalid-atom-without-slash",
+        "dev-libs/a[",
+    ] {
+        assert!(
+            !dep_string_broken_by_skipped(malformed, &empty_use, &skipped, &rem, &data, &eval),
+            "malformed dep should degrade safely: {malformed:?}"
+        );
+    }
+}

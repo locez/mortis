@@ -183,15 +183,43 @@ impl PreservedLibRegistry {
     /// Atomically writes tab-indented sorted JSON matching `PreservedLibsRegistry.py`.
     ///
     /// Standalone unlocked entrypoint: acquires a fresh direct OFD lock on
-    /// `registry_path` inside its own [`DurableTx`]. MUST NOT be called while
-    /// already holding a direct lock on `registry_path` (including via
-    /// `DirectLock`'s `Deref` target): Linux `F_OFD_SETLKW` self-deadlocks
-    /// across two open file descriptions in the same process. Locked callers
-    /// MUST persist via `DirectLock::commit_and_unlock` + `store_unlocked`.
-    pub fn store(&self, registry_path: &Path) -> Result<(), MergeError> {
+    /// `registry_path` inside its own [`DurableTx`]. Intentionally an
+    /// associated function (no `&self` receiver) so a
+    /// `DirectLock<'_, PreservedLibRegistry, _, _>` cannot resolve `.store(...)`
+    /// or `.store_standalone(...)` via `Deref` and self-deadlock Linux
+    /// `F_OFD_SETLKW`. Locked callers MUST persist via
+    /// `DirectLock::commit_and_unlock` + `store_unlocked`.
+    ///
+    /// ```compile_fail,E0599
+    /// use std::path::Path;
+    /// use mortis_kernel::DurableTx;
+    /// use mortis_merge::elf::PreservedLibRegistry;
+    ///
+    /// let _: Result<(), ()> = DurableTx::new(()).with_locked(|scope, ()| {
+    ///     let (_scope, locked) =
+    ///         scope.lock_direct::<2, _, _, ()>(|| Ok((PreservedLibRegistry::default(), ())))?;
+    ///     let _ = locked.store(Path::new("/tmp/preserved_libs_registry"));
+    ///     let _ = locked.unchanged_unlock();
+    ///     Ok(())
+    /// });
+    /// ```
+    /// ```compile_fail,E0599
+    /// use std::path::Path;
+    /// use mortis_kernel::DurableTx;
+    /// use mortis_merge::elf::PreservedLibRegistry;
+    ///
+    /// let _: Result<(), ()> = DurableTx::new(()).with_locked(|scope, ()| {
+    ///     let (_scope, locked) =
+    ///         scope.lock_direct::<2, _, _, ()>(|| Ok((PreservedLibRegistry::default(), ())))?;
+    ///     let _ = locked.store_standalone(Path::new("/tmp/preserved_libs_registry"));
+    ///     let _ = locked.unchanged_unlock();
+    ///     Ok(())
+    /// });
+    /// ```
+    pub fn store_standalone(reg: &Self, registry_path: &Path) -> Result<(), MergeError> {
         DurableTx::new(()).with_locked(|scope, ()| {
             let (_scope, locked) = scope.lock_direct::<PLIB, _, _, MergeError>(|| {
-                Ok((self, acquire_plib_guard(registry_path)?))
+                Ok((reg, acquire_plib_guard(registry_path)?))
             })?;
             locked.commit_and_unlock(|reg, tok| reg.store_unlocked(registry_path, tok))
         })
