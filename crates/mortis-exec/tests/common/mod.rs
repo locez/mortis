@@ -951,6 +951,7 @@ impl RealPortageEnv {
             root: self.root.clone(),
             eprefix: String::new(),
             binrepo_verify_signature: BTreeMap::new(),
+            portage_tmpdir: Some(self.tmpdir.clone()),
         })
     }
 

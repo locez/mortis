@@ -754,7 +754,6 @@ fn round2_all_autounmask_and_accept_properties_restrict_cli_flags_parse() {
     assert!(w.autounmask.write && w.autounmask.only && !w.autounmask.license);
     assert_eq!(w.autounmask.continue_mode, AutounmaskContinue::Yes);
     assert_eq!(w.request.autounmask.allow_license, Some(false));
-    assert_eq!(w.request.autounmask.allow_license, Some(false));
     assert_eq!(w.request.autounmask.keep_masks, Some(true));
     assert_eq!(w.request.autounmask.keep_keywords, Some(true));
     assert_eq!(w.request.autounmask.allow_use, Some(false));

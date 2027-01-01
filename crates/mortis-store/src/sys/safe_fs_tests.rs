@@ -398,3 +398,86 @@ fn dir_chain_helpers_renameat_noreplace_and_temp_dir() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn openat_nofollow_creates_sets_cloexec_blocks_symlinks_and_handles_fifos() {
+    use std::io::{Read, Write};
+
+    let tmp = mk_tmp("openat-nofollow");
+    let dir_fd = open_dir_nofollow(&tmp).unwrap();
+
+    // 1. O_WRONLY | O_CREAT | O_EXCL creates a new file with FD_CLOEXEC set.
+    let mut created = openat_nofollow(
+        dir_fd.as_raw_fd(),
+        c"regular.txt",
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NONBLOCK,
+        0o600,
+    )
+    .unwrap();
+    #[allow(unsafe_code)]
+    let fd_flags = unsafe { libc::fcntl(created.as_raw_fd(), libc::F_GETFD) };
+    assert!(fd_flags >= 0 && (fd_flags & libc::FD_CLOEXEC) != 0);
+    created.write_all(b"hello-openat").unwrap();
+    drop(created);
+
+    // Re-creating with O_EXCL fails with AlreadyExists.
+    let excl_err = openat_nofollow(
+        dir_fd.as_raw_fd(),
+        c"regular.txt",
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+    )
+    .unwrap_err();
+    assert_eq!(excl_err.kind(), ErrorKind::AlreadyExists);
+
+    // Reading back via openat_nofollow succeeds and preserves content.
+    let mut opened =
+        openat_nofollow(dir_fd.as_raw_fd(), c"regular.txt", libc::O_RDONLY, 0).unwrap();
+    let mut content = String::new();
+    opened.read_to_string(&mut content).unwrap();
+    assert_eq!(content, "hello-openat");
+
+    // 2. Live symlink -> ELOOP on both read and write, target untouched.
+    let victim = tmp.join("victim.txt");
+    fs::write(&victim, b"SECRET").unwrap();
+    symlink(&victim, tmp.join("live-link")).unwrap();
+    let rd_sym = openat_nofollow(dir_fd.as_raw_fd(), c"live-link", libc::O_RDONLY, 0).unwrap_err();
+    assert_eq!(rd_sym.raw_os_error(), Some(libc::ELOOP));
+    let wr_sym = openat_nofollow(
+        dir_fd.as_raw_fd(),
+        c"live-link",
+        libc::O_WRONLY | libc::O_CREAT,
+        0o600,
+    )
+    .unwrap_err();
+    assert_eq!(wr_sym.raw_os_error(), Some(libc::ELOOP));
+    assert_eq!(fs::read(&victim).unwrap(), b"SECRET");
+
+    // 3. Dangling symlink -> ELOOP with O_CREAT, dangling target NOT created.
+    let dangling = tmp.join("must-not-exist");
+    symlink(&dangling, tmp.join("dangling-link")).unwrap();
+    let d_err = openat_nofollow(
+        dir_fd.as_raw_fd(),
+        c"dangling-link",
+        libc::O_WRONLY | libc::O_CREAT,
+        0o600,
+    )
+    .unwrap_err();
+    assert_eq!(d_err.raw_os_error(), Some(libc::ELOOP));
+    assert!(!dangling.exists());
+
+    // 4. FIFO: O_RDONLY | O_NONBLOCK opens without blocking; openat_regular_nofollow rejects it.
+    let fifo = tmp.join("pipe");
+    mkfifo_test(&fifo, 0o600);
+    let _fifo_fd = openat_nofollow(
+        dir_fd.as_raw_fd(),
+        c"pipe",
+        libc::O_RDONLY | libc::O_NONBLOCK,
+        0,
+    )
+    .unwrap();
+    let reg_err = openat_regular_nofollow(dir_fd.as_raw_fd(), c"pipe").unwrap_err();
+    assert_eq!(reg_err.kind(), ErrorKind::InvalidInput);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

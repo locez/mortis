@@ -63,6 +63,7 @@ fn make_provider(dir: &Path, root: &Path, script: &str) -> PortageMergeProvider 
         root: root.to_path_buf(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     })
 }
 
@@ -675,6 +676,7 @@ fn e09_ldconfig_runs_host_binary_and_never_executes_guest_binary() {
         root: root.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let prov = NativeMergeProvider::new(cfg, daemon, None, BTreeMap::new(), false);
     rt().block_on(prov.merge_ebuild(&StagedBuild {

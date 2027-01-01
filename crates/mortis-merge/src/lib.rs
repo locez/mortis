@@ -12,6 +12,7 @@ pub mod collision;
 pub mod elf;
 pub mod finalize;
 pub mod fs_ops;
+pub(crate) mod lock_rank;
 pub mod mask;
 pub mod mtimedb;
 mod preflight;
@@ -23,17 +24,6 @@ mod sys_unix;
 pub mod transaction;
 mod unmerge_ops;
 pub mod vdb_write;
-
-/// Canonical Portage advisory lock hierarchy ranks (`AGENTS.md` §3):
-/// `CONFMEM (1) -> PLIB (2) -> VDB (3)`.
-pub(crate) mod lock_rank {
-    /// Direct inode lock on `<EROOT>/var/lib/portage/config` (`confmem`).
-    pub(crate) const CONFMEM: u8 = 1;
-    /// Direct inode lock on `<EROOT>/var/lib/portage/preserved_libs_registry`.
-    pub(crate) const PLIB: u8 = 2;
-    /// Directory lockfile on `<EROOT>/var/db/pkg/.portage_lockfile`.
-    pub(crate) const VDB: u8 = 3;
-}
 
 use std::fmt;
 use std::fs::File;

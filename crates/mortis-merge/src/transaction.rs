@@ -16,16 +16,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_kernel::DurableTx;
 use mortis_pms::Cpv;
-use mortis_store::lock::LockGuard;
 use mortis_store::vdb::read_vdb_field;
 
 use crate::collision::check_collisions_for_merge;
-use crate::elf::{LinkageMap, NeededEntry, PreservedLibRegistry};
+use crate::elf::{LinkageMap, NeededEntry};
 use crate::fs_ops::{
     eprefix_for, install_image_tree_with_xattrs, is_env_d_path, is_info_dir_path,
     is_ld_so_conf_path, is_shared_lib_path,
 };
-use crate::lock_rank::{CONFMEM, PLIB, VDB};
+use crate::lock_rank::{lock_confmem, lock_plib, lock_vdb};
 use crate::mask;
 pub use crate::preflight::find_ro_mounts_from_mountinfo;
 use crate::preflight::{
@@ -39,7 +38,7 @@ use crate::preserved::{
     MergeCommitCtx, append_preserved_contents, collect_slot_preserved_paths,
     commit_merge_vdb_and_preserved, prune_unused_preserved_locked, remove_dir_all_writable,
 };
-use crate::protect::{ConfMem, ConfigProtect};
+use crate::protect::ConfigProtect;
 use crate::root_path::{is_info_dir_path_with, resolve_vdb_dir_in_root};
 use crate::unmerge_ops::{
     ForeignVdbOwners, collect_stale_confmem, security_check_replacing,
@@ -142,12 +141,6 @@ pub(crate) fn parse_cpv(cpv: &str) -> Result<Cpv, MergeError> {
         .map_err(|e| MergeError::InvalidInput(format!("invalid CPV '{cpv}': {e}")))
 }
 
-pub(crate) fn acquire_vdb_lock(vdb_dir: &Path) -> Result<LockGuard, MergeError> {
-    let parent = vdb_dir.parent().unwrap_or(vdb_dir);
-    fs::create_dir_all(parent).map_err(|e| io_err(parent, e))?;
-    Ok(LockGuard::acquire(vdb_dir)?)
-}
-
 /// Runs the full Portage-compatible transaction for a staged source build.
 pub fn merge_staged(
     engine: &MergeEngine<'_>,
@@ -236,7 +229,7 @@ fn merge_core_tx(
     // 0. Snapshot replaced slot instances under `VDB(3)` lock, then release
     // before invoking `instprep` / `pretend` / `setup` / `preinst`.
     let initial_replacing = tx.with_locked(|scope, ctx| -> Result<_, MergeError> {
-        let (_scope, vdb) = scope.lock::<VDB, _, _>(|| acquire_vdb_lock(&ctx.config.vdb_dir))?;
+        let (_scope, vdb) = lock_vdb(scope, &ctx.config.vdb_dir)?;
         let found = find_slot_instances(
             &ctx.config.vdb_dir,
             &parsed,
@@ -317,10 +310,8 @@ fn merge_core_tx(
     }
 
     let live_soft_blockers = tx.with_locked(|scope, ctx| -> Result<_, MergeError> {
-        let (scope, plib) = scope.lock_direct::<PLIB, _, _, _>(|| {
-            PreservedLibRegistry::load_locked(&ctx.config.root, &ctx.reg_path)
-        })?;
-        let (_scope, vdb) = scope.lock::<VDB, _, _>(|| acquire_vdb_lock(&ctx.config.vdb_dir))?;
+        let (scope, plib) = lock_plib(scope, &ctx.config.root, &ctx.reg_path)?;
+        let (_scope, vdb) = lock_vdb(scope, &ctx.config.vdb_dir)?;
         let live_blockers = existing_soft_blockers(&ctx.config.vdb_dir, soft_blockers);
         let mut exempt_cpvs: Vec<String> =
             initial_replacing.iter().map(|r| r.cpv.clone()).collect();
@@ -394,7 +385,6 @@ fn merge_core_tx(
     let (
         counter,
         merging_dir,
-        mut merging_guard,
         replacing,
         replacing_cpvs,
         handoffs,
@@ -408,13 +398,10 @@ fn merge_core_tx(
         mut touched_shared_libs,
         mut touched_info_dir,
     ) = tx.with_locked(|scope, ctx| -> Result<_, MergeError> {
-        let (scope, mut confmem) =
-            scope.lock_direct::<CONFMEM, _, _, _>(|| ConfMem::load_locked(&ctx.cm_path))?;
+        let (scope, mut confmem) = lock_confmem(scope, &ctx.cm_path)?;
         let confmem_orig = confmem.clone();
-        let (scope, plib) = scope.lock_direct::<PLIB, _, _, _>(|| {
-            PreservedLibRegistry::load_locked(&ctx.config.root, &ctx.reg_path)
-        })?;
-        let (_scope, vdb) = scope.lock::<VDB, _, _>(|| acquire_vdb_lock(&ctx.config.vdb_dir))?;
+        let (scope, plib) = lock_plib(scope, &ctx.config.root, &ctx.reg_path)?;
+        let (_scope, vdb) = lock_vdb(scope, &ctx.config.vdb_dir)?;
 
         let replacing = find_slot_instances(
             &ctx.config.vdb_dir,
@@ -482,6 +469,7 @@ fn merge_core_tx(
         // every already-placed entry for recovery.
         let mut contents_stream = ContentsStream::create(&merging_dir.join("CONTENTS"))?;
         merging_guard.1 = false;
+        drop(merging_guard);
         let install_rep = install_image_tree_with_xattrs(
             &ctx.config,
             input.image_dir,
@@ -587,7 +575,6 @@ fn merge_core_tx(
         Ok((
             counter,
             merging_dir,
-            merging_guard,
             replacing,
             replacing_cpvs,
             coll.preserved_lib_handoffs,
@@ -641,10 +628,8 @@ fn merge_core_tx(
             run_nonfatal_phase(&mut tx, &old_req(PhaseKind::Prerm));
         }
         let unmerge_rep = tx.with_locked(|scope, ctx| -> Result<_, MergeError> {
-            let (scope, confmem) =
-                scope.lock_direct::<CONFMEM, _, _, _>(|| ConfMem::load_locked(&ctx.cm_path))?;
-            let (_scope, vdb) =
-                scope.lock::<VDB, _, _>(|| acquire_vdb_lock(&ctx.config.vdb_dir))?;
+            let (scope, confmem) = lock_confmem(scope, &ctx.cm_path)?;
+            let (_scope, vdb) = lock_vdb(scope, &ctx.config.vdb_dir)?;
             let mut exclude: HashSet<&str> = replacing_cpvs.iter().map(String::as_str).collect();
             exclude.insert(input.cpv);
             let foreign_owners = ForeignVdbOwners::scan_vdb(
@@ -701,7 +686,6 @@ fn merge_core_tx(
             handoffs: &handoffs,
             slot_preserved,
         },
-        &mut merging_guard.1,
     )?;
 
     // 9. Run `pkg_postinst` with ZERO locks held; refresh `#dir_mtime` if VDB changed.
@@ -729,8 +713,7 @@ fn merge_core_tx(
         run_nonfatal_phase(&mut tx, &req);
         if dir_mtime_ns(&final_vdb_dir) != pre_mtime {
             tx.with_locked(|scope, ctx| -> Result<(), MergeError> {
-                let (_scope, vdb) =
-                    scope.lock::<VDB, _, _>(|| acquire_vdb_lock(&ctx.config.vdb_dir))?;
+                let (_scope, vdb) = lock_vdb(scope, &ctx.config.vdb_dir)?;
                 consolidate_metadata_file(&final_vdb_dir)?;
                 vdb.unlock();
                 Ok(())

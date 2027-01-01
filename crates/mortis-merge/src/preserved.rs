@@ -20,9 +20,9 @@ use crate::elf::{
     parse_needed_elf_2_lenient,
 };
 use crate::fs_ops::{UnmergeReport, eprefix_for, is_eprefix_or_ancestor};
-use crate::lock_rank::{PLIB, VDB};
+use crate::lock_rank::{lock_plib, lock_plib_if, lock_vdb};
 use crate::preflight::InstalledInstance;
-use crate::transaction::{MergeTxCtx, acquire_vdb_lock};
+use crate::transaction::MergeTxCtx;
 use crate::unmerge_ops::ForeignVdbOwners;
 use crate::vdb_write::{
     ContentsEntry, commit_vdb_dir_with_notices, consolidate_metadata_file, parse_contents,
@@ -54,10 +54,8 @@ pub(crate) fn prune_unused_preserved_locked<H>(
     tx: &mut DurableTx<MergeTxCtx, H>,
 ) -> Result<bool, MergeError> {
     tx.with_locked(|scope, ctx| {
-        let (scope, mut plib) = scope.lock_direct::<PLIB, _, _, _>(|| {
-            PreservedLibRegistry::load_locked(&ctx.config.root, &ctx.reg_path)
-        })?;
-        let (_scope, vdb) = scope.lock::<VDB, _, _>(|| acquire_vdb_lock(&ctx.config.vdb_dir))?;
+        let (scope, mut plib) = lock_plib(scope, &ctx.config.root, &ctx.reg_path)?;
+        let (_scope, vdb) = lock_vdb(scope, &ctx.config.vdb_dir)?;
         let dirty = !plib.entries.is_empty()
             && prune_unused_preserved(&ctx.config, &mut plib, &mut ctx.notices)?;
         if dirty {
@@ -220,10 +218,8 @@ pub(crate) fn commit_unmerge_vdb_and_preserved<H>(
     report: &mut UnmergeReport,
 ) -> Result<(bool, bool), MergeError> {
     tx.with_locked(|scope, ctx| {
-        let (scope, mut plib) = scope.lock_direct::<PLIB, _, _, _>(|| {
-            PreservedLibRegistry::load_locked(&ctx.config.root, &ctx.reg_path)
-        })?;
-        let (_scope, vdb) = scope.lock::<VDB, _, _>(|| acquire_vdb_lock(&ctx.config.vdb_dir))?;
+        let (scope, mut plib) = lock_plib(scope, &ctx.config.root, &ctx.reg_path)?;
+        let (_scope, vdb) = lock_vdb(scope, &ctx.config.vdb_dir)?;
 
         let before_reg = plib.entries.clone();
         plib.prune_non_existing(&ctx.config.root);
@@ -285,7 +281,6 @@ pub(crate) struct MergeCommitCtx<'a> {
 pub(crate) fn commit_merge_vdb_and_preserved<H>(
     tx: &mut DurableTx<MergeTxCtx, H>,
     ctx: MergeCommitCtx<'_>,
-    merging_guard_active: &mut bool,
 ) -> Result<(bool, bool, Vec<String>), MergeError> {
     let mut reg_dirty = false;
     let mut unmerged_old_cpvs = Vec::new();
@@ -294,10 +289,9 @@ pub(crate) fn commit_merge_vdb_and_preserved<H>(
     let slot_preserved = ctx.slot_preserved;
 
     tx.with_locked(|scope, tx_ctx| -> Result<(), MergeError> {
-        let (scope, pending_plib) = scope.lock_direct_if::<PLIB, _, _, _>(need_plib, || {
-            PreservedLibRegistry::load_locked(&tx_ctx.config.root, &tx_ctx.reg_path)
-        })?;
-        let (_scope, vdb) = scope.lock::<VDB, _, _>(|| acquire_vdb_lock(&tx_ctx.config.vdb_dir))?;
+        let (scope, pending_plib) =
+            lock_plib_if(scope, need_plib, &tx_ctx.config.root, &tx_ctx.reg_path)?;
+        let (_scope, vdb) = lock_vdb(scope, &tx_ctx.config.vdb_dir)?;
 
         if let Some(mut plib) = pending_plib {
             plib.register(
@@ -313,7 +307,6 @@ pub(crate) fn commit_merge_vdb_and_preserved<H>(
         }
 
         commit_vdb_dir_with_notices(ctx.merging_dir, ctx.final_vdb_dir, &mut tx_ctx.notices)?;
-        *merging_guard_active = false;
 
         let mut synced_cats: HashSet<PathBuf> = HashSet::new();
         for old in ctx.replacing {
@@ -350,10 +343,8 @@ pub(crate) fn commit_merge_vdb_and_preserved<H>(
     })?;
 
     let has_preserved_entries = tx.with_locked(|scope, tx_ctx| -> Result<bool, MergeError> {
-        let (scope, mut plib) = scope.lock_direct::<PLIB, _, _, _>(|| {
-            PreservedLibRegistry::load_locked(&tx_ctx.config.root, &tx_ctx.reg_path)
-        })?;
-        let (_scope, vdb) = scope.lock::<VDB, _, _>(|| acquire_vdb_lock(&tx_ctx.config.vdb_dir))?;
+        let (scope, mut plib) = lock_plib(scope, &tx_ctx.config.root, &tx_ctx.reg_path)?;
+        let (_scope, vdb) = lock_vdb(scope, &tx_ctx.config.vdb_dir)?;
         let mut dirty = reconcile_preserved_handoffs(
             &tx_ctx.config,
             &mut plib,

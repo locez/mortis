@@ -539,6 +539,7 @@ pub fn make_no_python_native_provider(
         root: root.to_path_buf(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     Arc::new(NativeMergeProvider::new(
         make_merge_config(root, cfg_root, tmpdir),
@@ -584,6 +585,7 @@ pub fn mock_finalize_provider(
         root: root.to_path_buf(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let provider = Arc::new(NativeMergeProvider::new(
         make_merge_config(root, root, tmpdir),

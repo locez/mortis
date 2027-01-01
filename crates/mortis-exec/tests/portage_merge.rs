@@ -53,6 +53,7 @@ fn persistent_daemon_reuses_same_pid_isolates_pgid_forwards_verify_and_quits() {
         root: dir.join("root"),
         eprefix: String::new(),
         binrepo_verify_signature: verify_map,
+        portage_tmpdir: None,
     });
 
     let runtime = rt();
@@ -166,6 +167,7 @@ fn heavy_stderr_above_128kib_does_not_deadlock_and_preserves_error_tail() {
         root: dir.join("root"),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
 
     let err = rt()
@@ -228,6 +230,7 @@ fn crashed_worker_is_detected_and_subsequent_call_respawns_fresh_worker() {
         root: dir.join("root"),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
 
     let runtime = rt();
@@ -281,6 +284,7 @@ fn run_phase_uses_warm_daemon_and_injects_roots() {
         root: target_root.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
 
     let runtime = rt();
@@ -484,6 +488,7 @@ fn portage_merge_provider_parses_structured_finalize_payload() {
         root: dir.join("root"),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let fin = rt().block_on(provider.finalize_wave(&[], &[])).unwrap();
     assert_eq!(
@@ -682,6 +687,7 @@ fn portage_merge_provider_finalize_wave_regenerates_info_dir_unless_noinfo() {
             root: root.clone(),
             eprefix: String::new(),
             binrepo_verify_signature: BTreeMap::new(),
+            portage_tmpdir: None,
         })
     };
 
@@ -743,6 +749,7 @@ fn native_bridge_only_spawns_slim_helper_and_cold_path_spawns_fallback() {
         root: dir.join("root"),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let runtime = rt();
 
@@ -819,6 +826,7 @@ fn native_bridge_finalize_does_not_duplicate_elogs_and_mixed_wave_shuts_down_bot
         root: dir.join("root"),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let runtime = rt();
 

@@ -52,11 +52,17 @@ CLI + EMERGE_DEFAULT_OPTS              resolve(&ResolveSnapshot, &ResolveRequest
   repeatable unlocked/locked windows (`DurableTx<Ctx>` + invariant HRTB
   `'s`-branded `LockScope<'s, MAX_RANK>` with conditional
   `lock_direct_if`/`advance::<R>()` + data-owning `DirectLock<'s, T, G, R>`
-  whose `commit_and_unlock` exclusively mints a single-use opaque ZST
-  `DirectCommitToken` required by `ConfMem::store_unlocked` and
-  `PreservedLibRegistry::store_unlocked` so mid-critical-section writes cannot
-  bypass `commit_and_unlock` via `Deref`, paired with `unchanged_unlock`).
-  Migrated across `mortis-merge/src/{transaction,transaction_unmerge,preserved,protect,elf/registry}.rs`
+  whose `commit_and_unlock` exclusively mints a single-use guard- and
+  rank-bound opaque ZST `DirectCommitToken<'_, G, R>` required by
+  `ConfMem::store_unlocked` (`G = ConfMemGuard`, module-private) and
+  `PreservedLibRegistry::store_unlocked` (`G = PlibGuard`, module-private) so
+  `Deref` blocks `store_unlocked` mid-critical-section and `G = ()` cannot
+  forge commit proofs, paired with `unchanged_unlock`; standalone public
+  `ConfMem::store` / `PreservedLibRegistry::store` are strictly for unlocked
+  callers acquiring a fresh direct OFD lock). Typed rank-bound helpers in
+  `mortis-merge/src/lock_rank.rs` (`lock_confmem`, `lock_plib`, `lock_plib_if`,
+  `lock_vdb`) bind each lock acquisition to its fixed rank across
+  `mortis-merge/src/{transaction,transaction_unmerge,preserved,protect,elf/registry}.rs`
   to enforce `AGENTS.md` §3 lock ordering (`CONFMEM(1) -> PLIB(2) -> VDB(3)`),
   atomic rename immediately before direct-lock release, and unlocked lifecycle
   hooks at compile time.

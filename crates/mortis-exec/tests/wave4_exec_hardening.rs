@@ -218,6 +218,7 @@ finally:
             root: dir.clone(),
             eprefix: String::new(),
             binrepo_verify_signature: BTreeMap::new(),
+            portage_tmpdir: None,
         });
     let err = rt()
         .block_on(never_spawn_prov.run_phase(
@@ -264,6 +265,7 @@ finally:
         root: dir.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let err = rt()
         .block_on(fail_prov.run_phase(

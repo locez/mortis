@@ -12,8 +12,8 @@ use mortis_store::config::PortageConfig;
 
 use crate::args::{DeselectArgs, Output, PruneArgs, ResolveArgs, Verbosity, WeaveArgs};
 use crate::flag_spec::apply::{
-    ATOM_LIST_COUNT, BinpkgLocks, OptBinding, apply_inherited_binpkg,
-    parse_autounmask_continue_str, parse_bool_str,
+    AtomListFlag, BinpkgLocks, OptBinding, apply_inherited_binpkg, parse_autounmask_continue_str,
+    parse_bool_str,
 };
 use crate::flag_spec::{self, FLAGS, FlagSpec, ValueKind};
 use crate::hook_exec::{AutounmaskContinue, AutounmaskOptions};
@@ -346,7 +346,7 @@ fn apply_tokens(
     explicit: &ExplicitFlags,
 ) {
     let locks = BinpkgLocks::from_state(dst.req, explicit);
-    let mut inherited: [Vec<String>; ATOM_LIST_COUNT] = Default::default();
+    let mut inherited: [Vec<String>; AtomListFlag::COUNT] = Default::default();
     let mut i = 0;
     while i < tokens.len() {
         let tok = tokens[i].as_str();
@@ -373,8 +373,8 @@ fn apply_tokens(
         }
     }
     for spec in FLAGS {
-        if let Some(OptBinding::AtomList(slot_idx, lens)) = spec.binding {
-            let mut atoms = std::mem::take(&mut inherited[slot_idx as usize]);
+        if let Some(OptBinding::AtomList(slot_flag, lens)) = spec.binding {
+            let mut atoms = std::mem::take(&mut inherited[slot_flag.index()]);
             if !atoms.is_empty() {
                 let slot = (lens.get_mut)(dst.req);
                 atoms.extend(std::mem::take(slot));
@@ -397,7 +397,7 @@ fn apply_long(
     tokens: &[String],
     idx: &mut usize,
     dst: &mut ApplyTargets<'_>,
-    inherited: &mut [Vec<String>; ATOM_LIST_COUNT],
+    inherited: &mut [Vec<String>; AtomListFlag::COUNT],
     output: Output,
     explicit: &ExplicitFlags,
     locks: BinpkgLocks,
@@ -457,12 +457,6 @@ fn apply_long(
                 *(l.get_mut)(dst.req) = Some(on);
                 if spec.long == "autounmask" {
                     dst.autounmask_disabled = !on;
-                    if !on
-                        && !explicit.autounmask_write
-                        && let Some(au) = dst.autounmask.as_deref_mut()
-                    {
-                        au.write = false;
-                    }
                 } else if spec.long == "autounmask-license"
                     && let Some(au) = dst.autounmask.as_deref_mut()
                 {
@@ -470,9 +464,9 @@ fn apply_long(
                 }
             }
         }
-        OptBinding::AtomList(slot_idx, _) => {
+        OptBinding::AtomList(slot_flag, _) => {
             if let Some(raw) = next_non_flag_val(inline, tokens, idx) {
-                inherited[slot_idx as usize]
+                inherited[slot_flag.index()]
                     .extend(raw.split_ascii_whitespace().map(str::to_owned));
             }
         }

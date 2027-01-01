@@ -921,6 +921,7 @@ fn env1_remote_binpkg_separates_binhost_signature_policy_from_ebuild_repo_packag
         root: mcfg.root.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: verify_map.clone(),
+        portage_tmpdir: None,
     });
     let brc_prov = NativeMergeProvider::new(mcfg, daemon, None, verify_map, false);
     // 1. slot="0/3", repo="other-overlay", binhost="gentoo": must NOT trigger `cat/pkg:0/3::gentoo`!
@@ -975,6 +976,7 @@ fn env1_remote_binpkg_separates_binhost_signature_policy_from_ebuild_repo_packag
             ("my-binhost".into(), Some(true)),
             ("gentoo".into(), Some(false)),
         ]),
+        portage_tmpdir: None,
     });
     rt().block_on(p_prov.merge_binpkg(&BinpkgMergeTask {
         cpv: "cat/pkg-1.0".into(),

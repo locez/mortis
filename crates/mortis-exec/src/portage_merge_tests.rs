@@ -1,130 +1,291 @@
+use std::process::Command as StdCommand;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use super::*;
 
+fn unit_tmp(tag: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "mortis-pm-unit-{tag}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 #[test]
-fn embedded_helpers_split_native_bridge_and_portage_fallback_cleanly() {
-    // 1. Slim native bridge (`merge_helper.py`): ONLY `run-phase`, `elog-process`, `env-update`.
-    for required in [
-        "def _cmd_run_phase",
-        "def _cmd_elog_process",
-        "def _cmd_env_update",
-        "\"run-phase\": _cmd_run_phase",
-        "\"elog-process\": _cmd_elog_process",
-        "\"env-update\": _cmd_env_update",
-        "def _setup_posixish_locale",
-        "split_LC_ALL",
-        "def _reload_portage_settings",
-        "def _clear_vardb_cache",
-        "def _drain_orphaned_elogs",
-        "def _restore_initial_portdir_overlay",
-        "def _sanitize_sysroot",
-        "PYTHONSAFEPATH",
-        "os.dup(0)",
-        "os.devnull",
-        "def _sanitize_json_value",
-        "BrokenPipeError",
-        "_METADATA_FILE_FIELDS",
-        "_read_metadata_file",
-        "def _run_daemon",
-        "== \"daemon\":",
-        "if cmd == \"quit\":",
-        "portage.env_update(",
-        "signal.SIG_IGN",
-        "portage.elog.elog_process",
-        "\"elogs\"",
-        "\"config_protect\"",
-        "\"config_protect_mask\"",
-    ] {
-        assert!(
-            MERGE_HELPER_PY.contains(required),
-            "merge_helper.py missing required symbol/invariant: {required}"
-        );
+fn embedded_helpers_enforce_split_protocol_early_exit_guard_and_symlink_binfo() {
+    // Behavioral & AST verification of BOTH embedded Python helpers without
+    // requiring `portage` to be installed on the test host.
+    let probe = r#"
+import ast, io, json, os, subprocess, sys, tempfile, types
+
+helper_src, fallback_src = sys.argv[1], sys.argv[2]
+
+def check_ast(src, label):
+    tree = ast.parse(src, filename=label)
+    imported = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            imported.add(node.module.split(".")[0])
+    for forbidden_mod in ("bz2", "tempfile"):
+        assert forbidden_mod not in imported, f"{label} must not import {forbidden_mod}"
+
+check_ast(helper_src, "merge_helper.py")
+check_ast(fallback_src, "portage_merge_fallback.py")
+
+# Load both modules into isolated namespaces and verify dispatch command splits.
+helper_ns, fallback_ns = {}, {}
+exec(compile(helper_src, "merge_helper.py", "exec"), helper_ns)
+exec(compile(fallback_src, "portage_merge_fallback.py", "exec"), fallback_ns)
+
+assert set(helper_ns["_HANDLERS"].keys()) == {"run-phase", "elog-process", "env-update"}
+assert set(fallback_ns["_handlers"]().keys()) == {
+    "merge-ebuild",
+    "merge-binpkg",
+    "unmerge",
+    "finalize-wave",
+}
+
+# Guarded event-loop shutdown must NOT trigger reverse `portage` imports when
+# `portage.util._eventloop.global_event_loop` is absent from `sys.modules`.
+class _BlockPortageImport:
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "portage" or fullname.startswith("portage."):
+            raise AssertionError(f"unexpected reverse import: {fullname}")
+        return None
+
+sys.meta_path.insert(0, _BlockPortageImport())
+try:
+    sys.modules.pop("portage.util._eventloop.global_event_loop", None)
+    helper_ns["_close_event_loop"]()
+    fallback_ns["_close_event_loop"]()
+finally:
+    sys.meta_path.pop(0)
+
+# Early-exit (missing command) on BOTH scripts emits valid JSON error, exits 2,
+# and produces empty stderr (no reverse-import traceback on finally).
+for label, src in (("merge_helper.py", helper_src), ("portage_merge_fallback.py", fallback_src)):
+    proc = subprocess.run(
+        [sys.executable, "-I", "-B", "-X", "utf8", "-c", src],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 2, f"{label} rc={proc.returncode} stderr={proc.stderr}"
+    payload = json.loads(proc.stdout.strip())
+    assert payload["ok"] is False and "missing command" in payload["error"], payload
+    assert proc.stderr == "", f"{label} unexpected stderr on early exit: {proc.stderr}"
+
+# Verify merge_helper._cmd_run_phase ignores symlinked build-info and falls back to vdb_dir.
+td = tempfile.mkdtemp(prefix="mortis-binfo-sym-")
+try:
+    bdir = os.path.join(td, "bdir")
+    os.makedirs(bdir)
+    evil = os.path.join(td, "evil-binfo")
+    os.makedirs(evil)
+    with open(os.path.join(evil, "demo-1.0.ebuild"), "w") as fh:
+        fh.write("EVIL\n")
+    os.symlink(evil, os.path.join(bdir, "build-info"))
+
+    fake_portage = types.ModuleType("portage")
+    fake_portage.catsplit = lambda cpv: tuple(cpv.split("/", 1))
+    fake_portage.elog = types.ModuleType("portage.elog")
+    fake_sched_mod = types.ModuleType("portage.util._async.SchedulerInterface")
+    fake_sched_mod.SchedulerInterface = object
+    fake_loop_mod = types.ModuleType("portage.util._eventloop.global_event_loop")
+    fake_loop_mod.global_event_loop = lambda: None
+    fake_phase_mod = types.ModuleType("_emerge.EbuildPhase")
+    fake_phase_mod.EbuildPhase = object
+
+    saved = {}
+    injected = {
+        "portage": fake_portage,
+        "portage.elog": fake_portage.elog,
+        "portage.util._async.SchedulerInterface": fake_sched_mod,
+        "portage.util._eventloop.global_event_loop": fake_loop_mod,
+        "_emerge.EbuildPhase": fake_phase_mod,
     }
+    for k, v in injected.items():
+        saved[k] = sys.modules.get(k)
+        sys.modules[k] = v
+    try:
+        ok, notices, err = helper_ns["_cmd_run_phase"](
+            fake_portage,
+            {"phase": "postinst", "cpv": "app-misc/demo-1.0", "build_dir": bdir},
+        )
+        assert not ok and "ebuild does not exist" in err, (ok, notices, err)
+
+        ok2, _, err2 = helper_ns["_cmd_run_phase"](
+            fake_portage,
+            {"phase": "bogus", "cpv": "app-misc/demo-1.0", "build_dir": bdir},
+        )
+        assert not ok2 and "unsupported phase" in err2, (ok2, err2)
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+finally:
+    import shutil
+    shutil.rmtree(td, ignore_errors=True)
+
+print("PROTOCOL_OK")
+"#;
+
+    let out = StdCommand::new("python3")
+        .args([
+            "-I",
+            "-B",
+            "-X",
+            "utf8",
+            "-c",
+            probe,
+            MERGE_HELPER_PY,
+            PORTAGE_MERGE_FALLBACK_PY,
+        ])
+        .output()
+        .expect("run python3 helper protocol check");
+    assert!(
+        out.status.success() && String::from_utf8_lossy(&out.stdout).contains("PROTOCOL_OK"),
+        "embedded helper protocol check failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // Minimal anti-bloat boundary: Rust-owned @world / CONFIG_PROTECT /
+    // preserved-libs / environment.bz2 extraction must never creep back into Python.
     for forbidden in [
-        "def _cmd_merge_ebuild",
-        "def _cmd_merge_binpkg",
-        "def _cmd_unmerge",
-        "def _cmd_finalize_wave",
         "def _extract_phase_environment",
-        "def _rmtree_force",
-        "def _write_file_nofollow",
-        "import bz2",
-        "tempfile.mkdtemp",
-        "_bintree_populated",
-        "portage.merge(",
-        "portage.unmerge(",
-        "emerge @preserved-rebuild",
         "def _find_cfg_updates",
         "def _resolve_in_root",
         "display_preserved_libs",
         "_plib_registry",
-        "_CONSOLIDATED_VDB_FIELDS",
+        "emerge @preserved-rebuild",
     ] {
         assert!(
             !MERGE_HELPER_PY.contains(forbidden),
-            "slim merge_helper.py must NOT contain {forbidden}"
+            "merge_helper.py must not reintroduce Rust-owned logic: {forbidden}"
+        );
+        assert!(
+            !PORTAGE_MERGE_FALLBACK_PY.contains(forbidden),
+            "portage_merge_fallback.py must not reintroduce Rust-owned logic: {forbidden}"
+        );
+    }
+    for fallback_only in ["portage.merge(", "portage.unmerge(", "def _rmtree_force"] {
+        assert!(
+            !MERGE_HELPER_PY.contains(fallback_only),
+            "slim merge_helper.py must not contain fallback-only symbol: {fallback_only}"
+        );
+    }
+}
+
+#[test]
+fn run_phase_rejects_invalid_phase_before_staging_and_config_wires_portage_tmpdir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. PortageMergeConfig::from_config propagates PORTAGE_TMPDIR cleanly.
+    let mut pcfg = PortageConfig::default();
+    assert_eq!(PortageMergeConfig::from_config(&pcfg).portage_tmpdir, None);
+    pcfg.vars
+        .insert("PORTAGE_TMPDIR".into(), "/var/tmp/custom-portage".into());
+    assert_eq!(
+        PortageMergeConfig::from_config(&pcfg).portage_tmpdir,
+        Some(PathBuf::from("/var/tmp/custom-portage"))
+    );
+
+    // 2. Invalid phase is rejected BEFORE creating any temp build dir or spawning Python.
+    let dir = unit_tmp("invalid-phase");
+    let ptmp = dir.join("ptmp");
+    fs::create_dir_all(&ptmp).unwrap();
+    let prov = PortageMergeProvider::new(PortageMergeConfig {
+        python_bin: PathBuf::from("/nonexistent/must-not-spawn"),
+        config_root: dir.clone(),
+        root: dir.clone(),
+        portage_tmpdir: Some(ptmp.clone()),
+        ..PortageMergeConfig::default()
+    });
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let err = rt
+        .block_on(prov.run_phase(
+            serde_json::json!({
+                "phase": "not-a-real-phase",
+                "cpv": "app-misc/demo-1.0",
+            }),
+            "app-misc/demo-1.0",
+        ))
+        .unwrap_err();
+    assert!(err.to_string().contains("unsupported phase"), "{err}");
+    assert_eq!(
+        fs::read_dir(&ptmp).unwrap().count(),
+        0,
+        "invalid phase must not create any staging dir under portage_tmpdir"
+    );
+
+    // 3. finalize_wave payloads omit unconsumed `merged`/`deselect` fields on the wire.
+    let log_file = dir.join("wire.jsonl");
+    let fake_py = dir.join("fake-py.sh");
+    fs::write(
+        &fake_py,
+        format!(
+            "#!/bin/sh\n\
+             while IFS= read -r line; do\n\
+               printf '%s\\n' \"$line\" >> \"{}\"\n\
+               case \"$line\" in\n\
+                 *'\"cmd\":\"quit\"'*) printf '{{\"ok\":true,\"notices\":[]}}\\n'; exit 0 ;;\n\
+                 *) printf '{{\"ok\":true,\"notices\":[]}}\\n' ;;\n\
+               esac\n\
+             done\n",
+            log_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let wire_prov = PortageMergeProvider::new(PortageMergeConfig {
+        python_bin: fake_py,
+        config_root: dir.clone(),
+        root: dir.join("missing-root"),
+        portage_tmpdir: Some(ptmp),
+        ..PortageMergeConfig::default()
+    });
+    let merged = [MergedSummary {
+        cpv: "app-misc/demo-1.0".into(),
+        slot: "0".into(),
+        record_world: true,
+        world_atom: Some("app-misc/demo".into()),
+    }];
+    let deselect = vec!["app-misc/old".to_owned()];
+    rt.block_on(wire_prov.finalize_wave_daemon_only(&merged, &deselect))
+        .unwrap();
+    rt.block_on(wire_prov.finalize_wave(&merged, &deselect))
+        .unwrap();
+    let reqs: Vec<serde_json::Value> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .filter(|v: &serde_json::Value| {
+            matches!(v["cmd"].as_str(), Some("env-update" | "finalize-wave"))
+        })
+        .collect();
+    assert_eq!(reqs.len(), 2, "reqs={reqs:?}");
+    for req in &reqs {
+        assert!(
+            req.get("merged").is_none() && req.get("deselect").is_none(),
+            "finalize payload must not send unconsumed merged/deselect fields: {req}"
         );
     }
 
-    // 2. Cold-path fallback (`portage_merge_fallback.py`): `merge-ebuild`, `merge-binpkg`,
-    //    `unmerge`, `finalize-wave` with full security & environment invariants and zero dead code.
-    for required in [
-        "def _cmd_merge_ebuild",
-        "def _cmd_merge_binpkg",
-        "def _cmd_unmerge",
-        "def _cmd_finalize_wave",
-        "def _setup_posixish_locale",
-        "split_LC_ALL",
-        "def _reload_portage_settings",
-        "def _clear_vardb_cache",
-        "def _drain_orphaned_elogs",
-        "def _restore_initial_portdir_overlay",
-        "def _sanitize_sysroot",
-        "PYTHONSAFEPATH",
-        "os.dup(0)",
-        "os.devnull",
-        "def _sanitize_json_value",
-        "BrokenPipeError",
-        "def _rmtree_force",
-        "def _write_file_nofollow",
-        "def _run_daemon",
-        "if cmd == \"daemon\":",
-        "if cmd == \"quit\":",
-        "_bintree_populated",
-        "portage.merge(",
-        "portage.unmerge(",
-        "portage.env_update(",
-        "signal.SIG_IGN",
-        "portage.elog.elog_process",
-        "\"noclean\" not in settings.features",
-        "bintree.populate()",
-        "allocated_pkg_path=pkg_path",
-        "verify_signature",
-        "\"elogs\"",
-        "\"config_protect\"",
-        "\"config_protect_mask\"",
-    ] {
-        assert!(
-            PORTAGE_MERGE_FALLBACK_PY.contains(required),
-            "portage_merge_fallback.py missing required symbol/invariant: {required}"
-        );
-    }
-    for forbidden in [
-        "def _cmd_run_phase",
-        "def _cmd_elog_process",
-        "def _extract_phase_environment",
-        "import bz2",
-        "tempfile.mkdtemp",
-        "emerge @preserved-rebuild",
-        "def _find_cfg_updates",
-        "def _resolve_in_root",
-        "display_preserved_libs",
-        "_plib_registry",
-    ] {
-        assert!(
-            !PORTAGE_MERGE_FALLBACK_PY.contains(forbidden),
-            "portage_merge_fallback.py must NOT contain dead code: {forbidden}"
-        );
-    }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

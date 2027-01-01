@@ -871,6 +871,7 @@ fn portage_merge_provider_handles_rpc_timeout_and_midflight_cancellation_without
         root: dir.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     })
     .with_rpc_timeout(Duration::from_millis(180));
 
@@ -950,6 +951,7 @@ fn portage_finalize_honors_config_protect_mask_and_4digit_cfg_check() {
         root: dir.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let found = rt()
         .block_on(provider.finalize_wave(&[], &[]))

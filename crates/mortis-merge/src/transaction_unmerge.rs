@@ -9,13 +9,12 @@ use std::path::{Path, PathBuf};
 
 use mortis_kernel::{DirectLock, DurableTx};
 use mortis_pms::Cpv;
-use mortis_store::lock::LockGuard;
 use mortis_store::vdb::read_vdb_field;
 
 use crate::collision::CollisionPolicy;
-use crate::elf::{LinkageMap, PreservedLibRegistry};
+use crate::elf::LinkageMap;
 use crate::fs_ops::UnmergeReport;
-use crate::lock_rank::{CONFMEM, PLIB, VDB};
+use crate::lock_rank::{CONFMEM, lock_confmem, lock_plib, lock_vdb};
 use crate::preflight::{
     base_slot, check_contents_mounts_writable, find_ebuild_in, has_phase,
     has_restrict_preserve_libs, read_counter, resolve_defined_phases, sync_touched_mounts,
@@ -25,9 +24,9 @@ use crate::preserved::{
     collect_slot_preserved_paths, commit_unmerge_vdb_and_preserved, prune_unused_preserved_locked,
     read_vdb_contents,
 };
-use crate::protect::{ConfMem, ConfigProtect};
+use crate::protect::{ConfMem, ConfMemGuard, ConfigProtect};
 use crate::root_path::{resolve_state_path_in_root, resolve_vdb_dir_in_root};
-use crate::transaction::{DirCleanupGuard, MergeTxCtx, acquire_vdb_lock, io_err, parse_cpv};
+use crate::transaction::{DirCleanupGuard, MergeTxCtx, io_err, parse_cpv};
 use crate::unmerge_ops::{
     ForeignVdbOwners, collect_stale_confmem, security_check_replacing,
     unmerge_contents_diff_with_owners,
@@ -92,11 +91,8 @@ fn unmerge_tx(
     // then drop locks before calling `pkg_prerm`.
     let (contents, slot, repo, cp_slot, counter, defined, ebuild_path, preserve_strings) = tx
         .with_locked(|scope, ctx| -> Result<_, MergeError> {
-            let (scope, plib) = scope.lock_direct::<PLIB, _, _, _>(|| {
-                PreservedLibRegistry::load_locked(&ctx.config.root, &ctx.reg_path)
-            })?;
-            let (_scope, vdb) =
-                scope.lock::<VDB, _, _>(|| acquire_vdb_lock(&ctx.config.vdb_dir))?;
+            let (scope, plib) = lock_plib(scope, &ctx.config.root, &ctx.reg_path)?;
+            let (_scope, vdb) = lock_vdb(scope, &ctx.config.vdb_dir)?;
             if !vdb_dir.is_dir() {
                 return Err(MergeError::InvalidInput(format!(
                     "installed VDB entry not found for {cpv}: {}",
@@ -175,9 +171,8 @@ fn unmerge_tx(
     // Phase 2: remove unmerged files + prune stale ConfMem under `CONFMEM(1) -> VDB(3)`,
     // releasing both locks before `pkg_postrm`.
     let mut report = tx.with_locked(|scope, ctx| -> Result<_, MergeError> {
-        let (scope, confmem) =
-            scope.lock_direct::<CONFMEM, _, _, _>(|| ConfMem::load_locked(&ctx.cm_path))?;
-        let (_scope, vdb) = scope.lock::<VDB, _, _>(|| acquire_vdb_lock(&ctx.config.vdb_dir))?;
+        let (scope, confmem) = lock_confmem(scope, &ctx.cm_path)?;
+        let (_scope, vdb) = lock_vdb(scope, &ctx.config.vdb_dir)?;
         let mut exclude = HashSet::new();
         exclude.insert(cpv);
         let foreign_owners =
@@ -311,7 +306,7 @@ pub(super) fn confmem_path(config: &MergeConfig) -> Result<PathBuf, MergeError> 
 }
 
 pub(super) fn apply_stale_confmem(
-    mut confmem: DirectLock<'_, ConfMem, LockGuard, CONFMEM>,
+    mut confmem: DirectLock<'_, ConfMem, ConfMemGuard, CONFMEM>,
     path: &Path,
     stale: &[String],
 ) -> Result<(), MergeError> {

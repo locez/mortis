@@ -275,6 +275,7 @@ fn vdb2_unmerge_backup_and_downgrade_backup_delegate_to_portage_daemon() {
             root: root.clone(),
             eprefix: String::new(),
             binrepo_verify_signature: BTreeMap::new(),
+            portage_tmpdir: None,
         })
     };
 
@@ -290,6 +291,7 @@ fn vdb2_unmerge_backup_and_downgrade_backup_delegate_to_portage_daemon() {
         root: root.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let prov_upgrade =
         NativeMergeProvider::new(cfg_dg.clone(), no_spawn, None, BTreeMap::new(), false);

@@ -11,7 +11,9 @@ mod help;
 #[path = "flag_tables.rs"]
 mod tables;
 
-pub(crate) use apply::{BinpkgFlag, FieldLens, MyoptFormat, OptBinding, ResumePolicy};
+pub(crate) use apply::{
+    AtomListFlag, BinpkgFlag, FieldLens, MyoptFormat, OptBinding, ResumePolicy,
+};
 pub(crate) use defs::FLAGS;
 #[cfg(test)]
 pub(crate) use help::render_help;
@@ -265,23 +267,26 @@ pub(crate) fn find_token(scope: u32, token: &str) -> Option<&'static FlagSpec> {
 pub(crate) fn find_default_opt_long(long: &str) -> Option<&'static FlagSpec> {
     FLAGS
         .iter()
-        .find(|f| (f.scopes & (SOLVER | EXEC)) != 0 && f.binding.is_some() && f.long == long)
+        .find(|f| (f.scopes & SOLVER) != 0 && f.binding.is_some() && f.long == long)
 }
 
 /// Finds a bound solver/exec/UI flag by short char for `EMERGE_DEFAULT_OPTS`.
 pub(crate) fn find_default_opt_short(ch: char) -> Option<&'static FlagSpec> {
     FLAGS
         .iter()
-        .find(|f| (f.scopes & (SOLVER | EXEC)) != 0 && f.binding.is_some() && f.short == Some(ch))
+        .find(|f| (f.scopes & SOLVER) != 0 && f.binding.is_some() && f.short == Some(ch))
 }
 
 /// Finds a bound flag matching a `mtimedb["resume"]["myopts"]` `--key`.
 pub(crate) fn find_resume_opt(key: &str) -> Option<&'static FlagSpec> {
     let long = key.strip_prefix("--")?;
     FLAGS.iter().find(|f| {
-        (f.scopes & (SOLVER | EXEC)) != 0
+        (f.scopes & SOLVER) != 0
             && f.binding.is_some()
-            && !matches!(f.resume, ResumePolicy::Unmanaged)
+            && matches!(
+                f.resume,
+                ResumePolicy::Persist(_) | ResumePolicy::RestoreOnly
+            )
             && f.long == long
     })
 }

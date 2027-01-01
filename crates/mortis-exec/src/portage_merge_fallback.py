@@ -965,6 +965,8 @@ def _flush_logs():
 
 
 def _close_event_loop():
+    if "portage.util._eventloop.global_event_loop" not in sys.modules:
+        return
     try:
         from portage.util._eventloop.global_event_loop import global_event_loop
 

@@ -11,13 +11,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use md5::{Digest, Md5};
 use mortis_kernel::{DirectCommitToken, DurableTx};
-use mortis_store::StoreError;
 use mortis_store::lock::LockGuard;
 use mortis_store::sys::root_path::{join_logical_in_root, normalize_lexical, resolve_in_root_path};
 use mortis_store::sys::safe_fs::{random_u64, read_regular_file_capped};
 
 use crate::MergeError;
-use crate::lock_rank::CONFMEM;
+use crate::lock_rank::{CONFMEM, acquire_best_effort_read_lock};
 use crate::vdb_write::ContentsEntry;
 
 /// Lowercase MD5 hex digest of a zero-byte file (used to exempt `.keep*` placeholders).
@@ -105,6 +104,14 @@ pub enum ProtectDecision {
     SkipConfMem,
 }
 
+/// Opaque direct-lock guard for `<EROOT>/var/lib/portage/config` (`confmem`).
+/// Its private inner field prevents constructing a guard outside `protect.rs`
+/// to forge [`DirectCommitToken`].
+#[derive(Debug)]
+pub(crate) struct ConfMemGuard {
+    _guard: LockGuard,
+}
+
 /// Portage `<EROOT>/var/lib/portage/config` (`confmem`) digest cache.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConfMem {
@@ -122,22 +129,15 @@ impl ConfMem {
 
     /// Acquires the Portage advisory lock on `path` (creating its parent
     /// directory if needed) and loads `confmem`, returning both the loaded
-    /// table and the held [`LockGuard`] so callers can perform an atomic
+    /// table and its opaque [`ConfMemGuard`] so callers can perform an atomic
     /// load-modify-store without lost updates.
-    pub(crate) fn load_locked(path: &Path) -> Result<(Self, LockGuard), MergeError> {
-        reject_symlink_leaf(path)?;
-        let parent = path.parent().unwrap_or_else(|| Path::new("/"));
-        fs::create_dir_all(parent).map_err(|source| MergeError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-        let guard = LockGuard::acquire_direct(path)?;
-        reject_symlink_leaf(path)?;
+    pub(crate) fn load_locked(path: &Path) -> Result<(Self, ConfMemGuard), MergeError> {
+        let guard = acquire_confmem_guard(path)?;
         let loaded = Self::load_unlocked(path)?;
         Ok((loaded, guard))
     }
 
-    pub(crate) fn load_unlocked(path: &Path) -> Result<Self, MergeError> {
+    fn load_unlocked(path: &Path) -> Result<Self, MergeError> {
         reject_symlink_leaf(path)?;
         let bytes = match read_regular_file_capped(path, MAX_CONFMEM_BYTES) {
             Ok(b) => b,
@@ -174,34 +174,28 @@ impl ConfMem {
 
     /// Atomically writes `confmem` back to `path` in Portage `writedict` format.
     ///
-    /// Acquires a fresh direct OFD lock on `path`; MUST NOT be called while
-    /// already holding a direct lock on `path` (Linux `F_OFD_SETLKW` conflicts
-    /// across open file descriptions in the same process and will deadlock —
-    /// use `DirectLock::commit_and_unlock` inside `DurableTx::with_locked`
-    /// instead).
+    /// Standalone unlocked entrypoint: acquires a fresh direct OFD lock on
+    /// `path` inside its own [`DurableTx`]. MUST NOT be called while already
+    /// holding a direct lock on `path` (including via `DirectLock`'s `Deref`
+    /// target): Linux `F_OFD_SETLKW` conflicts across open file descriptions in
+    /// the same process and will deadlock. Locked callers MUST persist via
+    /// `DirectLock::commit_and_unlock` + `store_unlocked`.
     pub fn store(&self, path: &Path) -> Result<(), MergeError> {
         DurableTx::new(()).with_locked(|scope, ()| {
             let (_scope, locked) = scope.lock_direct::<CONFMEM, _, _, MergeError>(|| {
-                reject_symlink_leaf(path)?;
-                let parent = path.parent().unwrap_or_else(|| Path::new("/"));
-                fs::create_dir_all(parent).map_err(|source| MergeError::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                })?;
-                let guard = LockGuard::acquire_direct(path)?;
-                Ok((self, guard))
+                Ok((self, acquire_confmem_guard(path)?))
             })?;
             locked.commit_and_unlock(|cm, tok| cm.store_unlocked(path, tok))
         })
     }
 
     /// Writes `confmem` atomically immediately before its direct lock releases
-    /// (proof-gated by a rank-bound [`DirectCommitToken`] from
-    /// `DirectLock::commit_and_unlock`).
+    /// (proof-gated by a guard- and rank-bound [`DirectCommitToken`] minted
+    /// solely by `DirectLock::commit_and_unlock`).
     pub(crate) fn store_unlocked(
         &self,
         path: &Path,
-        _tok: DirectCommitToken<'_, CONFMEM>,
+        _tok: DirectCommitToken<'_, ConfMemGuard, CONFMEM>,
     ) -> Result<(), MergeError> {
         reject_symlink_leaf(path)?;
         let parent = path.parent().unwrap_or_else(|| Path::new("/"));
@@ -251,29 +245,16 @@ impl ConfMem {
     }
 }
 
-fn acquire_best_effort_read_lock(path: &Path) -> Result<Option<LockGuard>, MergeError> {
-    if !path.parent().is_some_and(Path::is_dir) {
-        return Ok(None);
-    }
-    match LockGuard::acquire_direct(path) {
-        Ok(guard) => Ok(Some(guard)),
-        Err(StoreError::Io { source, .. })
-            if matches!(
-                source.raw_os_error(),
-                Some(
-                    libc::EACCES
-                        | libc::EPERM
-                        | libc::EROFS
-                        | libc::ENOSYS
-                        | libc::EOPNOTSUPP
-                        | libc::ENOLCK
-                )
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(err) => Err(MergeError::Store(err)),
-    }
+fn acquire_confmem_guard(path: &Path) -> Result<ConfMemGuard, MergeError> {
+    reject_symlink_leaf(path)?;
+    let parent = path.parent().unwrap_or_else(|| Path::new("/"));
+    fs::create_dir_all(parent).map_err(|source| MergeError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let guard = LockGuard::acquire_direct(path)?;
+    reject_symlink_leaf(path)?;
+    Ok(ConfMemGuard { _guard: guard })
 }
 
 /// Returns true if `dest` is covered by `CONFIG_PROTECT` and not masked by

@@ -300,7 +300,7 @@ fn is_safe_jobserver_path(path: &Path) -> bool {
             .any(|&b| b.is_ascii_whitespace() || b == b':' || b == 0)
 }
 
-fn is_traversable_by(dir: &Path, uid: Option<u32>, gid: u32) -> bool {
+pub(crate) fn is_traversable_by(dir: &Path, uid: Option<u32>, gid: u32) -> bool {
     let mut check = dir;
     loop {
         let Ok(meta) = fs::metadata(check) else {

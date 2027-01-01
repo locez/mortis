@@ -1,13 +1,15 @@
-//! Persistent Portage 3.0.83 [`MergeProvider`] backed by an embedded Python
-//! daemon (`merge_helper.py daemon`).
+//! Persistent Portage [`MergeProvider`] backed by a dual-slot pool of
+//! embedded Python daemons (`merge_helper.py` for slim native lifecycle hooks
+//! and `portage_merge_fallback.py` for cold-path `--merge=portage` fallbacks).
 //!
-//! Lazily spawns a single process-group-isolated `python3 -c <helper> daemon`
-//! on the first merge/unmerge request so `portage`, `vartree`, `bintree`,
-//! `portdb`, and `global_event_loop()` stay warm across an entire wave instead
-//! of paying Python + Portage startup per package. Child `stderr` is drained
-//! continuously into a bounded ring buffer (preventing pipe deadlocks while
-//! preserving trailing diagnostic lines on failure), and the daemon is shut
-//! down cleanly via `{"cmd":"quit"}` after `finalize_wave` (or on drop).
+//! Each daemon slot is spawned lazily on first demand as a
+//! process-group-isolated `python3 -I -B -X utf8 -c <helper> daemon` so
+//! `portage`, `vartree`, `bintree`, `portdb`, and `global_event_loop()` stay
+//! warm across an entire wave instead of paying Python + Portage startup per
+//! package. Child `stderr` is drained continuously into a bounded ring buffer
+//! (preventing pipe deadlocks while preserving trailing diagnostic lines on
+//! failure), and active daemons are shut down cleanly via `{"cmd":"quit"}`
+//! after `finalize_wave` (or on drop).
 
 #[path = "portage_merge_worker.rs"]
 mod worker;
@@ -57,6 +59,10 @@ pub struct PortageMergeConfig {
     pub eprefix: String,
     /// Per-binhost `verify-signature` policy from `binrepos.conf` (`binhost -> policy`).
     pub binrepo_verify_signature: BTreeMap<String, Option<bool>>,
+    /// Preferred parent directory for temporary `run-phase` staging trees
+    /// (`PORTAGE_TMPDIR`). Falls back to a `portage`-traversable OS temp dir
+    /// (`$TMPDIR` / `/tmp`) when unset or unusable.
+    pub portage_tmpdir: Option<PathBuf>,
 }
 
 impl Default for PortageMergeConfig {
@@ -67,6 +73,7 @@ impl Default for PortageMergeConfig {
             root: PathBuf::from("/"),
             eprefix: String::new(),
             binrepo_verify_signature: BTreeMap::new(),
+            portage_tmpdir: None,
         }
     }
 }
@@ -84,12 +91,18 @@ impl PortageMergeConfig {
         } else {
             config.vars.get("EPREFIX").cloned().unwrap_or_default()
         };
+        let portage_tmpdir = config
+            .var("PORTAGE_TMPDIR")
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
         Self {
             python_bin: resolve_system_python(&eprefix),
             config_root: config.config_root.clone(),
             root: config.root.clone(),
             eprefix,
             binrepo_verify_signature,
+            portage_tmpdir,
         }
     }
 
@@ -134,9 +147,9 @@ impl WorkerPool {
     }
 }
 
-/// Serialized [`MergeProvider`] backed by Portage 3.0.83's native
-/// `dblink.merge` / `gpkg` / `unmerge` / `env_update` via persistent
-/// embedded Python daemons (`merge_helper.py` for native lifecycle hooks and
+/// Serialized [`MergeProvider`] backed by Portage's native `dblink.merge` /
+/// `gpkg` / `unmerge` / `env_update` via persistent embedded Python daemons
+/// (`merge_helper.py` for native lifecycle hooks and
 /// `portage_merge_fallback.py` for cold-path `--merge=portage` fallback).
 #[derive(Debug, Clone)]
 pub struct PortageMergeProvider {
@@ -262,25 +275,12 @@ impl PortageMergeProvider {
         deselect: &[String],
         prefer_native_bridge: bool,
     ) -> Result<(FinalizeOutcome, HelperResponse), ExecError> {
-        let items: Vec<serde_json::Value> = merged
-            .iter()
-            .map(|m| {
-                serde_json::json!({
-                    "cpv": m.cpv,
-                    "slot": m.slot,
-                    "record_world": m.record_world,
-                    "world_atom": m.world_atom,
-                })
-            })
-            .collect();
         let script = self.select_finalize_script(prefer_native_bridge).await;
         let (subcommand, payload) = match script {
             HelperScript::NativeBridge => (
                 "env-update",
                 serde_json::json!({
                     "finalize": true,
-                    "merged": items,
-                    "deselect": deselect,
                     "config_root": self.config.config_root,
                     "root": self.config.root,
                     "eprefix": self.config.eprefix,
@@ -289,8 +289,6 @@ impl PortageMergeProvider {
             HelperScript::PortageFallback => (
                 "finalize-wave",
                 serde_json::json!({
-                    "merged": items,
-                    "deselect": deselect,
                     "config_root": self.config.config_root,
                     "root": self.config.root,
                     "eprefix": self.config.eprefix,
@@ -488,6 +486,15 @@ impl PortageMergeProvider {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_owned();
+        if !matches!(
+            phase.as_str(),
+            "pretend" | "setup" | "instprep" | "preinst" | "postinst" | "prerm" | "postrm"
+        ) {
+            return Err(ExecError::Merge {
+                cpv: cpv_label.to_owned(),
+                message: format!("unsupported phase: {phase}"),
+            });
+        }
         let is_rm = matches!(phase.as_str(), "prerm" | "postrm");
         let build_dir = req
             .get("build_dir")
@@ -499,10 +506,29 @@ impl PortageMergeProvider {
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+        let effective_root = req
+            .get("root")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                if self.config.root.as_os_str().is_empty() {
+                    PathBuf::from("/")
+                } else {
+                    self.config.root.clone()
+                }
+            });
+        let portage_tmpdir = self.config.portage_tmpdir.clone();
         let cpv_err = cpv_label.to_owned();
         let phase_err = phase.clone();
         let staged = tokio::task::spawn_blocking(move || {
-            stage_phase_build_dir(build_dir.as_deref(), vdb_dir.as_deref(), is_rm)
+            stage_phase_build_dir(
+                build_dir.as_deref(),
+                vdb_dir.as_deref(),
+                &effective_root,
+                portage_tmpdir.as_deref(),
+                is_rm,
+            )
         })
         .await
         .map_err(|e| ExecError::Merge {

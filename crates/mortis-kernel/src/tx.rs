@@ -7,23 +7,31 @@ use core::ops::{Deref, DerefMut};
 
 type Brand<'s> = PhantomData<fn(&'s ()) -> &'s ()>;
 
-/// Rank-bound, lifetime-branded single-use commit proof minted solely inside
-/// [`DirectLock::commit_and_unlock`]. Cannot be forged, escaped, or smuggled:
+/// Rank- and guard-bound, lifetime-branded single-use commit proof minted
+/// solely inside [`DirectLock::commit_and_unlock`]. Cannot be forged, escaped,
+/// or smuggled across ranks or guard types:
 /// ```compile_fail,E0423
-/// let _ = mortis_kernel::DirectCommitToken::<1>(core::marker::PhantomData);
+/// let _ = mortis_kernel::DirectCommitToken::<(), 1>(core::marker::PhantomData);
 /// ```
 /// ```compile_fail,E0521
 /// let mut stolen = None;
 /// let _: Result<(), ()> = mortis_kernel::DurableTx::new(()).with_locked(|s, ()| s.lock_direct::<1, _, _, ()>(|| Ok(((), ())))?.1.commit_and_unlock(|_, t| { stolen = Some(t); Ok(()) }));
 /// ```
 /// ```compile_fail,E0308
-/// fn r2(_: mortis_kernel::DirectCommitToken<'_, 2>) -> Result<(), ()> { Ok(()) }
+/// fn r2(_: mortis_kernel::DirectCommitToken<'_, (), 2>) -> Result<(), ()> { Ok(()) }
 /// let _: Result<(), ()> = mortis_kernel::DurableTx::new(()).with_locked(|s, ()| s.lock_direct::<1, _, _, ()>(|| Ok(((), ())))?.1.commit_and_unlock(|_, t| r2(t)));
 /// ```
+/// ```compile_fail,E0308
+/// struct SecretGuard;
+/// fn need(_: mortis_kernel::DirectCommitToken<'_, SecretGuard, 1>) -> Result<(), ()> { Ok(()) }
+/// let _: Result<(), ()> = mortis_kernel::DurableTx::new(()).with_locked(|s, ()| s.lock_direct::<1, _, _, ()>(|| Ok(((), ())))?.1.commit_and_unlock(|_, t| need(t)));
+/// ```
 #[derive(Debug)]
-pub struct DirectCommitToken<'c, const R: u8>(Brand<'c>);
+pub struct DirectCommitToken<'c, G, const R: u8>(PhantomData<fn(&'c (), G) -> &'c ()>);
 
 /// Direct-locked resource owning `(data: T, guard: G)`, branded to `'s`.
+/// `Deref`/`DerefMut` expose `&T`/`&mut T`, while locked persistence methods
+/// requiring `DirectCommitToken<'_, G, R>` can only run inside `commit_and_unlock`.
 #[must_use = "direct locks must exit via commit_and_unlock() or unchanged_unlock()"]
 #[derive(Debug)]
 pub struct DirectLock<'s, T, G, const R: u8>(T, G, Brand<'s>);
@@ -42,11 +50,11 @@ impl<T, G, const R: u8> DerefMut for DirectLock<'_, T, G, R> {
 }
 
 impl<T, G, const R: u8> DirectLock<'_, T, G, R> {
-    /// Atomically persists `self` with a rank-bound, non-escaping
+    /// Atomically persists `self` with a rank- and guard-bound, non-escaping
     /// [`DirectCommitToken`], releasing `guard` strictly after `store_atomic`.
     pub fn commit_and_unlock<E>(
         self,
-        store_atomic: impl for<'c> FnOnce(&'c T, DirectCommitToken<'c, R>) -> Result<(), E>,
+        store_atomic: impl for<'c> FnOnce(&'c T, DirectCommitToken<'c, G, R>) -> Result<(), E>,
     ) -> Result<(), E> {
         let Self(data, guard, _) = self;
         let res = store_atomic(&data, DirectCommitToken(PhantomData));
@@ -76,10 +84,16 @@ impl<G, const R: u8> RankedLock<'_, G, R> {
 
 /// Monotonic lock-rank token (`MAX_RANK` = highest rank acquired in this window).
 /// ```compile_fail,E0080
+/// let _: Result<(), ()> = mortis_kernel::DurableTx::new(()).with_locked(|s, ()| { let _ = s.lock::<0, _, ()>(|| Ok(()))?; Ok(()) });
+/// ```
+/// ```compile_fail,E0080
 /// let _: Result<(), ()> = mortis_kernel::DurableTx::new(()).with_locked(|s, ()| { let (s, _) = s.lock::<3, _, ()>(|| Ok(()))?; let _ = s.lock::<2, _, ()>(|| Ok(()))?; Ok(()) });
 /// ```
 /// ```compile_fail,E0080
 /// let _: Result<(), ()> = mortis_kernel::DurableTx::new(()).with_locked(|s, ()| { let (s, _) = s.lock::<1, _, ()>(|| Ok(()))?; let _ = s.lock::<1, _, ()>(|| Ok(()))?; Ok(()) });
+/// ```
+/// ```compile_fail,E0080
+/// let _: Result<(), ()> = mortis_kernel::DurableTx::new(()).with_locked(|s, ()| { let (s, _) = s.lock_direct_if::<2, _, _, ()>(false, || Ok(((), ())))?; let _ = s.lock::<2, _, ()>(|| Ok(()))?; Ok(()) });
 /// ```
 #[derive(Debug)]
 pub struct LockScope<'s, const MAX_RANK: u8>(Brand<'s>);

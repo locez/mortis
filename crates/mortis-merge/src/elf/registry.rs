@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mortis_kernel::{DirectCommitToken, DurableTx};
-use mortis_store::StoreError;
 use mortis_store::lock::LockGuard;
 use mortis_store::sys::root_path::{
     ParentKey, normalize_rel_path, parent_key_confined, resolve_in_root_rel,
@@ -20,7 +19,7 @@ use serde::Serialize;
 use serde_json::ser::PrettyFormatter;
 
 use crate::MergeError;
-use crate::lock_rank::PLIB;
+use crate::lock_rank::{PLIB, acquire_best_effort_read_lock};
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 pub(super) const MAX_SYMLINK_CHAIN_HOPS: usize = 16;
@@ -35,6 +34,14 @@ pub struct PreservedLibEntry {
     pub counter: u64,
     /// Preserved shared-library paths.
     pub paths: Vec<String>,
+}
+
+/// Opaque direct-lock guard for `<EROOT>/var/lib/portage/preserved_libs_registry`.
+/// Its private inner field prevents constructing a guard outside `elf/registry.rs`
+/// to forge [`DirectCommitToken`].
+#[derive(Debug)]
+pub(crate) struct PlibGuard {
+    _guard: LockGuard,
 }
 
 /// Portage `<EROOT>/var/lib/portage/preserved_libs_registry` JSON store.
@@ -53,20 +60,14 @@ impl PreservedLibRegistry {
     }
 
     /// Acquires the Portage advisory lock on `registry_path` (creating its
-    /// parent directory if needed) and loads the registry so callers can
-    /// perform atomic load-modify-store operations without lost updates.
+    /// parent directory if needed) and loads the registry with its opaque
+    /// [`PlibGuard`] so callers can perform atomic load-modify-store operations
+    /// without lost updates.
     pub(crate) fn load_locked(
         root: &Path,
         registry_path: &Path,
-    ) -> Result<(Self, LockGuard), MergeError> {
-        reject_symlink_leaf(registry_path)?;
-        let parent = registry_path.parent().unwrap_or_else(|| Path::new("/"));
-        fs::create_dir_all(parent).map_err(|source| MergeError::Io {
-            path: parent.to_path_buf(),
-            source,
-        })?;
-        let guard = LockGuard::acquire_direct(registry_path)?;
-        reject_symlink_leaf(registry_path)?;
+    ) -> Result<(Self, PlibGuard), MergeError> {
+        let guard = acquire_plib_guard(registry_path)?;
         let reg = Self::load_unlocked(root, registry_path)?;
         Ok((reg, guard))
     }
@@ -181,34 +182,28 @@ impl PreservedLibRegistry {
 
     /// Atomically writes tab-indented sorted JSON matching `PreservedLibsRegistry.py`.
     ///
-    /// Acquires a fresh direct OFD lock on `registry_path`; MUST NOT be called
-    /// while already holding a direct lock on `registry_path` (Linux
-    /// `F_OFD_SETLKW` self-deadlocks across two open file descriptions in the
-    /// same process — use `DirectLock::commit_and_unlock` inside
-    /// `DurableTx::with_locked` instead).
+    /// Standalone unlocked entrypoint: acquires a fresh direct OFD lock on
+    /// `registry_path` inside its own [`DurableTx`]. MUST NOT be called while
+    /// already holding a direct lock on `registry_path` (including via
+    /// `DirectLock`'s `Deref` target): Linux `F_OFD_SETLKW` self-deadlocks
+    /// across two open file descriptions in the same process. Locked callers
+    /// MUST persist via `DirectLock::commit_and_unlock` + `store_unlocked`.
     pub fn store(&self, registry_path: &Path) -> Result<(), MergeError> {
         DurableTx::new(()).with_locked(|scope, ()| {
             let (_scope, locked) = scope.lock_direct::<PLIB, _, _, MergeError>(|| {
-                reject_symlink_leaf(registry_path)?;
-                let parent = registry_path.parent().unwrap_or_else(|| Path::new("/"));
-                fs::create_dir_all(parent).map_err(|source| MergeError::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                })?;
-                let guard = LockGuard::acquire_direct(registry_path)?;
-                Ok((self, guard))
+                Ok((self, acquire_plib_guard(registry_path)?))
             })?;
             locked.commit_and_unlock(|reg, tok| reg.store_unlocked(registry_path, tok))
         })
     }
 
     /// Writes `preserved_libs_registry` atomically immediately before its direct
-    /// lock releases (proof-gated by a rank-bound [`DirectCommitToken`] from
-    /// `DirectLock::commit_and_unlock`).
+    /// lock releases (proof-gated by a guard- and rank-bound [`DirectCommitToken`]
+    /// minted solely by `DirectLock::commit_and_unlock`).
     pub(crate) fn store_unlocked(
         &self,
         registry_path: &Path,
-        _tok: DirectCommitToken<'_, PLIB>,
+        _tok: DirectCommitToken<'_, PlibGuard, PLIB>,
     ) -> Result<(), MergeError> {
         reject_symlink_leaf(registry_path)?;
         let parent = registry_path.parent().unwrap_or_else(|| Path::new("/"));
@@ -431,27 +426,14 @@ fn reject_symlink_leaf(path: &Path) -> Result<(), MergeError> {
     Ok(())
 }
 
-fn acquire_best_effort_read_lock(path: &Path) -> Result<Option<LockGuard>, MergeError> {
-    if !path.parent().is_some_and(Path::is_dir) {
-        return Ok(None);
-    }
-    match LockGuard::acquire_direct(path) {
-        Ok(guard) => Ok(Some(guard)),
-        Err(StoreError::Io { source, .. })
-            if matches!(
-                source.raw_os_error(),
-                Some(
-                    libc::EACCES
-                        | libc::EPERM
-                        | libc::EROFS
-                        | libc::ENOSYS
-                        | libc::EOPNOTSUPP
-                        | libc::ENOLCK
-                )
-            ) =>
-        {
-            Ok(None)
-        }
-        Err(err) => Err(MergeError::Store(err)),
-    }
+fn acquire_plib_guard(registry_path: &Path) -> Result<PlibGuard, MergeError> {
+    reject_symlink_leaf(registry_path)?;
+    let parent = registry_path.parent().unwrap_or_else(|| Path::new("/"));
+    fs::create_dir_all(parent).map_err(|source| MergeError::Io {
+        path: parent.to_path_buf(),
+        source,
+    })?;
+    let guard = LockGuard::acquire_direct(registry_path)?;
+    reject_symlink_leaf(registry_path)?;
+    Ok(PlibGuard { _guard: guard })
 }

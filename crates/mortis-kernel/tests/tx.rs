@@ -32,7 +32,7 @@ fn store_with_token<const R: u8>(
     log: &Rc<RefCell<Vec<String>>>,
     label: &str,
     val: &str,
-    _tok: DirectCommitToken<'_, R>,
+    _tok: DirectCommitToken<'_, TraceGuard, R>,
 ) -> Result<(), &'static str> {
     log.borrow_mut().push(format!("store:{label}={val}"));
     Ok(())
@@ -203,4 +203,52 @@ fn ctx_field_and_debug_impls_work() {
     })
     .unwrap();
     assert_eq!(tx.into_inner(), 8);
+}
+
+#[test]
+fn panic_unwind_releases_direct_and_ranked_locks_in_order() {
+    let log = Rc::new(RefCell::new(Vec::<String>::new()));
+
+    // 1. Panic mid-window unwinds held RankedLock then DirectLock cleanly.
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut tx = DurableTx::new(Rc::clone(&log));
+        let _: Result<(), ()> = tx.with_locked(|scope, log| {
+            let (scope, _d1) = scope.lock_direct::<1, _, _, ()>(|| {
+                Ok((String::from("cm"), TraceGuard::acquire("d1", log)))
+            })?;
+            let (_scope, _r3) = scope.lock::<3, _, ()>(|| Ok(TraceGuard::acquire("r3", log)))?;
+            log.borrow_mut().push("panic:mid_window".to_owned());
+            panic!("boom mid window");
+        });
+    }));
+    assert!(res.is_err());
+
+    // 2. Panic inside commit_and_unlock still releases the DirectLock guard cleanly.
+    let res2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut tx = DurableTx::new(Rc::clone(&log));
+        let _: Result<(), ()> = tx.with_locked(|scope, log| {
+            let (_scope, d2) = scope.lock_direct::<2, _, _, ()>(|| {
+                Ok((String::from("plib"), TraceGuard::acquire("d2", log)))
+            })?;
+            d2.commit_and_unlock(|val, _tok| {
+                log.borrow_mut().push(format!("panic:commit:{val}"));
+                panic!("boom during store");
+            })
+        });
+    }));
+    assert!(res2.is_err());
+
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            "lock:d1",
+            "lock:r3",
+            "panic:mid_window",
+            "unlock:r3",
+            "unlock:d1",
+            "lock:d2",
+            "panic:commit:plib",
+            "unlock:d2",
+        ]
+    );
 }

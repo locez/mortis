@@ -922,7 +922,6 @@ fn round2_autounmask_safety_guards_and_accept_opts_in_emerge_default_opts() {
     assert_eq!(w.request.autounmask.keep_keywords, Some(true));
     assert_eq!(w.request.autounmask.allow_use, Some(false));
     assert_eq!(w.request.autounmask.allow_license, Some(false));
-    assert_eq!(w.request.autounmask.allow_license, Some(false));
     assert_eq!(w.request.autounmask.backtrack, Some(true));
     assert_eq!(w.request.autounmask.unrestricted_atoms, Some(true));
 

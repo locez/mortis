@@ -2,8 +2,8 @@
 //! `args_solver`, `default_opts`, `resume_opts`, and dynamic shell completions.
 
 use super::{
-    ALL_OUTPUT, AUTOUNMASK_CONTINUE_VALUES, BinpkgFlag, COLOR_VALUES, COMMON, CONFIG, DEPS,
-    DESELECT, DOCTOR, EXEC, FETCH, FETCH_OWNED, FieldLens, FlagSpec, FlagTier, MERGE_VALUES,
+    ALL_OUTPUT, AUTOUNMASK_CONTINUE_VALUES, AtomListFlag, BinpkgFlag, COLOR_VALUES, COMMON, CONFIG,
+    DEPS, DESELECT, DOCTOR, EXEC, FETCH, FETCH_OWNED, FieldLens, FlagSpec, FlagTier, MERGE_VALUES,
     MyoptFormat, OptBinding, PRUNE, QUERY, REPLAY, RESOLVE, ResumePolicy, SEARCH, SOLVER,
     SOLVER_VALUES, SYNC, UPGRADE, USE, ValueKind, WHY,
 };
@@ -101,7 +101,7 @@ const fn atom_flag(
     scopes: u32,
     tier: FlagTier,
     help: &'static str,
-    idx: u8,
+    slot: AtomListFlag,
     lens: FieldLens<Vec<String>>,
 ) -> FlagSpec {
     flag(
@@ -114,7 +114,7 @@ const fn atom_flag(
         help,
     )
     .opt(
-        OptBinding::AtomList(idx, lens),
+        OptBinding::AtomList(slot, lens),
         ResumePolicy::Persist(MyoptFormat::AtomList),
     )
 }
@@ -395,7 +395,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         SOLVER | FETCH_OWNED | PRUNE,
         Com,
         "Exclude matching package atom from merge/removal (repeatable)",
-        0,
+        AtomListFlag::Exclude,
         lens!(selection.exclude),
     ),
     // --- Search common options ---
@@ -640,7 +640,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         SOLVER | FETCH_OWNED,
         Adv,
         "Ignore binary packages matching atom (repeatable)",
-        1,
+        AtomListFlag::UsepkgExclude,
         lens!(selection.usepkg_exclude),
     ),
     atom_flag(
@@ -648,7 +648,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         SOLVER | FETCH_OWNED,
         Adv,
         "Only allow binary packages matching atom (repeatable)",
-        2,
+        AtomListFlag::UsepkgInclude,
         lens!(selection.usepkg_include),
     ),
     atom_flag(
@@ -656,7 +656,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         SOLVER | FETCH_OWNED,
         Adv,
         "Ignore remote binary packages matching atom (repeatable)",
-        3,
+        AtomListFlag::GetbinpkgExclude,
         lens!(selection.getbinpkg_exclude),
     ),
     atom_flag(
@@ -664,7 +664,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         SOLVER | FETCH_OWNED,
         Adv,
         "Only allow remote binary packages matching atom (repeatable)",
-        4,
+        AtomListFlag::GetbinpkgInclude,
         lens!(selection.getbinpkg_include),
     ),
     atom_flag(
@@ -672,7 +672,7 @@ pub(crate) const FLAGS: &[FlagSpec] = &[
         SOLVER,
         Adv,
         "Exclude matching atoms from proactive binary package builds (repeatable)",
-        5,
+        AtomListFlag::BuildpkgExclude,
         lens!(selection.buildpkg_exclude),
     ),
     opt_yn_adv(

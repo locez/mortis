@@ -259,6 +259,7 @@ fn vdb1_xpak_rejected_under_signature_policy_and_package_env_in_native_and_porta
             root: env.root.clone(),
             eprefix: String::new(),
             binrepo_verify_signature: BTreeMap::from([("strict".into(), Some(true))]),
+            portage_tmpdir: None,
         });
         let err = rt
             .block_on(prov_verify.merge_binpkg(&binpkg_task(
@@ -332,6 +333,7 @@ fn vdb4_eprefix_preserved_libs_and_info_dirs_do_not_double_eprefix() {
         root: root.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let provider = NativeMergeProvider::new(cfg, daemon, None, BTreeMap::new(), false);
 
@@ -430,6 +432,7 @@ fn vdb5_and_vdb10_pkgdir_index_consolidated_metadata_sha1_gz_cleanup_and_fail_cl
         root: root.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let provider = NativeMergeProvider::new(cfg, daemon, None, BTreeMap::new(), false)
         .with_pkgdir(&pkgdir)

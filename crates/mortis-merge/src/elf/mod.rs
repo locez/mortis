@@ -22,6 +22,7 @@ use crate::vdb_write::ContentsEntry;
 pub use mortis_store::elf::{NeededEntry, parse_needed_elf_2_lenient};
 pub(crate) use parser::refresh_needed_elf_2;
 pub use parser::{scan_elf_file, scan_image_elfs};
+pub(crate) use registry::PlibGuard;
 use registry::resolve_symlink_chain_hops;
 pub use registry::{PreservedLibEntry, PreservedLibRegistry};
 use search::{

@@ -187,6 +187,7 @@ fn s05_single_fd_verification_defeats_pkgdir_toctou_swap_and_rejects_symlinks() 
         root: root_sym.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let prov_sym = NativeMergeProvider::new(cfg_sym, daemon_sym, None, BTreeMap::new(), false);
     let sym_task = BinpkgMergeTask {
@@ -222,6 +223,7 @@ fn s05_single_fd_verification_defeats_pkgdir_toctou_swap_and_rejects_symlinks() 
             root: root.clone(),
             eprefix: String::new(),
             binrepo_verify_signature: BTreeMap::new(),
+            portage_tmpdir: None,
         });
         let prov = NativeMergeProvider::new(
             cfg,
@@ -830,6 +832,7 @@ fn m02_merge_helper_cfg_updates_confined_to_root_and_native_finalize_prefers_rus
         root: root.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let found = rt()
         .block_on(portage_prov.finalize_wave(&[], &[]))
@@ -869,6 +872,7 @@ fn m02_merge_helper_cfg_updates_confined_to_root_and_native_finalize_prefers_rus
         root: root.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let prov = NativeMergeProvider::new(cfg, daemon, None, BTreeMap::new(), false);
     // Force daemon path via a quick env.d merge or unmerge-backup; simplest: create empty etc/env.d without profile.env.
@@ -943,6 +947,7 @@ fn m08_eprefix_propagated_to_daemon_env_rpc_and_eroot_info_check() {
         root: root.clone(),
         eprefix: "/opt/gentoo".into(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     rt().block_on(async {
         prov.unmerge("app-misc/demo-1.0", "test").await.unwrap();
@@ -968,6 +973,7 @@ fn m08_eprefix_propagated_to_daemon_env_rpc_and_eroot_info_check() {
             root: env.root.clone(),
             eprefix: "/opt/pfx".into(),
             binrepo_verify_signature: BTreeMap::new(),
+            portage_tmpdir: None,
         });
         fs::create_dir_all(env.root.join("opt/pfx/etc/env.d")).unwrap();
         fs::create_dir_all(env.root.join("opt/pfx/var/db/pkg")).unwrap();
@@ -1182,6 +1188,7 @@ fn m14_non_echo_elog_system_delegates_and_delegated_merge_checks_infopath_after(
         root: root.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let prov = NativeMergeProvider::new(cfg, daemon, None, BTreeMap::new(), false)
         .with_elog_system(Some("save_summary:log,warn,error echo".into()));
@@ -1270,6 +1277,7 @@ fn m14_non_echo_elog_system_delegates_and_delegated_merge_checks_infopath_after(
         root: root_info.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let prov_info = NativeMergeProvider::new(mcfg, daemon_info, None, BTreeMap::new(), false);
     rt().block_on(async {
@@ -1318,6 +1326,7 @@ fn lc_all_c_utf8_succeeds_across_eapi8_lifecycle_hooks_binpkg_and_unmerge() {
         root: env.root.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let mut mcfg = make_merge_config(&env.root, &env.cfg_root, &env.tmpdir);
     mcfg.features.preserve_libs = false;

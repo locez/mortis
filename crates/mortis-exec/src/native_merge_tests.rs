@@ -109,6 +109,7 @@ fn native_merge_provider_merges_staged_zero_hook_and_collects_elogs_without_daem
         root: root.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let provider = NativeMergeProvider::new(merge_cfg, daemon, None, BTreeMap::new(), false);
 
@@ -186,6 +187,7 @@ fn verify_binpkg_signature_skips_prepass_when_disabled_or_unsigned() {
         root: dir.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let task = BinpkgMergeTask {
         cpv: "app-misc/demo-1.0".into(),
@@ -279,6 +281,7 @@ fn verify_binpkg_signature_fails_closed_on_ifpresent_without_verifier_and_over_6
         root: dir.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
 
     // Under `IfPresent` + `verifier == None`, BOTH signed archives MUST fail closed!
@@ -327,14 +330,16 @@ fn verify_binpkg_signature_fails_closed_on_ifpresent_without_verifier_and_over_6
 #[test]
 fn native_merge_provider_finalize_wave_forwards_structured_world_fields() {
     let dir = mk_tmp("finalize-world");
+    fs::create_dir_all(dir.join("var/lib/portage")).unwrap();
+    fs::write(dir.join("var/lib/portage/world"), "app-misc/rm\n").unwrap();
     let fake_py = dir.join("fake-py.sh");
+    // Slim `merge_helper.py` omits @world fields from `env-update` finalize
+    // responses so Rust's `update_world_locked_in_root` owns @world updates.
     let script = "#!/bin/sh\n\
         while IFS= read -r line; do\n\
           case \"$line\" in\n\
             *'\"cmd\":\"quit\"'*) printf '{\"ok\":true,\"notices\":[]}\\n'; exit 0 ;;\n\
-            *'\"record_world\":true'*) printf '{\"ok\":true,\"notices\":[],\"world_notices\":[\"recorded app-misc/ignored-notice in @world\"],\"recorded_world\":[\"app-misc/already\",\"app-misc/new\",\"app-misc/already\"],\"deselected_world\":[]}\\n' ;;\n\
-            *'\"deselect\":[\"app-misc/rm\"'*) printf '{\"ok\":true,\"notices\":[],\"world_notices\":[\"deselected app-misc/rm from @world\"],\"recorded_world\":[],\"deselected_world\":[\"app-misc/rm\",\"app-misc/rm\"]}\\n' ;;\n\
-            *) printf '{\"ok\":true,\"notices\":[],\"world_notices\":[],\"recorded_world\":[],\"deselected_world\":[]}\\n' ;;\n\
+            *) printf '{\"ok\":true,\"notices\":[]}\\n' ;;\n\
           esac\n\
         done\n";
     fs::write(&fake_py, script).unwrap();
@@ -351,6 +356,7 @@ fn native_merge_provider_finalize_wave_forwards_structured_world_fields() {
         root: dir.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let provider = NativeMergeProvider::new(cfg, daemon, None, BTreeMap::new(), false);
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -358,7 +364,8 @@ fn native_merge_provider_finalize_wave_forwards_structured_world_fields() {
         .build()
         .unwrap();
 
-    // Daemon path (when daemon_started or touched_env_d is set) forwards structured fields.
+    // Daemon path (when daemon_started or touched_env_d is set) updates @world in Rust
+    // and returns structured `recorded_world`/`deselected_world` fields.
     provider.wave_flags.mark_daemon_started();
     let rec = rt
         .block_on(provider.finalize_wave(
@@ -422,7 +429,7 @@ fn native_merge_provider_finalize_wave_forwards_structured_world_fields() {
     assert_eq!(fast.recorded_world, vec!["app-misc/pure"]);
     assert_eq!(
         fs::read_to_string(dir.join("var/lib/portage/world")).unwrap(),
-        "app-misc/pure\n"
+        "app-misc/already\napp-misc/new\napp-misc/pure\n"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -437,6 +444,7 @@ fn prepare_binpkg_returns_none_for_tbz2_and_needs_instprep() {
         root: dir.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let mut cfg = MergeConfig::from_portage_config(&PortageConfig::default());
     cfg.root = dir.clone();
@@ -561,6 +569,7 @@ fn merge10_lz4_lzip_lzop_gpkg_delegates_to_portage_preserving_soft_blockers() {
         root: cfg.root.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let provider = NativeMergeProvider::new(cfg.clone(), daemon, None, BTreeMap::new(), false);
 
@@ -745,6 +754,7 @@ fn merge10_lz4_lzip_lzop_gpkg_delegates_to_portage_preserving_soft_blockers() {
             root: dir.join("root"),
             eprefix: String::new(),
             binrepo_verify_signature: BTreeMap::new(),
+            portage_tmpdir: None,
         }),
         None,
         BTreeMap::new(),

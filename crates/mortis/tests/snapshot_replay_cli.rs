@@ -855,27 +855,90 @@ fn readonly_queries_never_write_repo_cache() {
 
 #[test]
 fn replay_cross_root_broot_elf_depclean_and_conflict_filter_warnings() {
-    use mortis_plan::DepcleanRequest;
+    use mortis_plan::{AutounmaskPolicy, BinpkgPolicy, DepcleanRequest, GraphPolicy};
     use mortis_store::elf::NeededEntry;
     use mortis_store::snapshot::{ElfLinkageSnapshot, PkgElfSnapshot};
 
     let out_dir = TempDir::new("cross-elf-replay");
 
-    // 1. Direct `serde_json` round-trip of `SolveIntent` variants.
+    // 1. Direct `serde_json` round-trip of `SolveIntent` variants under
+    //    `#[serde(tag = "kind")]` + `#[serde(flatten)]` (exercising integers,
+    //    filter lists, optional booleans, and nested `AutounmaskPolicy`).
     let intent_r = SolveIntent::Resolve(ResolveRequest {
-        targets: vec!["app-misc/demo".into()],
+        targets: vec!["app-misc/demo".into(), "@world".into()],
+        selection: SelectionPolicy {
+            oneshot: true,
+            selective: Some(false),
+            noreplace: true,
+            exclude: vec!["dev-lang/rust".into()],
+            usepkg_exclude: vec!["sys-apps/*".into()],
+            usepkg_include: vec!["dev-libs/foo".into()],
+            getbinpkg_exclude: vec!["net-misc/curl".into()],
+            getbinpkg_include: vec!["*/*".into()],
+            buildpkg_exclude: vec!["sys-kernel/*".into()],
+            usepkg_exclude_live: Some(true),
+        },
         upgrade: UpgradePolicy {
             update: true,
-            ..Default::default()
+            deep: true,
+            deep_limit: Some(3),
+            newuse: true,
+            newrepo: true,
+            changed_use: true,
+            changed_deps: true,
+            changed_slot: true,
+            empty_tree: false,
+            rebuild_if_new_slot: Some(false),
+            ignore_built_slot_operator_deps: true,
         },
-        ..Default::default()
+        binpkg: BinpkgPolicy {
+            usepkg: true,
+            getbinpkg: true,
+            no_getbinpkg: false,
+            usepkgonly: false,
+            binpkg_respect_use: Some(true),
+            rebuilt_binaries: Some(true),
+            binpkg_changed_deps: Some(false),
+            rebuilt_binaries_timestamp: Some(1_700_000_000),
+            binpkg_respect_user_patches: Some(false),
+        },
+        graph: GraphPolicy {
+            complete_graph: Some(true),
+            with_bdeps: Some(true),
+            with_bdeps_auto: Some(false),
+            dynamic_deps: false,
+            verbose_conflicts: true,
+        },
+        autounmask: AutounmaskPolicy {
+            enabled: Some(true),
+            keep_masks: Some(true),
+            keep_keywords: Some(false),
+            allow_use: Some(false),
+            allow_license: Some(false),
+            unrestricted_atoms: Some(true),
+            backtrack: Some(true),
+        },
     });
     let intent_d = SolveIntent::Depclean(DepcleanRequest {
         dynamic_deps: true,
         ..Default::default()
     });
+    let intent_r_json = serde_json::to_string(&intent_r).unwrap();
+    let intent_r_val: Value = serde_json::from_str(&intent_r_json).unwrap();
+    assert_eq!(intent_r_val["kind"], "resolve");
+    assert_eq!(intent_r_val["deep_limit"], 3);
+    assert_eq!(intent_r_val["rebuilt_binaries_timestamp"], 1_700_000_000);
     assert_eq!(
-        serde_json::from_str::<SolveIntent>(&serde_json::to_string(&intent_r).unwrap()).unwrap(),
+        intent_r_val["exclude"],
+        serde_json::json!(["dev-lang/rust"])
+    );
+    assert_eq!(
+        intent_r_val["usepkg_exclude"],
+        serde_json::json!(["sys-apps/*"])
+    );
+    assert_eq!(intent_r_val["autounmask"]["allow_license"], false);
+    assert_eq!(
+        serde_json::from_str::<SolveIntent>(&intent_r_json).unwrap(),
         intent_r
     );
     assert_eq!(

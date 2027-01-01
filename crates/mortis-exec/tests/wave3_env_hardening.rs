@@ -59,6 +59,7 @@ fn e1_02_e3_02_portage_merge_daemon_blocks_cwd_hijack_and_python_env_poisoning()
         root: env.root.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let fin = rt()
         .block_on(prov.finalize_wave(&[], &[]))
@@ -85,6 +86,7 @@ fn e3_05_e3_08_run_phase_blocks_ambient_replace_vars_and_sysroot_root_slash() {
         root: env.root.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
 
     let dump_file = env.dir.join("phase-vars.log");
@@ -494,6 +496,7 @@ fn pythonsafepath_never_leaks_and_sibling_imports_work_while_hijacks_stay_blocke
         root: env.root.clone(),
         eprefix: String::new(),
         binrepo_verify_signature: BTreeMap::new(),
+        portage_tmpdir: None,
     });
     let vdb_dir = env.root.join("var/db/pkg/app-misc/sibtest-1.0");
     let phase_eb = format!(
