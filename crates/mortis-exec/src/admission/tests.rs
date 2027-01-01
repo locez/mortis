@@ -243,7 +243,6 @@ fn build_env_honors_emake_ninja_l0_cargo_caps_and_non_fifo_defense() {
     ));
     let env1 = ctrl.build_env_os(
         ParallelismMode::StaticBounded { jobs: 1 },
-        std_pkg.tool_kind,
         &caps_j1,
         Some(&js),
         true,
@@ -259,7 +258,7 @@ fn build_env_honors_emake_ninja_l0_cargo_caps_and_non_fifo_defense() {
     assert!(env1.env_remove.contains(&"MAKEOPTS".to_owned()));
     assert!(env1.env_remove.contains(&"MAKEFLAGS".to_owned()));
 
-    // 2. Explicit CARGO_BUILD_JOBS=2 or CMAKE_BUILD_PARALLEL_LEVEL=2 (< pool_cap) detaches FIFO.
+    // 2. Explicit CARGO_BUILD_JOBS < pool_cap or ANY explicit CMAKE_BUILD_PARALLEL_LEVEL detaches FIFO.
     let caps_cargo2 = ExistingCaps {
         make_jobs: Some(16),
         cargo_jobs: Some(2),
@@ -272,30 +271,27 @@ fn build_env_honors_emake_ninja_l0_cargo_caps_and_non_fifo_defense() {
         true,
         true
     ));
-    let caps_cmake2 = ExistingCaps {
+    let caps_cmake16 = ExistingCaps {
         make_jobs: Some(16),
-        cmake_jobs: Some(2),
+        cmake_jobs: Some(16),
         ..Default::default()
     };
     assert!(!AdmissionController::can_attach_fifo(
         &std_pkg,
-        &caps_cmake2,
+        &caps_cmake16,
         16,
         true,
         true
     ));
 
-    // 3. FifoShared with make.conf `MAKEOPTS="-j16 -Otarget -l28"`, `NINJAOPTS="-j16"`,
-    //    `CMAKE_BUILD_PARALLEL_LEVEL=16`, `GOMAXPROCS=16`:
+    // 3. FifoShared with make.conf `MAKEOPTS="-j16 -Otarget -l28"`, `NINJAOPTS="-j16"`, `GOMAXPROCS=16`:
     //    - Preserves `-Otarget -l28` inside `MAKEFLAGS` for Portage `emake`.
-    //    - Emits `NINJAOPTS="-l0"` and `CMAKE_BUILD_PARALLEL_LEVEL=""` for FIFO Ninja.
-    //    - Clamps `GOMAXPROCS` downward from 16 to `safe_k=4`.
+    //    - Emits `NINJAOPTS="-l0"`, removes `CMAKE_BUILD_PARALLEL_LEVEL` (never `""`), and clamps `GOMAXPROCS=4`.
     let caps_conf = ExistingCaps {
         make_jobs: Some(16),
         raw_makeopts: Some("-j16 -Otarget -l28".into()),
         ninja_jobs: Some(16),
         raw_ninjaopts: Some("-j16".into()),
-        cmake_jobs: Some(16),
         gomaxprocs: Some(16),
         ..Default::default()
     };
@@ -304,7 +300,6 @@ fn build_env_honors_emake_ninja_l0_cargo_caps_and_non_fifo_defense() {
     ));
     let env_fifo = ctrl.build_env_os(
         ParallelismMode::FifoShared { safe_k: 4 },
-        BuildToolKind::NinjaFamily,
         &caps_conf,
         Some(&js),
         true,
@@ -323,7 +318,12 @@ fn build_env_honors_emake_ninja_l0_cargo_caps_and_non_fifo_defense() {
         )
     );
     assert_eq!(get_env(&env_fifo, "NINJAOPTS"), Some("-l0"));
-    assert_eq!(get_env(&env_fifo, "CMAKE_BUILD_PARALLEL_LEVEL"), Some(""));
+    assert_eq!(get_env(&env_fifo, "CMAKE_BUILD_PARALLEL_LEVEL"), None);
+    assert!(
+        env_fifo
+            .env_remove
+            .contains(&"CMAKE_BUILD_PARALLEL_LEVEL".to_owned())
+    );
     assert_eq!(get_env(&env_fifo, "GOMAXPROCS"), Some("4"));
 
     // 4. FifoShared when `raw_ninjaopts`/`cmake_jobs` are None removes both cleanly.
@@ -334,7 +334,6 @@ fn build_env_honors_emake_ninja_l0_cargo_caps_and_non_fifo_defense() {
     };
     let env_no_ninja = ctrl.build_env_os(
         ParallelismMode::FifoShared { safe_k: 6 },
-        BuildToolKind::NinjaFamily,
         &caps_no_ninja,
         Some(&js),
         true,
@@ -350,7 +349,6 @@ fn build_env_honors_emake_ninja_l0_cargo_caps_and_non_fifo_defense() {
     // 5. FifoShared when `!ninja_supports_fifo` still sets bounded `NINJAOPTS="-j6"` & `CMAKE_BUILD_PARALLEL_LEVEL=6`.
     let env_old_ninja = ctrl.build_env_os(
         ParallelismMode::FifoShared { safe_k: 6 },
-        BuildToolKind::FifoMake,
         &caps_no_ninja,
         Some(&js),
         false,

@@ -919,3 +919,71 @@ fn deferred_gate_does_not_busy_spin_and_post_compile_keeps_tmpfs_reserve() {
         "deferred gate busy-spun: {mid_probes} HostProbe::probe calls in 620ms"
     );
 }
+
+#[test]
+fn graceful_cancel_clears_forced_sigkill_on_clean_exit_and_kills_term_ignoring_orphan() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("mortis-cancel-r2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let run_case = |name: &str, body: &str| -> bool {
+        let script = dir.join(name);
+        std::fs::write(&script, body).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runner = mortis_exec::PortageBuildRunner::new(mortis_exec::PortageRunnerConfig {
+            ebuild_bin: script,
+            config_root: dir.join("cfg"),
+            root: dir.join("root"),
+            portage_tmpdir: dir.join("tmp"),
+            log_dir: dir.join("logs"),
+            portage_config: None,
+        });
+        let task = mortis_exec::BuildTask {
+            cpv: format!("app-misc/{name}-1.0"),
+            slot: "0".into(),
+            ebuild_path: dir.join(format!("{name}.ebuild")),
+            ..mortis_exec::BuildTask::default()
+        };
+        let runtime = Arc::new(mortis_exec::BuildRuntimeHandle::default());
+        rt().block_on(async {
+            let (tx, rx) = tokio::sync::watch::channel(false);
+            let bg = Arc::clone(&runtime);
+            let trig = tokio::spawn(async move {
+                for _ in 0..80 {
+                    if bg.root_pid().is_some() {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        let _ = tx.send(true);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            });
+            let res = mortis_exec::BuildRunner::build(
+                &runner,
+                &task,
+                &mortis_exec::BuildEnv::default(),
+                None,
+                Arc::clone(&runtime),
+                rx,
+            )
+            .await;
+            trig.await.unwrap();
+            assert!(res.is_err());
+        });
+        runtime.forced_sigkill()
+    };
+    // Clean SIGTERM exit (parent + child exit cleanly) must NOT flag forced_sigkill.
+    assert!(
+        !run_case("clean", "#!/bin/sh\nsleep 30 &\nwait\n"),
+        "clean SIGTERM exit should not mark forced_sigkill"
+    );
+    // Parent exits cleanly on TERM while grandchild ignores TERM -> must escalate to SIGKILL pre-reap!
+    assert!(
+        run_case(
+            "orphan",
+            "#!/bin/sh\n(trap '' TERM; sleep 30) &\ntrap 'exit 0' TERM\nwhile :; do sleep 1; done\n",
+        ),
+        "TERM-ignoring orphan grandchild must trigger forced_sigkill before reap"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

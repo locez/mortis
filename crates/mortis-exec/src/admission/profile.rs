@@ -269,8 +269,7 @@ fn inspect_flags(
         let (mut var_lto, mut var_dbg) = (None, false);
         for tok in raw.split_whitespace() {
             match tok {
-                "-fno-lto" => var_lto = None,
-                "-flto=jobserver" => var_lto = Some(false),
+                "-fno-lto" | "-flto=jobserver" => var_lto = Some(false),
                 t if t == "-flto" || t.starts_with("-flto=") => var_lto = Some(true),
                 _ => {}
             }
@@ -288,8 +287,14 @@ fn inspect_flags(
                 var_dbg = true;
             }
         }
-        c_lto |= var_lto == Some(true);
-        dbg |= var_dbg;
+        if key == "LDFLAGS" {
+            if let Some(ld_lto) = var_lto {
+                c_lto = ld_lto;
+            }
+        } else {
+            c_lto |= var_lto == Some(true);
+            dbg |= var_dbg;
+        }
     }
     let mut non_js_lto = !is_rust && c_lto;
     if is_rust && let Some(rf) = cfg.resolve_pkg_var("RUSTFLAGS", cpv, slot, repo) {
@@ -754,6 +759,24 @@ mod tests {
             None,
         );
         assert_eq!(ws_indep.peak_ram_bytes, 7 * GIB);
+        // LDFLAGS `-flto=jobserver` and `-fno-lto` override CFLAGS `-flto`.
+        for ld in ["-Wl,-O1 -flto=jobserver", "-Wl,-O1 -fno-lto"] {
+            let mut lcfg = fcfg.clone();
+            lcfg.make_conf.insert("LDFLAGS".into(), ld.into());
+            let ws_ovr = classify_package(
+                "net-analyzer/wireshark-4.6.10",
+                Some(&ws),
+                None,
+                &lcfg,
+                CheckreqsSpec::default(),
+                None,
+            );
+            assert_eq!(
+                ws_ovr.peak_ram_bytes,
+                3 * GIB,
+                "LDFLAGS `{ld}` must clear LTO"
+            );
+        }
         let rg_off = classify_package(
             "sys-apps/ripgrep-14.1.1",
             Some(&rg),

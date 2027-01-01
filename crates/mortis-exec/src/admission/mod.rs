@@ -324,7 +324,7 @@ impl AdmissionController {
         }
         caps.make_jobs.is_none_or(|m| m >= pool_cap)
             && caps.cargo_jobs.is_none_or(|c| c >= pool_cap)
-            && caps.cmake_jobs.is_none_or(|c| c >= pool_cap)
+            && caps.cmake_jobs.is_none()
             && (pkg.tool_kind != BuildToolKind::NinjaFamily
                 || caps.ninja_jobs.is_none_or(|n| n >= pool_cap))
     }
@@ -543,7 +543,6 @@ impl AdmissionController {
     pub(crate) fn build_env_os(
         &self,
         mode: ParallelismMode,
-        tool_kind: BuildToolKind,
         caps: &ExistingCaps,
         jobserver: Option<&FifoJobserver>,
         ninja_supports_fifo: bool,
@@ -565,12 +564,8 @@ impl AdmissionController {
             let k_cargo = safe_k.min(caps.cargo_jobs.unwrap_or(usize::MAX)).max(1);
             if !ninja_supports_fifo {
                 env_vars.push(("CMAKE_BUILD_PARALLEL_LEVEL".to_owned(), k_cmake.to_string()));
-            } else if caps.cmake_jobs.is_none() {
-                env_remove.push("CMAKE_BUILD_PARALLEL_LEVEL".to_owned());
-            } else if tool_kind == BuildToolKind::NinjaFamily {
-                env_vars.push(("CMAKE_BUILD_PARALLEL_LEVEL".to_owned(), String::new()));
             } else {
-                env_vars.push(("CMAKE_BUILD_PARALLEL_LEVEL".to_owned(), k_cmake.to_string()));
+                env_remove.push("CMAKE_BUILD_PARALLEL_LEVEL".to_owned());
             }
             env_vars.push(("CARGO_BUILD_JOBS".to_owned(), k_cargo.to_string()));
             if caps.gomaxprocs.is_none_or(|g| g > safe_k) {

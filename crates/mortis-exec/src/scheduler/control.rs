@@ -394,7 +394,6 @@ impl WaveControl {
                     let js_ref = self.vault.as_ref().map(|v| v.jobserver().as_ref());
                     let build_env = self.admission.build_env_os(
                         mode,
-                        prof.tool_kind,
                         &caps_pkg,
                         js_ref,
                         self.ninja_supports_fifo,

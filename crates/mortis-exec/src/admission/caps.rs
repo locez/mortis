@@ -554,7 +554,6 @@ mod tests {
         let ctrl = AdmissionController::new(AdmissionConfig::default());
         let env = ctrl.build_env_os(
             crate::admission::ParallelismMode::FifoShared { safe_k: 16 },
-            crate::admission::BuildToolKind::FifoMake,
             &caps,
             Some(&js),
             true,

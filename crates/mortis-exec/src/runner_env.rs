@@ -681,36 +681,49 @@ pub(crate) async fn wait_child_with_graceful_cancel(
     if let Some(res) = raced {
         return res.map_err(Some);
     }
-    let pgid = child.id();
-    if let Some(pid) = pgid {
+    if let Some(pid) = child.id() {
         let _ = mortis_store::sys::pgrp::kill_process_group(pid, false);
-    }
-    let timed_out = tokio::time::timeout(Duration::from_millis(250), child.wait())
-        .await
-        .is_err();
-    let pgrp_alive = pgid.is_some_and(process_group_exists);
-    if timed_out || pgrp_alive {
-        if let Some(rt) = runtime {
-            rt.mark_forced_sigkill();
-        }
-        if let Some(pid) = pgid {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        let clean_exit = loop {
+            if child_exited_unreaped(pid)
+                && !crate::admission::linux_sys::has_other_pgid_members(pid)
+            {
+                break true;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break false;
+            }
+            tokio::time::sleep((deadline - now).min(Duration::from_millis(10))).await;
+        };
+        if !clean_exit {
+            if let Some(rt) = runtime {
+                rt.mark_forced_sigkill();
+            }
+            // Signal `-pgid` strictly BEFORE reaping `child` so PID/PGID stays pinned.
             let _ = mortis_store::sys::pgrp::kill_process_group(pid, true);
         }
-        if timed_out {
-            let _ = child.wait().await;
-        }
     }
+    let _ = child.wait().await;
     Err(None)
 }
 
 #[allow(unsafe_code)]
-fn process_group_exists(pid: u32) -> bool {
-    if pid <= 1 || pid > libc::pid_t::MAX as u32 {
-        return false;
+fn child_exited_unreaped(pid: u32) -> bool {
+    if pid == 0 || pid > libc::pid_t::MAX as u32 {
+        return true;
     }
-    // SAFETY: `kill(-pgid, 0)` only probes whether any process remains in the group.
-    let rc = unsafe { libc::kill(-(pid as libc::pid_t), 0) };
-    rc == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    // SAFETY: `siginfo_t` is POD; `WNOWAIT` leaves an exited child unreaped (zombie)
+    // so its PID/PGID cannot be recycled prior to `child.wait()`.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    let rc = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) };
+    if rc == 0 {
+        // SAFETY: `si_pid()` is valid when `waitid` returns 0 (`0` while still running).
+        unsafe { info.si_pid() == pid as libc::pid_t }
+    } else {
+        io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD)
+    }
 }
 
 /// Runs `cmd` in an isolated process group with `.kill_on_drop(true)` and

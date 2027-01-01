@@ -214,13 +214,13 @@ stateDiagram-v2
 
 ```mermaid
 flowchart TD
-    admit["Admitted Build"] --> ucap{"Per-package cap below pool ceiling? (package.env / MAKEOPTS / NINJAOPTS / CMAKE_BUILD_PARALLEL_LEVEL / CARGO_BUILD_JOBS)"}
+    admit["Admitted Build"] --> ucap{"Per-package cap below pool ceiling or explicit CMAKE_BUILD_PARALLEL_LEVEL?"}
     ucap -->|Yes| sb["Static-Capped Build (-jK)"]
     ucap -->|No| tool{"Build Tool"}
     tool -->|"GNU Make / emake"| fmake["Shared Pool: MAKEFLAGS keeps non -j flags + --jobserver-auth=fifo + SANDBOX_WRITE"]
     tool -->|"Cargo / rustc"| fcargo["Shared Pool: MAKEFLAGS + defense-in-depth CARGO_BUILD_JOBS"]
     tool -->|"Ninja / CMake / Meson / qtwebengine / chromium"| nprobe{"Build-host Ninja 1.13+? (VDB if ROOT == /, else ninja --version)"}
-    nprobe -->|Yes| fninja["Shared Pool: strip -j from NINJAOPTS (emit NINJAOPTS='-l0' if make.conf had -jN) and clear CMAKE_BUILD_PARALLEL_LEVEL"]
+    nprobe -->|Yes| fninja["Shared Pool: strip -j from NINJAOPTS (emit NINJAOPTS='-l0' if make.conf had -jN) and unset CMAKE_BUILD_PARALLEL_LEVEL"]
     nprobe -->|"No: old Ninja / samu"| sb
     tool -->|"Go / scons / waf / bazel / rust x.py / firefox"| sb
     fmake --> pool["Shared Global Thread Budget (shared pool: 1 implicit + vaulted FIFO tokens)"]
@@ -248,7 +248,7 @@ User configuration always wins in Portage order: **CLI > process env > `/etc/por
 | `--load-average=L` / `-l L` | Opt-in load gate with `10%` hysteresis (`resume <= 90%`) and `2s` pacing above `75%` (never deadlocks when zero builds are active). |
 | `MAKEOPTS="-jN ..."` | Globally caps jobserver pool to `min(N, effective cores)`; per-package `-jN` below pool runs static-capped; preserves non-`-j` flags (`-l`, `-O`, `-k`). |
 | `NINJAOPTS` | Per-package `-jN` below pool caps Ninja; global `-jN` becomes `-l0` for shared FIFO Ninja `>= 1.13`, or explicit `-jK` for older Ninja/`samu`. |
-| `CARGO_BUILD_JOBS` / `CMAKE_BUILD_PARALLEL_LEVEL` / `GOMAXPROCS` | Always respected as upper caps; `CARGO_BUILD_JOBS` or `CMAKE_BUILD_PARALLEL_LEVEL` below pool runs static-capped; `CMAKE_BUILD_PARALLEL_LEVEL` is cleared for shared Ninja `>= 1.13`; `GOMAXPROCS` is clamped downward when unset or above the active job cap. |
+| `CARGO_BUILD_JOBS` / `CMAKE_BUILD_PARALLEL_LEVEL` / `GOMAXPROCS` | Always respected as upper caps; `CARGO_BUILD_JOBS` below pool or any explicit `CMAKE_BUILD_PARALLEL_LEVEL` runs static-capped (otherwise `CMAKE_BUILD_PARALLEL_LEVEL` is unset for shared Ninja `>= 1.13`); `GOMAXPROCS` is clamped downward when unset or above the active job cap. |
 | `PORTAGE_TMPDIR` (`notmpfs`) | Tracked per mount (`st_dev` + filesystem type); disk-backed `notmpfs` builds never reduce `tmpfs` RAM headroom. |
 | `PORTAGE_NICENESS` | Unset → `SCHED_BATCH` + `nice +10`. `"0"` or `""` → disables **both** `nice +10` and `SCHED_BATCH`. `"5"` → `+5` nice only. |
 | `PORTAGE_IONICE_COMMAND` | Unset → `IOPRIO_CLASS_BE` prio `7`. Custom command → runs yours. `""` → disables default I/O throttling. |

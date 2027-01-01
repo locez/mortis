@@ -248,6 +248,46 @@ pub fn parse_proc_stat_ids(content: &str) -> Option<(u32, u32, u32)> {
     Some((pid, it.next()?.parse().ok()?, it.next()?.parse().ok()?))
 }
 
+/// Returns `true` if any living (non-zombie) process other than `pgid` belongs
+/// to process group `pgid` (used pre-reap during graceful cancel).
+pub(crate) fn has_other_pgid_members(pgid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(rd) = fs::read_dir("/proc") else {
+            return false;
+        };
+        rd.flatten().any(|entry| {
+            let ok_pid = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+                .is_some_and(|p| p != pgid);
+            let Ok(stat) = ok_pid
+                .then(|| fs::read_to_string(entry.path().join("stat")))
+                .transpose()
+            else {
+                return false;
+            };
+            let Some(after) = stat
+                .as_deref()
+                .and_then(|s| s.rsplit_once(')'))
+                .map(|(_, r)| r)
+            else {
+                return false;
+            };
+            let mut it = after.split_whitespace();
+            it.next() != Some("Z")
+                && it.next().is_some()
+                && it.next().and_then(|s| s.parse::<u32>().ok()) == Some(pgid)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pgid;
+        false
+    }
+}
+
 /// Parses `(rss_anon_bytes, vm_swap_bytes)` from `/proc/<pid>/status`.
 pub fn parse_proc_status_mem(content: &str) -> (u64, u64) {
     let (mut anon, mut swap) = (0u64, 0u64);
