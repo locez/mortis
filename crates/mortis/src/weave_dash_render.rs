@@ -104,6 +104,21 @@ fn row_label(name: &str, code: &str, style: Style) -> String {
     format!("{}{}", style.paint(code, name), " ".repeat(pad))
 }
 
+/// ANSI SGR color code per build phase (light/dark-terminal safe and aligned
+/// with mortis's semantic palette: red stays reserved for errors/overload,
+/// green for merge/packages, and magenta for binary packaging).
+fn phase_color_code(phase: &str) -> &'static str {
+    match phase {
+        "unpack" | "prepare" => "2", // dim (early prep)
+        "configure" => "36",         // cyan
+        "compile" => "33",           // yellow (heavy active build)
+        "test" => "33;1",            // bold yellow
+        "install" => "32;1",         // bold green (distinct from regular green cpv)
+        "package" => "35",           // magenta (matches [bin] palette)
+        _ => "36",                   // cyan (unknown fallback)
+    }
+}
+
 fn render_bar(filled: usize, style: Style) -> String {
     render_progress_bar(filled, BAR_WIDTH, style)
 }
@@ -401,7 +416,11 @@ fn push_build_lines(
         let phase_col = if phase_w > 0 {
             let p = build.phase.as_deref().unwrap_or("");
             let p_pad = " ".repeat(phase_w.saturating_sub(p.len()) + 2);
-            format!("{}{p_pad}", style.paint("36", p))
+            if p.is_empty() {
+                p_pad
+            } else {
+                format!("{}{p_pad}", style.paint(phase_color_code(p), p))
+            }
         } else {
             String::new()
         };

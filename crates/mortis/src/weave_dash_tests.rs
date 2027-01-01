@@ -865,3 +865,57 @@ fn cascade_skipped_building_node_clears_building_and_reaches_full_progress() {
         "Build row must return to idle: {lines:?}"
     );
 }
+
+#[test]
+fn build_phase_labels_use_semantic_ansi_colors_and_skip_empty_phase_wrapping() {
+    let t0 = Instant::now();
+    let cases = [
+        ("cat/a-1", Some("unpack"), Some("\x1b[2munpack\x1b[0m")),
+        ("cat/b-1", Some("prepare"), Some("\x1b[2mprepare\x1b[0m")),
+        (
+            "cat/c-1",
+            Some("configure"),
+            Some("\x1b[36mconfigure\x1b[0m"),
+        ),
+        ("cat/d-1", Some("compile"), Some("\x1b[33mcompile\x1b[0m")),
+        ("cat/e-1", Some("test"), Some("\x1b[33;1mtest\x1b[0m")),
+        ("cat/f-1", Some("install"), Some("\x1b[32;1minstall\x1b[0m")),
+        ("cat/g-1", Some("package"), Some("\x1b[35mpackage\x1b[0m")),
+        ("cat/h-1", Some("custom"), Some("\x1b[36mcustom\x1b[0m")),
+        ("cat/i-1", None, None),
+    ];
+    let mut s = LiveState::new(cases.len(), cases.len(), DashMode::Weave, t0);
+    for (idx, (cpv, phase, _)) in cases.iter().enumerate() {
+        let started = t0 + Duration::from_secs(idx as u64);
+        s.apply(
+            &ExecEvent::BuildStarted {
+                cpv,
+                parallel_jobs: 4,
+                using_jobserver: true,
+            },
+            started,
+        );
+        if let Some(phase) = phase {
+            s.apply(&ExecEvent::BuildPhase { cpv, phase }, started);
+        }
+    }
+
+    let now = t0 + Duration::from_secs(20);
+    let colored = dashboard_lines(&s, now, ANSI, 120);
+    let mut expected_width = None;
+    for (cpv, _, expected_token) in cases {
+        let row = colored
+            .iter()
+            .find(|l| l.contains(cpv))
+            .unwrap_or_else(|| panic!("missing row for {cpv}: {colored:#?}"));
+        let w = visible_len(row);
+        assert_eq!(*expected_width.get_or_insert(w), w, "misaligned row: {row}");
+        match expected_token {
+            Some(tok) => assert!(row.contains(tok), "expected {tok:?} in {row:?}"),
+            None => assert!(
+                !row.contains("\x1b[36m\x1b[0m") && !row.contains("\x1b[2m\x1b[0m"),
+                "empty phase must not emit empty ANSI wrapper: {row:?}"
+            ),
+        }
+    }
+}
