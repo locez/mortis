@@ -100,7 +100,7 @@ flowchart TD
     g3 -->|Yes| defer
     g3 -->|No| g4{"PORTAGE_TMPDIR mount space low?"}
     g4 -->|Yes| defer
-    g4 -->|No| g5{"Mega >= 2 or Heavy+Mega at tier cap?"}
+    g4 -->|No| g5{"Mega at 2 or Heavy+Mega at tier cap?"}
     g5 -->|Yes| defer
     g5 -->|No| g6{"Remaining RAM headroom covers peak + tmpfs?"}
     g6 -->|No| defer
@@ -150,7 +150,7 @@ into the vault mid-build:
 sequenceDiagram
     participant T as Telemetry
     participant S as Scheduler
-    participant V as FIFO & Token Vault
+    participant V as FIFO and Token Vault
     participant A as Build A
     participant B as Build B
 
@@ -161,14 +161,14 @@ sequenceDiagram
     S->>B: Spawn Build B [js] (Build A and B share 8 total threads)
 
     Note over T: External workload spikes +3 GiB RAM (MemAvailable drops below 1.5 GiB)
-    T->>S: Available RAM below 75% of reserve / PSI spike triggers Emergency
+    T->>S: Available RAM below 75% of reserve or PSI spike triggers Emergency
     S->>V: Halve thread budget 8 to 4 (vault target=13), arm EPOLLIN
-    A-->>V: Compile unit finishes, returns '+' token (reclaimed into vault <1s)
-    B-->>V: Compile unit finishes, returns '+' token (reclaimed into vault <1s)
+    A-->>V: Compile unit finishes, returns '+' token (reclaimed into vault under 1s)
+    B-->>V: Compile unit finishes, returns '+' token (reclaimed into vault under 1s)
     Note over A,B: Both builds smoothly drop to 4 total threads without exiting
 
     B->>S: Build B finishes (1 shared build left)
-    T->>S: Memory frees up; after 4s quiet, Green grows +1 every 2.5s up to 12
+    T->>S: Memory frees up, after 4s quiet Green grows +1 every 2.5s up to 12
     S->>V: Vault target=4, release vaulted tokens back into FIFO
     V-->>A: Tail Build A absorbs freed tokens and scales up to 12 threads
 ```
@@ -184,14 +184,14 @@ occupancy plus a link-spike buffer for Heavy/Mega builds:
 ```mermaid
 stateDiagram-v2
     [*] --> Green
-    Green : GREEN (+1 thread / 2.5s after 4s quiet, up to RAM & CPU ceilings)
+    Green : GREEN (+1 thread / 2.5s after 4s quiet, up to RAM and CPU ceilings)
     Hold : HOLD (deadband steady, 3s post-shrink admission pause)
     Shrink : SHRINK (-max(1, budget/6), 1.5s cooldown, pause admissions)
     Emergency : EMERGENCY (halve thread budget, 1.0s cooldown, pause admissions)
 
-    Green --> Hold : avail RAM < reserve + 1 thread OR mem PSI some>=2% / full>=0.5% OR io full>=4% OR pswpin>=100/s
-    Green --> Shrink : avail RAM < reserve OR mem some>=5% / fast full>=0.5% OR io full>=10% OR pswpin>=500/s (2 ticks)
-    Green --> Emergency : avail RAM < 75% reserve OR mem full>=2% / fast some>=15% OR pswpin>=2000/s (2 ticks)
+    Green --> Hold : avail RAM below reserve + 1 thread, mem PSI some 2%+ / full 0.5%+, io full 4%+, or pswpin 100+/s
+    Green --> Shrink : avail RAM below reserve, mem PSI some 5%+ / fast full 0.5%+, io full 10%+, or pswpin 500+/s (2 ticks)
+    Green --> Emergency : avail RAM below 75% reserve, mem PSI full 2%+ / fast some 15%+, or pswpin 2000+/s (2 ticks)
     Hold --> Green : all signals quiet
     Hold --> Shrink : shrink trigger
     Hold --> Emergency : emergency trigger
@@ -219,7 +219,7 @@ flowchart TD
     ucap -->|No| tool{"Build Tool"}
     tool -->|"GNU Make / emake"| fmake["Shared Pool: MAKEFLAGS keeps non -j flags + --jobserver-auth=fifo + SANDBOX_WRITE"]
     tool -->|"Cargo / rustc"| fcargo["Shared Pool: MAKEFLAGS + defense-in-depth CARGO_BUILD_JOBS"]
-    tool -->|"Ninja / CMake / Meson / qtwebengine / chromium"| nprobe{"Build-host Ninja >= 1.13? (VDB if ROOT==/, else ninja --version)"}
+    tool -->|"Ninja / CMake / Meson / qtwebengine / chromium"| nprobe{"Build-host Ninja 1.13+? (VDB if ROOT == /, else ninja --version)"}
     nprobe -->|Yes| fninja["Shared Pool: strip -j from NINJAOPTS (emit NINJAOPTS='-l0' if make.conf had -jN)"]
     nprobe -->|"No: old Ninja / samu"| sb
     tool -->|"Go / scons / waf / bazel / rust x.py / firefox"| sb
